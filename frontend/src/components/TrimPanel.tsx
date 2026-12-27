@@ -134,7 +134,7 @@ export const TrimPanel: React.FC<TrimPanelProps> = ({
             width="100%"
             height={svgH}
             style={{ display: "block" }}
-            aria-label="Envelope do áudio original em escala dB"
+            aria-label="Visualização do áudio original"
           >
             <path d={wavePath} stroke="#64748b" strokeWidth={0.9} opacity={0.85} />
             {/* Shaded trimmed-out head & tail */}
@@ -207,7 +207,7 @@ export const TrimPanel: React.FC<TrimPanelProps> = ({
         </div>
       ) : (
         <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
-          Envelope dB do arquivo original indisponível neste projeto legado (controles numéricos ativos).
+          Prévia visual indisponível para esta música (controles numéricos ativos).
         </div>
       )}
 
@@ -365,7 +365,7 @@ export const TrimPanel: React.FC<TrimPanelProps> = ({
       </div>
 
       <div style={{ fontSize: 10.5, color: "var(--text-muted)", lineHeight: 1.4 }}>
-        Recálculo leve a partir de <code>raw_stems/</code>: preserva regiões, cues e mixer sem re-separar os stems.
+        Ajuste rápido: preserva suas regiões, avisos de regência e mixagem sem separar novamente.
       </div>
 
       <button

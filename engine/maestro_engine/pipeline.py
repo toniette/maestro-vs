@@ -431,7 +431,7 @@ def run_full_pipeline(
         if progress_cb:
             progress_cb(pct, stage, detail)
 
-    emit(5.0, "Carregando áudio original", f"Decodificando {source_audio_path.name} em {sr} Hz...")
+    emit(5.0, "Carregando áudio original", f"Lendo {source_audio_path.name}...")
     stored_source = pdir / f"source{source_audio_path.suffix.lower() or '.wav'}"
     if source_audio_path.resolve() != stored_source.resolve():
         shutil.copy2(source_audio_path, stored_source)
@@ -456,10 +456,10 @@ def run_full_pipeline(
     )
 
     # Step 3: Separate stems from canonical float32 WAV (non-destructive: full source untouched)
-    emit(10.0, "Separando stems por instrumento", f"Motor selecionado: {config.separation_engine.value}")
+    emit(10.0, "Separando instrumentos", "Isolando voz, bateria, baixo, guitarra e teclado...")
 
     def sep_cb(frac: float, _sub: str, msg: str) -> None:
-        emit(10.0 + frac * 45.0, "Separando stems por instrumento", msg)
+        emit(10.0 + frac * 45.0, "Separando instrumentos", msg)
 
     with tempfile.TemporaryDirectory(prefix="maestro_canon_") as td:
         canon_wav = Path(td) / "canonical_44k1_f32.wav"
@@ -531,7 +531,7 @@ def run_full_pipeline(
     )
 
     # Step 5: Quantize (or zero-warp bypass) for structure analysis
-    emit(72.0, "Alinhando stems por região", "Verificando bypass zero-warp / RubberBand R3...")
+    emit(72.0, "Alinhando faixas", "Sincronizando instrumentos na grade de andamento...")
     quantized_preview, _ = quantize_stems(
         raw_stems,
         tempo_res,
@@ -558,7 +558,7 @@ def run_full_pipeline(
     )
 
     # Step 7: Unified track rendering with strict 0-sample parity & linked gain G
-    emit(90.0, "Gerando Click e Voz da Regência", "Sintetizando metrônomo e guia falada em Português...")
+    emit(90.0, "Gerando Click e Regência", "Preparando metrônomo e guia falada em Português...")
     rendered = _render_tracks_to_dir(
         tracks_dir=tracks_dir,
         raw_stems=raw_stems,
@@ -666,7 +666,7 @@ def run_full_pipeline(
         total_samples,
         telemetry.stage_timings_sec["total_sec"],
     )
-    emit(100.0, "Concluído", "Versão VS multipista pronta no estúdio!")
+    emit(100.0, "Concluído", "Música pronta no estúdio!")
     return project
 
 
@@ -910,7 +910,7 @@ def reseparate_project(
     staging_tracks.mkdir(parents=True, exist_ok=True)
 
     try:
-        emit(5.0, "Preparando re-separação", f"Decodificando {source_path.name} em {sr} Hz...")
+        emit(5.0, "Preparando nova separação", f"Lendo {source_path.name}...")
         full_audio, sr = load_audio_stereo(source_path, sr=sr)
         target_len = int(full_audio.shape[1])
 
@@ -918,7 +918,7 @@ def reseparate_project(
         save_audio_wav(canon_wav, full_audio, sr=sr, bit_depth=32, peak_limit=False)
 
         def sep_cb(frac: float, _sub: str, msg: str) -> None:
-            emit(8.0 + frac * 68.0, f"Re-separando stems ({engine.value})", msg)
+            emit(8.0 + frac * 68.0, "Separando instrumentos novamente", msg)
 
         sep_res = separate_stems_with_result(
             canonical_wav_path=canon_wav,
@@ -932,11 +932,11 @@ def reseparate_project(
         if cancel_event is not None and cancel_event.is_set():
             raise SeparationCancelledError("Re-separação cancelada pelo usuário.")
 
-        emit(80.0, "Salvando novos stems intermediários", "Gravando float 32-bit sem clipping...")
+        emit(80.0, "Salvando instrumentos", "Organizando faixas separadas...")
         for key, arr in sep_res.stems.items():
             save_audio_wav(staging_raw / f"{key}.wav", arr, sr=sr, bit_depth=32, peak_limit=False)
 
-        emit(88.0, "Aplicando mapa de regiões preservado", "Re-alinhando stems e mantendo cues editados...")
+        emit(88.0, "Mantendo suas edições", "Re-alinhando faixas com suas regiões e avisos...")
         duration_orig = target_len / float(sr)
         existing_raw_bpms = [pt.raw_bpm for pt in project.bpm_curve]
         sorted_regs = sorted(project.regions, key=lambda r: r.start_bar)
@@ -983,7 +983,7 @@ def reseparate_project(
         if cancel_event is not None and cancel_event.is_set():
             raise SeparationCancelledError("Re-separação cancelada pelo usuário.")
 
-        emit(96.0, "Confirmando troca atômica", "Atualizando faixas do projeto...")
+        emit(96.0, "Finalizando", "Atualizando faixas da música...")
         _swap_dir_atomic(staging_raw, pdir / "raw_stems")
         _swap_dir_atomic(staging_tracks, pdir / "tracks")
 
@@ -1006,7 +1006,7 @@ def reseparate_project(
         )
         _apply_render_metadata(project, tempo_res, updated_cues, rendered, eff_trim_start, eff_trim_end, sr)
         save_project_map(project, base_dir=base_dir)
-        emit(100.0, "Concluído", f"Stems atualizados com {sep_res.engine_used} (regiões e cues preservados).")
+        emit(100.0, "Concluído", "Instrumentos atualizados com suas regiões e avisos preservados.")
         return project
     finally:
         if staging_root.exists():
@@ -1063,7 +1063,7 @@ def reanalyze_project_from_raw_stems(
         source_num_samples=source_num_samples,
     )
 
-    emit(15.0, "Reanalisando regiões e andamento", "Executando detector multi-lag harmônico...")
+    emit(15.0, "Reanalisando andamento", "Identificando batidas e compassos...")
     tempo_res = analyze_tempo_regions(
         stems=raw_stems,
         full_audio=full_audio,
@@ -1108,7 +1108,7 @@ def reanalyze_project_from_raw_stems(
         sr=sr,
     )
 
-    emit(50.0, "Alinhando stems", "Verificando bypass zero-warp / RubberBand R3...")
+    emit(50.0, "Alinhando faixas", "Sincronizando instrumentos na grade...")
     quantized_preview, _ = quantize_stems(
         raw_stems,
         tempo_res,
@@ -1133,7 +1133,7 @@ def reanalyze_project_from_raw_stems(
         regencia_settings=project.config.regencia,
     )
 
-    emit(85.0, "Gerando Click e Regência PT-BR", "Sintetizando metrônomo e guia falada neural...")
+    emit(85.0, "Gerando Click e Regência", "Preparando metrônomo e guia falada em Português...")
     rendered = _render_tracks_to_dir(
         tracks_dir=tracks_dir,
         raw_stems=raw_stems,

@@ -8,16 +8,43 @@ interface LoadedTrack {
   source?: AudioBufferSourceNode;
 }
 
+interface PreloadedSlot {
+  projectId: string;
+  versionKey: string;
+  buffers: Map<string, AudioBuffer>;
+  durationSec: number;
+  byteSize: number;
+}
+
+const MAX_PRELOAD_TOTAL_BYTES = 1.6 * 1024 * 1024 * 1024; // 1.6 GiB cap across active + next
+
+function estimateBufferBytes(buf: AudioBuffer): number {
+  return buf.numberOfChannels * buf.length * 4;
+}
+
 /**
  * Sample-accurate Web Audio API multitrack playback engine for MaestroVS.
- * Synchronizes Click, Regência, and all 6 quantized Stems with instant Solo/Mute/Gain/Pan,
- * loop-region playback, and 60fps playhead tracking.
+ * - Authoritative natural end-of-song via AudioBufferSourceNode.onended (immune to rAF throttling).
+ * - Strict 1-slot sequential lookahead preload cache (OQ3 = A) with AbortController & RAM cap.
+ * - Race-safe loadGen guard and explicit per-track load error reporting.
  */
 export class MultitrackAudioEngine {
   private ctx: AudioContext | null = null;
   private masterGain: GainNode | null = null;
   private tracks: Map<string, LoadedTrack> = new Map();
   private mixStates: Record<string, TrackMixState> = {};
+
+  private activeProjectId: string | null = null;
+  private activeVersionKey = "";
+  private activeBytes = 0;
+
+  private preloaded: PreloadedSlot | null = null;
+  private preloadAbort: AbortController | null = null;
+  private preloadGen = 0;
+
+  private loadAbort: AbortController | null = null;
+  private loadGen = 0;
+  private playbackGen = 0;
 
   private isPlaying = false;
   private startCtxTime = 0;
@@ -32,14 +59,25 @@ export class MultitrackAudioEngine {
 
   private rafId: number | null = null;
   private onTimeUpdate?: (timeSec: number, playing: boolean) => void;
+  private onPlaybackEnded?: () => void;
+  private onAudioStateChange?: (state: AudioContextState) => void;
 
-  constructor(onTimeUpdate?: (timeSec: number, playing: boolean) => void) {
+  constructor(
+    onTimeUpdate?: (timeSec: number, playing: boolean) => void,
+    onPlaybackEnded?: () => void,
+    onAudioStateChange?: (state: AudioContextState) => void
+  ) {
     this.onTimeUpdate = onTimeUpdate;
+    this.onPlaybackEnded = onPlaybackEnded;
+    this.onAudioStateChange = onAudioStateChange;
   }
 
   private ensureContext(): AudioContext {
     if (!this.ctx) {
       this.ctx = new AudioContext({ latencyHint: "interactive" });
+      this.ctx.onstatechange = () => {
+        if (this.ctx) this.onAudioStateChange?.(this.ctx.state);
+      };
       this.masterGain = this.ctx.createGain();
       this.masterGain.gain.value = this.masterVolume;
       this.masterGain.connect(this.ctx.destination);
@@ -47,56 +85,211 @@ export class MultitrackAudioEngine {
     return this.ctx;
   }
 
+  private disposeActiveTracks(): void {
+    for (const tr of this.tracks.values()) {
+      try {
+        if (tr.source) {
+          tr.source.onended = null;
+          tr.source.stop();
+          tr.source.buffer = null;
+          tr.source.disconnect();
+        }
+        tr.gainNode.disconnect();
+        tr.panNode.disconnect();
+      } catch {
+        // ignore already disposed nodes
+      }
+    }
+    this.tracks.clear();
+    this.activeBytes = 0;
+    this.activeProjectId = null;
+    this.activeVersionKey = "";
+  }
+
+  private installBuffers(
+    projectId: string,
+    versionKey: string,
+    buffers: Map<string, AudioBuffer>,
+    durationSec: number,
+    mixStates: Record<string, TrackMixState>
+  ): void {
+    const ctx = this.ensureContext();
+    this.disposeActiveTracks();
+    this.mixStates = { ...mixStates };
+    let totalBytes = 0;
+    for (const [id, audioBuf] of buffers.entries()) {
+      const gainNode = ctx.createGain();
+      const panNode = ctx.createStereoPanner();
+      gainNode.connect(panNode);
+      panNode.connect(this.masterGain!);
+      this.tracks.set(id, { buffer: audioBuf, gainNode, panNode });
+      totalBytes += estimateBufferBytes(audioBuf);
+    }
+    this.activeProjectId = projectId;
+    this.activeVersionKey = versionKey;
+    this.activeBytes = totalBytes;
+    this.durationSec = durationSec;
+    this.currentTimeSec = 0;
+    this.startOffsetSec = 0;
+    this.applyAllMixStates();
+    this.onTimeUpdate?.(0, false);
+  }
+
+  invalidateCache(projectId?: string): void {
+    if (!projectId || this.preloaded?.projectId === projectId) {
+      this.preloadGen += 1;
+      this.preloadAbort?.abort();
+      this.preloadAbort = null;
+      this.preloaded?.buffers.clear();
+      this.preloaded = null;
+    }
+  }
+
+  activatePreloaded(
+    projectId: string,
+    versionKey: string,
+    mixStates: Record<string, TrackMixState>
+  ): boolean {
+    if (
+      !this.preloaded ||
+      this.preloaded.projectId !== projectId ||
+      this.preloaded.versionKey !== versionKey
+    ) {
+      return false;
+    }
+    this.stop();
+    this.loadGen += 1;
+    this.loadAbort?.abort();
+    const slot = this.preloaded;
+    this.preloaded = null;
+    this.installBuffers(projectId, versionKey, slot.buffers, slot.durationSec, mixStates);
+    return true;
+  }
+
+  async preloadNextTrackSet(
+    projectId: string,
+    trackInfos: StemTrackInfo[],
+    versionKey: string,
+    cacheBust: number
+  ): Promise<void> {
+    if (
+      this.preloaded &&
+      this.preloaded.projectId === projectId &&
+      this.preloaded.versionKey === versionKey
+    ) {
+      return;
+    }
+    if (this.activeProjectId === projectId && this.activeVersionKey === versionKey) {
+      return;
+    }
+
+    // Cancel any previous preload and free memory before decoding new song
+    this.invalidateCache();
+    const myGen = ++this.preloadGen;
+    const abort = new AbortController();
+    this.preloadAbort = abort;
+
+    const ctx = this.ensureContext();
+    const buffers = new Map<string, AudioBuffer>();
+    let maxDur = 0;
+    let totalBytes = 0;
+
+    try {
+      // Sequential decode (1 track at a time) avoids CPU spikes & dropouts during live playback
+      for (const info of trackInfos) {
+        if (myGen !== this.preloadGen || abort.signal.aborted) {
+          buffers.clear();
+          return;
+        }
+        const res = await fetch(trackWavUrl(projectId, info.id, cacheBust), {
+          signal: abort.signal,
+        });
+        if (!res.ok) {
+          buffers.clear();
+          return;
+        }
+        const arrBuf = await res.arrayBuffer();
+        if (myGen !== this.preloadGen || abort.signal.aborted) {
+          buffers.clear();
+          return;
+        }
+        const audioBuf = await ctx.decodeAudioData(arrBuf);
+        totalBytes += estimateBufferBytes(audioBuf);
+        if (this.activeBytes + totalBytes > MAX_PRELOAD_TOTAL_BYTES) {
+          buffers.clear();
+          return;
+        }
+        buffers.set(info.id, audioBuf);
+        maxDur = Math.max(maxDur, audioBuf.duration);
+        // Yield briefly to keep UI & audio callbacks smooth
+        await new Promise((r) => window.setTimeout(r, 12));
+      }
+      if (myGen !== this.preloadGen || abort.signal.aborted) {
+        buffers.clear();
+        return;
+      }
+      this.preloaded = { projectId, versionKey, buffers, durationSec: maxDur, byteSize: totalBytes };
+    } catch {
+      buffers.clear();
+    } finally {
+      if (this.preloadAbort === abort) {
+        this.preloadAbort = null;
+      }
+    }
+  }
+
   async loadProjectTracks(
     projectId: string,
     trackInfos: StemTrackInfo[],
     mixStates: Record<string, TrackMixState>,
     cacheBust: number,
-    onProgress?: (loaded: number, total: number) => void
+    onProgress?: (loaded: number, total: number) => void,
+    versionKey = ""
   ): Promise<void> {
     this.stop();
+    this.loadAbort?.abort();
+    const abort = new AbortController();
+    this.loadAbort = abort;
+    const myGen = ++this.loadGen;
+
     const ctx = this.ensureContext();
-    this.mixStates = { ...mixStates };
-
-    // Disconnect & drop old AudioBuffer references before decoding new ones
-    for (const tr of this.tracks.values()) {
-      try {
-        tr.gainNode.disconnect();
-        tr.panNode.disconnect();
-        if (tr.source) {
-          tr.source.buffer = null;
-          tr.source.disconnect();
-        }
-      } catch {
-        // ignore
-      }
-    }
-    this.tracks.clear();
-
+    const buffers = new Map<string, AudioBuffer>();
+    const failed: string[] = [];
     let loadedCount = 0;
     let maxDur = 0;
 
-    await Promise.all(
-      trackInfos.map(async (info) => {
-        const res = await fetch(trackWavUrl(projectId, info.id, cacheBust));
-        if (!res.ok) return;
+    // Fetch & decode tracks sequentially to keep transient memory low
+    for (const info of trackInfos) {
+      if (myGen !== this.loadGen || abort.signal.aborted) return;
+      try {
+        const res = await fetch(trackWavUrl(projectId, info.id, cacheBust), {
+          signal: abort.signal,
+        });
+        if (!res.ok) {
+          failed.push(info.name || info.id);
+          continue;
+        }
         const arrBuf = await res.arrayBuffer();
+        if (myGen !== this.loadGen || abort.signal.aborted) return;
         const audioBuf = await ctx.decodeAudioData(arrBuf);
+        buffers.set(info.id, audioBuf);
         maxDur = Math.max(maxDur, audioBuf.duration);
-
-        const gainNode = ctx.createGain();
-        const panNode = ctx.createStereoPanner();
-        gainNode.connect(panNode);
-        panNode.connect(this.masterGain!);
-
-        this.tracks.set(info.id, { buffer: audioBuf, gainNode, panNode });
         loadedCount += 1;
         onProgress?.(loadedCount, trackInfos.length);
-      })
-    );
+      } catch (err) {
+        if (abort.signal.aborted || myGen !== this.loadGen) return;
+        failed.push(info.name || info.id);
+      }
+    }
 
-    this.durationSec = maxDur;
-    this.applyAllMixStates();
+    if (myGen !== this.loadGen || abort.signal.aborted) return;
+    if (buffers.size === 0) {
+      throw new Error("Não foi possível carregar os áudios desta música.");
+    }
+    this.installBuffers(projectId, versionKey, buffers, maxDur, mixStates);
+    if (failed.length > 0) {
+      throw new Error(`Algumas faixas não puderam ser carregadas: ${failed.join(", ")}.`);
+    }
   }
 
   async reloadSingleTrack(projectId: string, trackId: string, cacheBust: number): Promise<void> {
@@ -106,7 +299,9 @@ export class MultitrackAudioEngine {
 
     const ctx = this.ensureContext();
     const res = await fetch(trackWavUrl(projectId, trackId, cacheBust));
-    if (!res.ok) return;
+    if (!res.ok) {
+      throw new Error("Não foi possível atualizar a faixa de áudio.");
+    }
     const arrBuf = await res.arrayBuffer();
     const audioBuf = await ctx.decodeAudioData(arrBuf);
 
@@ -121,12 +316,16 @@ export class MultitrackAudioEngine {
       this.tracks.set(trackId, { buffer: audioBuf, gainNode, panNode });
     }
     let maxDur = 0;
+    let totalBytes = 0;
     for (const tr of this.tracks.values()) {
       maxDur = Math.max(maxDur, tr.buffer.duration);
+      totalBytes += estimateBufferBytes(tr.buffer);
     }
     this.durationSec = maxDur || audioBuf.duration;
+    this.activeBytes = totalBytes;
+    this.invalidateCache(projectId);
     this.applyAllMixStates();
-    if (wasPlaying) this.play(Math.min(pos, this.durationSec));
+    if (wasPlaying) void this.play(Math.min(pos, this.durationSec));
   }
 
   async playVoicePreview(wavBytes: ArrayBuffer): Promise<void> {
@@ -172,22 +371,41 @@ export class MultitrackAudioEngine {
   }
 
   async play(fromSec?: number): Promise<void> {
+    if (this.tracks.size === 0 || this.durationSec <= 0.05) return;
     const ctx = this.ensureContext();
     if (ctx.state === "suspended") {
       await ctx.resume();
     }
     this.stopSourcesOnly();
+    const myPlayGen = ++this.playbackGen;
 
     const offset = Math.max(
       0,
       Math.min(this.durationSec - 0.02, fromSec !== undefined ? fromSec : this.currentTimeSec)
     );
 
+    // Choose longest track as authoritative natural-end trigger (immune to rAF throttling)
+    let authKey: string | null = null;
+    let authDur = -1;
+    for (const [id, tr] of this.tracks.entries()) {
+      if (tr.buffer.duration > authDur) {
+        authDur = tr.buffer.duration;
+        authKey = id;
+      }
+    }
+
     const scheduleAt = ctx.currentTime + 0.025;
-    for (const tr of this.tracks.values()) {
+    for (const [id, tr] of this.tracks.entries()) {
       const src = ctx.createBufferSource();
       src.buffer = tr.buffer;
       src.connect(tr.gainNode);
+      if (id === authKey) {
+        src.onended = () => {
+          if (myPlayGen !== this.playbackGen || !this.isPlaying || this.loopEnabled) return;
+          this.stop();
+          this.onPlaybackEnded?.();
+        };
+      }
       if (offset < tr.buffer.duration) {
         src.start(scheduleAt, offset);
       }
@@ -204,6 +422,7 @@ export class MultitrackAudioEngine {
 
   pause(): void {
     if (!this.isPlaying) return;
+    this.playbackGen += 1;
     this.currentTimeSec = this.getCurrentTime();
     this.stopSourcesOnly();
     this.isPlaying = false;
@@ -212,6 +431,7 @@ export class MultitrackAudioEngine {
   }
 
   stop(): void {
+    this.playbackGen += 1;
     this.stopSourcesOnly();
     this.isPlaying = false;
     this.currentTimeSec = 0;
@@ -244,6 +464,7 @@ export class MultitrackAudioEngine {
     for (const tr of this.tracks.values()) {
       if (tr.source) {
         try {
+          tr.source.onended = null;
           tr.source.stop();
           tr.source.disconnect();
         } catch {
@@ -263,8 +484,9 @@ export class MultitrackAudioEngine {
         void this.play(this.loopStartSec);
         return;
       }
-      if (t >= this.durationSec - 0.03) {
+      if (t >= this.durationSec - 0.02 && !this.loopEnabled) {
         this.stop();
+        this.onPlaybackEnded?.();
         return;
       }
       this.currentTimeSec = t;
@@ -282,7 +504,10 @@ export class MultitrackAudioEngine {
   }
 
   dispose(): void {
+    this.invalidateCache();
+    this.loadAbort?.abort();
     this.stop();
+    this.disposeActiveTracks();
     if (this.ctx) {
       void this.ctx.close();
       this.ctx = null;

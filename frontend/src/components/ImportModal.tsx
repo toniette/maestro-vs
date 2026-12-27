@@ -6,6 +6,7 @@ import type {
   ProcessingConfig,
   SeparationEngine,
 } from "../types";
+import { getEngineLabel, getVoiceLabel } from "../uiLabels";
 
 interface ImportModalProps {
   health: HealthInfo | null;
@@ -103,28 +104,25 @@ export const ImportModal: React.FC<ImportModalProps> = ({
   const edgeOk = health ? (health.edge_tts_available ?? true) : false;
   const espeakOk = health ? (health.espeak_available ?? false) : false;
   const regenciaStatus = !health
-    ? { cls: "warn", label: "Regência PT-BR: Verificando..." }
-    : edgeOk && espeakOk
-      ? { cls: "ok", label: "Regência PT-BR: Neural + Offline" }
-      : edgeOk
-        ? { cls: "warn", label: "Regência PT-BR: Neural (sem offline)" }
-        : espeakOk
-          ? { cls: "warn", label: "Regência PT-BR: Apenas Offline" }
-          : { cls: "warn", label: "Regência PT-BR: Beep Fallback" };
+    ? { cls: "warn", label: "Regência: Verificando..." }
+    : edgeOk
+      ? { cls: "ok", label: "Regência: Pronta" }
+      : espeakOk
+        ? { cls: "warn", label: "Regência: Modo local" }
+        : { cls: "warn", label: "Regência: Indisponível" };
 
   const roformerOk = Boolean(health?.audio_separator_available);
   const cachedCount = health?.cached_models?.length ?? 0;
-  const deviceLabel = (health?.device ?? "cpu").toUpperCase();
-  const isRoformerSelected = engine === "bs_roformer_cascade" || engine === "bs_roformer_sw";
+  const isQualitySelected = engine === "bs_roformer_cascade" || engine === "bs_roformer_sw";
 
   const content = (
     <div className="welcome-card">
       <div className="welcome-header">
         <div>
-          <h1>Criar Versão VS Multipista</h1>
+          <h1>Nova Música VS</h1>
           <p>
-            Importe uma música para separar os stems por instrumento, mapear variações de andamento com
-            quantização por região, gerar click sincronizado e regência falada em Português.
+            Escolha uma música para separar os instrumentos, alinhar o andamento, gerar o click e
+            montar a regência falada em Português.
           </p>
         </div>
         {canClose && (
@@ -134,26 +132,24 @@ export const ImportModal: React.FC<ImportModalProps> = ({
         )}
       </div>
 
-      {/* Engine status strip */}
+      {/* Status strip (no technical names) */}
       <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
-        <span className={`status-pill ${roformerOk ? "ok" : health?.demucs_available ? "warn" : "warn"}`}>
+        <span className={`status-pill ${roformerOk || health?.demucs_available ? "ok" : "warn"}`}>
           {roformerOk
-            ? `BS-RoFormer SOTA: Ativo (${deviceLabel})`
+            ? "Separação: Qualidade de Estúdio"
             : health?.demucs_available
-              ? `Demucs 6-Stems: Ativo (${deviceLabel})`
-              : "Separação: Preview DSP"}
+              ? "Separação: Padrão"
+              : "Separação: Prévia Rápida"}
         </span>
         <span className={`status-pill ${health?.rubberband_available ? "ok" : "warn"}`}>
-          RubberBand R3: {health?.rubberband_available ? "Ativo (+ Bypass)" : "Librosa"}
+          Andamento: {health?.rubberband_available ? "Alta precisão" : "Padrão"}
         </span>
         <span className={`status-pill ${regenciaStatus.cls}`}>{regenciaStatus.label}</span>
         {roformerOk && (
           <span className={`status-pill ${cachedCount >= 2 ? "ok" : "warn"}`}>
             {cachedCount >= 2
-              ? "Modelos SOTA: Pronto offline"
-              : cachedCount === 1
-                ? "Modelos SOTA: 1/2 em cache"
-                : "Modelos SOTA: Download único na 1ª execução"}
+              ? "Recursos prontos offline"
+              : "Download inicial único na 1ª execução"}
           </span>
         )}
       </div>
@@ -211,7 +207,7 @@ export const ImportModal: React.FC<ImportModalProps> = ({
 
       <div className="config-grid-3">
         <div className="field">
-          <label>Perfil de Separação de Stems</label>
+          <label>Qualidade de Separação</label>
           <select
             className="select"
             value={engine}
@@ -221,47 +217,49 @@ export const ImportModal: React.FC<ImportModalProps> = ({
             }}
           >
             <option value="bs_roformer_cascade" disabled={!roformerOk}>
-              Estúdio SOTA — 2 Estágios (BS-RoFormer)
+              {getEngineLabel("bs_roformer_cascade")}
             </option>
             <option value="bs_roformer_sw" disabled={!roformerOk}>
-              SOTA 6 Stems Rápido (BS-RoFormer-SW)
+              {getEngineLabel("bs_roformer_sw")}
             </option>
             <option value="htdemucs_6s" disabled={!health?.demucs_available}>
-              Legado (Demucs 6 Stems)
+              {getEngineLabel("htdemucs_6s")}
             </option>
             <option value="htdemucs" disabled={!health?.demucs_available}>
-              Legado (Demucs 4 Stems)
+              {getEngineLabel("htdemucs")}
             </option>
-            <option value="fast_dsp">Preview Rápido (DSP)</option>
+            <option value="fast_dsp">{getEngineLabel("fast_dsp")}</option>
           </select>
         </div>
 
         <div className="field">
-          <label>Voz da Regência (PT-BR)</label>
+          <label>Voz da Regência</label>
           <select className="select" value={voice} onChange={(e) => setVoice(e.target.value)}>
             {(health?.voices?.length
               ? health.voices
-              : [{ id: "pt-BR-AntonioNeural", name: "Antônio (PT-BR Masculino)", engine: "edge-tts" }]
+              : [{ id: "pt-BR-AntonioNeural", name: "Antônio", engine: "edge-tts" }]
             ).map((v) => (
               <option key={v.id} value={v.id} disabled={v.available === false}>
-                {v.available === false ? `${v.name} (indisponível)` : v.name}
+                {v.available === false
+                  ? `${getVoiceLabel(v.id, v.name)} (indisponível)`
+                  : getVoiceLabel(v.id, v.name)}
               </option>
             ))}
           </select>
         </div>
 
         <div className="field">
-          <label>Click & Pré-Contagem</label>
+          <label>Click & Contagem Inicial</label>
           <div style={{ display: "flex", gap: 6 }}>
             <select
               className="select"
               value={clickPreset}
               onChange={(e) => setClickPreset(e.target.value as ClickPreset)}
             >
-              <option value="ableton_wood">Woodblock</option>
-              <option value="digital_beep">Beep</option>
-              <option value="rimshot">Rimshot</option>
-              <option value="cowbell">Cowbell</option>
+              <option value="ableton_wood">Madeira</option>
+              <option value="digital_beep">Eletrônico</option>
+              <option value="rimshot">Aro</option>
+              <option value="cowbell">Sino</option>
             </select>
             <select
               className="select input-mono"
@@ -269,23 +267,22 @@ export const ImportModal: React.FC<ImportModalProps> = ({
               value={countInBars}
               onChange={(e) => setCountInBars(parseInt(e.target.value, 10))}
             >
-              <option value={0}>0c</option>
-              <option value={1}>1c</option>
-              <option value={2}>2c</option>
-              <option value={3}>3c</option>
-              <option value={4}>4c</option>
+              <option value={0}>0 comp.</option>
+              <option value={1}>1 comp.</option>
+              <option value={2}>2 comp.</option>
+              <option value={3}>3 comp.</option>
+              <option value={4}>4 comp.</option>
             </select>
           </div>
         </div>
       </div>
 
-      {isRoformerSelected && deviceLabel === "CPU" && (
+      {isQualitySelected && (
         <div style={{ fontSize: 11.5, color: "var(--text-secondary)", lineHeight: 1.45 }}>
-          Execução local em <strong>CPU</strong>: a separação SOTA em{" "}
-          {engine === "bs_roformer_cascade" ? "2 estágios" : "passe único"} prioriza qualidade máxima
-          para palco e pode levar vários minutos por música (cancelável a qualquer momento).
+          Esta opção prioriza máxima fidelidade dos instrumentos e pode levar mais tempo para
+          concluir (você pode cancelar quando quiser).
           {cachedCount < (engine === "bs_roformer_cascade" ? 2 : 1) &&
-            " Na 1ª execução é necessária internet para baixar os checkpoints no cache persistente."}
+            " Na primeira vez, mantenha conexão com a internet para preparar os recursos."}
         </div>
       )}
 
@@ -311,11 +308,11 @@ export const ImportModal: React.FC<ImportModalProps> = ({
         <button
           id="btn-generate-demo"
           className="btn btn-secondary"
-          onClick={() => onSubmitDemo("Demo · Novo Dia (Multi-BPM)", buildConfig("fast_dsp"))}
-          title="Usa Preview Rápido (fast_dsp) para sintetizar uma música de teste multi-BPM instantaneamente"
+          onClick={() => onSubmitDemo("Demo · Novo Dia", buildConfig("fast_dsp"))}
+          title="Cria uma música de demonstração instantânea para testar o aplicativo"
         >
           <Sparkles size={15} color="#fbbf24" />
-          Gerar Demo (Preview DSP)
+          Gerar Demonstração Rápida
         </button>
 
         <button

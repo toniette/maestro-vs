@@ -1,0 +1,122 @@
+import { describe, expect, it } from "vitest";
+import type { TempoRegion } from "../types";
+import {
+  barBeatToQuantTime,
+  computeCueTimes,
+  quantTimeToSnappedBarBeat,
+} from "../utils/timelineGrid";
+
+const MULTI_REGIONS: TempoRegion[] = [
+  {
+    id: "r1",
+    name: "Intro 4/4",
+    start_bar: 1,
+    end_bar: 5, // bars 1..4 (16 beats at 120 BPM = 8.0s)
+    original_bpm: 120,
+    target_bpm: 120,
+    time_signature_num: 4,
+    time_signature_den: 4,
+    start_time_orig: 2,
+    end_time_orig: 10,
+    start_time_quant: 2.0,
+    end_time_quant: 10.0,
+    color: "#3b82f6",
+    section_type: "intro",
+  },
+  {
+    id: "r2",
+    name: "Valsa 3/4",
+    start_bar: 5,
+    end_bar: 9, // bars 5..8 (12 beats at 90 BPM = 8.0s)
+    original_bpm: 90,
+    target_bpm: 90,
+    time_signature_num: 3,
+    time_signature_den: 4,
+    start_time_orig: 10,
+    end_time_orig: 18,
+    start_time_quant: 10.0,
+    end_time_quant: 18.0,
+    color: "#10b981",
+    section_type: "verse",
+  },
+  {
+    id: "r3",
+    name: "Final 6/8",
+    start_bar: 9,
+    end_bar: 11, // bars 9..10 (12 beats at 150 BPM = 4.8s)
+    original_bpm: 150,
+    target_bpm: 150,
+    time_signature_num: 6,
+    time_signature_den: 8,
+    start_time_orig: 18,
+    end_time_orig: 22.8,
+    start_time_quant: 18.0,
+    end_time_quant: 22.8,
+    color: "#f59e0b",
+    section_type: "outro",
+  },
+];
+
+describe("timelineGrid", () => {
+  it("maps bar/beat accurately across multi-BPM and multi-meter regions", () => {
+    expect(barBeatToQuantTime(1, 1, MULTI_REGIONS)).toBe(2.0);
+    expect(barBeatToQuantTime(2, 3, MULTI_REGIONS)).toBe(5.0);
+    expect(barBeatToQuantTime(5, 1, MULTI_REGIONS)).toBe(10.0);
+    expect(barBeatToQuantTime(6, 2, MULTI_REGIONS)).toBeCloseTo(12.6667, 4);
+    expect(barBeatToQuantTime(9, 4, MULTI_REGIONS)).toBeCloseTo(19.2, 4);
+  });
+
+  it("computes cue speak time using the active region BPM and clamps at 0", () => {
+    const c1 = computeCueTimes(5, 1, 2, MULTI_REGIONS);
+    expect(c1.time_quant).toBe(10.0);
+    // Region r2 is 90 BPM -> 1 beat = 0.6667s -> 2 beats = 1.3333s
+    expect(c1.speak_time_quant).toBeCloseTo(8.6667, 3);
+
+    const c0 = computeCueTimes(1, 1, 10, MULTI_REGIONS);
+    expect(c0.speak_time_quant).toBe(0);
+  });
+
+  it("snaps drag times to the nearest whole beat inside multi-meter regions", () => {
+    // 120 BPM in r1: 0.5s/beat. t=2.74 -> beat 1.48 -> rounds to 1 (Bar 1 Beat 2 = 2.5s)
+    const s1 = quantTimeToSnappedBarBeat(2.74, MULTI_REGIONS, 22.8, 2);
+    expect(s1.event_bar).toBe(1);
+    expect(s1.event_beat).toBe(2);
+    expect(s1.time_quant).toBe(2.5);
+
+    // 90 BPM in r2 (3/4): t=10.6667 + 0.25 -> Bar 5 Beat 2
+    const s2 = quantTimeToSnappedBarBeat(10.9, MULTI_REGIONS, 22.8, 2);
+    expect(s2.event_bar).toBe(5);
+    expect(s2.event_beat).toBe(2);
+
+    // 150 BPM in r3 (6/8): 0.4s/beat. t=18 + 5*0.4 = 20.0 -> Bar 9 Beat 6
+    const s3 = quantTimeToSnappedBarBeat(19.95, MULTI_REGIONS, 22.8, 2);
+    expect(s3.event_bar).toBe(9);
+    expect(s3.event_beat).toBe(6);
+  });
+
+  it("rolls over cleanly across region boundary onto the next region downbeat", () => {
+    // Right before 10.0s (last beat of r1 ends at 10.0s -> rounds up to Bar 5 Beat 1)
+    const snapped = quantTimeToSnappedBarBeat(9.82, MULTI_REGIONS, 22.8, 2);
+    expect(snapped.event_bar).toBe(5);
+    expect(snapped.event_beat).toBe(1);
+    expect(snapped.time_quant).toBe(10.0);
+
+    // Boundary between r2 (3/4) and r3 (6/8)
+    const snapped2 = quantTimeToSnappedBarBeat(17.85, MULTI_REGIONS, 22.8, 2);
+    expect(snapped2.event_bar).toBe(9);
+    expect(snapped2.event_beat).toBe(1);
+    expect(snapped2.time_quant).toBe(18.0);
+  });
+
+  it("clamps dragged cues to [Bar 1 Beat 1, totalDurationSec - 0.01)", () => {
+    const startClamped = quantTimeToSnappedBarBeat(0.1, MULTI_REGIONS, 22.8, 2);
+    expect(startClamped.event_bar).toBe(1);
+    expect(startClamped.event_beat).toBe(1);
+    expect(startClamped.time_quant).toBe(2.0);
+
+    const endClamped = quantTimeToSnappedBarBeat(99.0, MULTI_REGIONS, 22.8, 2);
+    expect(endClamped.time_quant).toBeLessThan(22.79);
+    expect(endClamped.event_bar).toBe(10);
+    expect(endClamped.event_beat).toBe(6);
+  });
+});

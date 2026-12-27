@@ -1,21 +1,29 @@
 import React from "react";
-import type { StemTrackInfo, TrackMixState } from "../types";
+import type { AppMode, StemTrackInfo, TrackMixState } from "../types";
+import { formatPanLabel } from "../uiLabels";
 
 interface TrackHeaderProps {
+  mode: AppMode;
+  isPlaying: boolean;
   track: StemTrackInfo;
   mix: TrackMixState;
+  hasOverride?: boolean;
   onChangeMix: (trackId: string, patch: Partial<TrackMixState>) => void;
 }
 
-function formatPan(pan: number): string {
-  if (Math.abs(pan) < 0.06) return "C";
-  const pct = Math.round(Math.abs(pan) * 100);
-  return pan < 0 ? `L${pct}` : `R${pct}`;
-}
+export const TrackHeader: React.FC<TrackHeaderProps> = ({
+  mode,
+  isPlaying,
+  track,
+  mix,
+  hasOverride = false,
+  onChangeMix,
+}) => {
+  const isShow = mode === "show";
+  const hideSolo = isShow && isPlaying;
 
-export const TrackHeader: React.FC<TrackHeaderProps> = ({ track, mix, onChangeMix }) => {
   return (
-    <div className="track-header-card">
+    <div className={`track-header-card ${isShow ? "show-mode" : ""}`}>
       <div className="track-color-bar" style={{ background: track.color }} />
 
       <div className="track-header-top">
@@ -23,24 +31,35 @@ export const TrackHeader: React.FC<TrackHeaderProps> = ({ track, mix, onChangeMi
           <span className="track-name" title={track.name}>
             {track.name}
           </span>
-          <span className="track-tag">{track.category === "guide" ? "GUIA" : "STEM"}</span>
+          {hasOverride && <span className="override-dot" title="Ajuste próprio desta música" />}
+          <span className="track-tag">{track.category === "guide" ? "GUIA" : "FAIXA"}</span>
         </div>
 
         <div className="ms-group">
           <button
-            className={`ms-btn ${mix.muted ? "mute-on" : ""}`}
-            onClick={() => onChangeMix(track.id, { muted: !mix.muted })}
+            type="button"
+            className={`ms-btn ${isShow ? "stage-mute" : ""} ${mix.muted ? "mute-on" : ""}`}
+            onClick={(e) => {
+              e.currentTarget.blur();
+              onChangeMix(track.id, { muted: !mix.muted });
+            }}
             title="Silenciar faixa (Mute)"
           >
             M
           </button>
-          <button
-            className={`ms-btn ${mix.solo ? "solo-on" : ""}`}
-            onClick={() => onChangeMix(track.id, { solo: !mix.solo })}
-            title="Isolar faixa (Solo)"
-          >
-            S
-          </button>
+          {!hideSolo && (
+            <button
+              type="button"
+              className={`ms-btn ${mix.solo ? "solo-on" : ""}`}
+              onClick={(e) => {
+                e.currentTarget.blur();
+                onChangeMix(track.id, { solo: !mix.solo });
+              }}
+              title="Ouvir só esta faixa (Solo)"
+            >
+              S
+            </button>
+          )}
         </div>
       </div>
 
@@ -53,12 +72,13 @@ export const TrackHeader: React.FC<TrackHeaderProps> = ({ track, mix, onChangeMi
             max={1.3}
             step={0.02}
             value={mix.volume}
+            onWheel={(e) => e.currentTarget.blur()}
             onChange={(e) => onChangeMix(track.id, { volume: parseFloat(e.target.value) })}
           />
           <span className="mini-label">{Math.round(mix.volume * 100)}</span>
         </div>
 
-        <div className="pan-wrap" title={`Pan Estéreo: ${formatPan(mix.pan)}`}>
+        <div className="pan-wrap" title={`Balanço E/D: ${formatPanLabel(mix.pan)}`}>
           <input
             type="range"
             className="studio-slider"
@@ -66,9 +86,10 @@ export const TrackHeader: React.FC<TrackHeaderProps> = ({ track, mix, onChangeMi
             max={1}
             step={0.1}
             value={mix.pan}
+            onWheel={(e) => e.currentTarget.blur()}
             onChange={(e) => onChangeMix(track.id, { pan: parseFloat(e.target.value) })}
           />
-          <span className="mini-label">{formatPan(mix.pan)}</span>
+          <span className="mini-label">{formatPanLabel(mix.pan)}</span>
         </div>
       </div>
     </div>

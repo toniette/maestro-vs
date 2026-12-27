@@ -232,6 +232,51 @@ export interface TrackMixState {
   solo: boolean;
 }
 
+export type AppMode = "studio" | "show";
+
+export interface PartialTrackMixOverride {
+  volume?: number;
+  pan?: number;
+  muted?: boolean;
+}
+
+export interface ShowTrackMixDefaults {
+  volume: number;
+  pan: number;
+  muted: boolean;
+}
+
+export interface ShowSongItem {
+  id: string;
+  type: "song";
+  project_id: string;
+  cached_title: string;
+  key?: string | null;
+  notes: string;
+  mix_overrides: Record<string, PartialTrackMixOverride>;
+}
+
+export interface ShowDividerItem {
+  id: string;
+  type: "divider";
+  divider_kind: "section" | "break";
+  label: string;
+  notes: string;
+}
+
+export type ShowItem = ShowSongItem | ShowDividerItem;
+
+export interface ShowPlan {
+  schema_version: number;
+  show_id: string;
+  name: string;
+  created_at: string;
+  updated_at: string;
+  master_volume: number;
+  default_mix: Record<string, ShowTrackMixDefaults>;
+  items: ShowItem[];
+}
+
 export interface ExportRequest {
   output_dir?: string | null;
   sample_rate: number;

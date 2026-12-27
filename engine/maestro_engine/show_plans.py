@@ -1,0 +1,199 @@
+from __future__ import annotations
+
+import json
+import logging
+import os
+import re
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Annotated, Any, Dict, List, Literal, Optional, Union
+
+from pydantic import BaseModel, Field, field_validator
+
+from .stems_catalog import ALL_TRACK_IDS
+
+logger = logging.getLogger(__name__)
+
+SAFE_ID_RE = re.compile(r"^[a-zA-Z0-9_-]+$")
+
+
+def validate_show_id(show_id: str) -> str:
+    if not show_id or not SAFE_ID_RE.match(show_id):
+        raise ValueError(f"Identificador de plano de show inválido: '{show_id}'.")
+    return show_id
+
+
+class PartialTrackMixOverride(BaseModel):
+    volume: Optional[float] = Field(default=None, ge=0.0, le=1.35)
+    pan: Optional[float] = Field(default=None, ge=-1.0, le=1.0)
+    muted: Optional[bool] = None
+
+
+class ShowTrackMixDefaults(BaseModel):
+    volume: float = Field(default=0.85, ge=0.0, le=1.35)
+    pan: float = Field(default=0.0, ge=-1.0, le=1.0)
+    muted: bool = False
+
+
+class ShowSongItem(BaseModel):
+    id: str = Field(default_factory=lambda: f"item_{uuid.uuid4().hex[:8]}")
+    type: Literal["song"] = "song"
+    project_id: str
+    cached_title: str = ""
+    key: Optional[str] = Field(default=None, max_length=16)
+    notes: str = Field(default="", max_length=500)
+    mix_overrides: Dict[str, PartialTrackMixOverride] = Field(default_factory=dict)
+
+
+class ShowDividerItem(BaseModel):
+    id: str = Field(default_factory=lambda: f"item_{uuid.uuid4().hex[:8]}")
+    type: Literal["divider"] = "divider"
+    divider_kind: Literal["section", "break"] = "section"
+    label: str = Field(default="Novo Bloco", max_length=80)
+    notes: str = Field(default="", max_length=500)
+
+
+ShowItem = Annotated[Union[ShowSongItem, ShowDividerItem], Field(discriminator="type")]
+
+
+class ShowPlan(BaseModel):
+    schema_version: int = 1
+    show_id: str = Field(default_factory=lambda: f"show_{uuid.uuid4().hex[:10]}")
+    name: str = Field(min_length=1, max_length=80)
+    created_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+    updated_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+    master_volume: float = Field(default=0.9, ge=0.0, le=1.2)
+    default_mix: Dict[str, ShowTrackMixDefaults] = Field(default_factory=dict)
+    items: List[ShowItem] = Field(default_factory=list)
+
+    @field_validator("show_id")
+    @classmethod
+    def _check_show_id(cls, value: str) -> str:
+        return validate_show_id(value)
+
+
+def _strip_solo_fields(raw: Dict[str, Any]) -> Dict[str, Any]:
+    """Ensure transient solo flags are never persisted in Show Plans."""
+    data = dict(raw)
+    def_mix = data.get("default_mix")
+    if isinstance(def_mix, dict):
+        cleaned_def: Dict[str, Any] = {}
+        for k, v in def_mix.items():
+            if k in ALL_TRACK_IDS and isinstance(v, dict):
+                cleaned_def[k] = {fk: fv for fk, fv in v.items() if fk in {"volume", "pan", "muted"}}
+        data["default_mix"] = cleaned_def
+
+    items = data.get("items")
+    if isinstance(items, list):
+        cleaned_items: List[Any] = []
+        for item in items:
+            if isinstance(item, dict) and item.get("type") == "song" and isinstance(item.get("mix_overrides"), dict):
+                ov: Dict[str, Any] = {}
+                for k, v in item["mix_overrides"].items():
+                    if k in ALL_TRACK_IDS and isinstance(v, dict):
+                        sparse = {fk: fv for fk, fv in v.items() if fk in {"volume", "pan", "muted"} and fv is not None}
+                        if sparse:
+                            ov[k] = sparse
+                new_item = dict(item)
+                new_item["mix_overrides"] = ov
+                cleaned_items.append(new_item)
+            else:
+                cleaned_items.append(item)
+        data["items"] = cleaned_items
+    return data
+
+
+def migrate_show_plan(raw: Dict[str, Any]) -> Dict[str, Any]:
+    """Idempotently migrate show plan dicts to schema_version=1 and strip transient solo fields."""
+    data = _strip_solo_fields(raw)
+    version = int(data.get("schema_version") or 1)
+    if version < 1:
+        data["schema_version"] = 1
+    data.setdefault("schema_version", 1)
+    data.setdefault("master_volume", 0.9)
+    data.setdefault("default_mix", {})
+    data.setdefault("items", [])
+    now = datetime.now(timezone.utc).isoformat()
+    data.setdefault("created_at", now)
+    data.setdefault("updated_at", now)
+    return data
+
+
+def _show_path(show_id: str, base_dir: Path) -> Path:
+    safe_id = validate_show_id(show_id)
+    return base_dir / f"{safe_id}.json"
+
+
+def save_show_plan(plan: ShowPlan, base_dir: Path) -> Path:
+    base_dir.mkdir(parents=True, exist_ok=True)
+    safe_id = validate_show_id(plan.show_id)
+    plan.updated_at = datetime.now(timezone.utc).isoformat()
+    # Re-validate after stripping any transient solo values
+    cleaned = ShowPlan.model_validate(migrate_show_plan(plan.model_dump()))
+    target = base_dir / f"{safe_id}.json"
+    tmp = base_dir / f".{safe_id}_{uuid.uuid4().hex[:8]}.json.tmp"
+    tmp.write_text(cleaned.model_dump_json(indent=2), encoding="utf-8")
+    os.replace(tmp, target)
+    return target
+
+
+def load_show_plan(show_id: str, base_dir: Path) -> ShowPlan:
+    path = _show_path(show_id, base_dir)
+    if not path.exists():
+        raise FileNotFoundError(f"Plano de show '{show_id}' não encontrado.")
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    return ShowPlan.model_validate(migrate_show_plan(raw))
+
+
+def list_show_plans(base_dir: Path) -> List[ShowPlan]:
+    if not base_dir.exists():
+        return []
+    plans: List[ShowPlan] = []
+    for path in base_dir.glob("*.json"):
+        if path.name.startswith("."):
+            continue
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            plans.append(ShowPlan.model_validate(migrate_show_plan(raw)))
+        except Exception as exc:
+            logger.warning("Failed to load show plan %s: %s", path, exc)
+            continue
+    plans.sort(key=lambda p: p.updated_at or "", reverse=True)
+    return plans
+
+
+def duplicate_show_plan(show_id: str, base_dir: Path) -> ShowPlan:
+    orig = load_show_plan(show_id, base_dir)
+    new_items: List[ShowItem] = []
+    for item in orig.items:
+        dumped = item.model_dump()
+        dumped["id"] = f"item_{uuid.uuid4().hex[:8]}"
+        if dumped["type"] == "song":
+            new_items.append(ShowSongItem.model_validate(dumped))
+        else:
+            new_items.append(ShowDividerItem.model_validate(dumped))
+
+    base_name = orig.name.strip()
+    suffix = " (Cópia)"
+    new_name = (base_name[: max(1, 80 - len(suffix))] + suffix) if len(base_name) + len(suffix) > 80 else (base_name + suffix)
+    now = datetime.now(timezone.utc).isoformat()
+    copy = ShowPlan(
+        schema_version=1,
+        show_id=f"show_{uuid.uuid4().hex[:10]}",
+        name=new_name,
+        created_at=now,
+        updated_at=now,
+        master_volume=orig.master_volume,
+        default_mix={k: v.model_copy(deep=True) for k, v in orig.default_mix.items()},
+        items=new_items,
+    )
+    save_show_plan(copy, base_dir)
+    return copy
+
+
+def delete_show_plan(show_id: str, base_dir: Path) -> None:
+    path = _show_path(show_id, base_dir)
+    if not path.exists():
+        raise FileNotFoundError(f"Plano de show '{show_id}' não encontrado.")
+    path.unlink()

@@ -9,9 +9,11 @@ import type {
   ProjectMap,
   RegenciaSettings,
   SeparationEngine,
+  ShowPlan,
   TempoRegion,
   TrimSettings,
 } from "./types";
+import { getFriendlyErrorMessage } from "./uiLabels";
 
 let baseApiUrl = "";
 
@@ -42,7 +44,7 @@ async function handleJson<T>(res: Response): Promise<T> {
     } catch {
       // raw text
     }
-    throw new Error(msg || `Erro HTTP ${res.status}`);
+    throw new Error(getFriendlyErrorMessage(msg || `Erro ${res.status}`));
   }
   return res.json() as Promise<T>;
 }
@@ -204,4 +206,38 @@ export async function exportMultitrack(
 
 export function trackWavUrl(projectId: string, trackId: string, cacheBust: number): string {
   return apiUrl(`/api/projects/${projectId}/tracks/${trackId}.wav?v=${cacheBust}`);
+}
+
+export async function fetchShows(): Promise<ShowPlan[]> {
+  return handleJson<ShowPlan[]>(await fetch(apiUrl("/api/shows")));
+}
+
+export async function createShow(plan: Partial<ShowPlan> & { name: string }): Promise<ShowPlan> {
+  return handleJson<ShowPlan>(
+    await fetch(apiUrl("/api/shows"), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(plan),
+    })
+  );
+}
+
+export async function updateShow(showId: string, plan: ShowPlan): Promise<ShowPlan> {
+  return handleJson<ShowPlan>(
+    await fetch(apiUrl(`/api/shows/${showId}`), {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(plan),
+    })
+  );
+}
+
+export async function duplicateShow(showId: string): Promise<ShowPlan> {
+  return handleJson<ShowPlan>(
+    await fetch(apiUrl(`/api/shows/${showId}/duplicate`), { method: "POST" })
+  );
+}
+
+export async function deleteShow(showId: string): Promise<void> {
+  await handleJson(await fetch(apiUrl(`/api/shows/${showId}`), { method: "DELETE" }));
 }

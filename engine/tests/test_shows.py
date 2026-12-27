@@ -1,0 +1,159 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+from maestro_engine import pipeline, server, show_plans
+from maestro_engine.models import ProjectMap
+from maestro_engine.show_plans import (
+    PartialTrackMixOverride,
+    ShowDividerItem,
+    ShowPlan,
+    ShowSongItem,
+    ShowTrackMixDefaults,
+    migrate_show_plan,
+)
+
+
+def test_show_plan_crud_duplicate_and_solo_stripping(tmp_path: Path, monkeypatch):
+    shows_dir = tmp_path / "shows"
+    projects_dir = tmp_path / "projects"
+    monkeypatch.setattr(server, "SHOWS_BASE_DIR", shows_dir)
+    monkeypatch.setattr(server, "PROJECTS_BASE_DIR", projects_dir)
+
+    client = TestClient(server.app)
+
+    # Create a show plan with duplicate song entries, divider, and transient solo field injected in JSON
+    payload = {
+        "name": "Sábado · Bar Central",
+        "master_volume": 0.95,
+        "default_mix": {
+            "vocals": {"volume": 0.85, "pan": 1.0, "muted": True, "solo": True},
+            "click": {"volume": 0.9, "pan": -1.0, "muted": False},
+        },
+        "items": [
+            {
+                "id": "item_a",
+                "type": "song",
+                "project_id": "vs_song1",
+                "cached_title": "Então Foge",
+                "key": "G",
+                "notes": "Entrada no violão",
+                "mix_overrides": {"piano": {"volume": 1.1, "solo": True}},
+            },
+            {
+                "id": "item_div",
+                "type": "divider",
+                "divider_kind": "break",
+                "label": "Pausa / Fala",
+                "notes": "2 minutos",
+            },
+            {
+                "id": "item_b",
+                "type": "song",
+                "project_id": "vs_song1",
+                "cached_title": "Então Foge (Bis)",
+                "key": "A",
+                "notes": "Meio tom acima",
+                "mix_overrides": {"vocals": {"muted": False}},
+            },
+        ],
+    }
+
+    r_create = client.post("/api/shows", json=payload)
+    assert r_create.status_code == 201, r_create.text
+    created = r_create.json()
+    show_id = created["show_id"]
+    assert created["schema_version"] == 1
+    assert "solo" not in created["default_mix"]["vocals"]
+    assert "solo" not in created["items"][0]["mix_overrides"]["piano"]
+
+    # List returns created show
+    r_list = client.get("/api/shows")
+    assert r_list.status_code == 200
+    assert [s["show_id"] for s in r_list.json()] == [show_id]
+
+    # Duplicate generates fresh show_id and fresh item IDs
+    r_dup = client.post(f"/api/shows/{show_id}/duplicate")
+    assert r_dup.status_code == 201
+    dup = r_dup.json()
+    assert dup["show_id"] != show_id
+    assert dup["name"].endswith("(Cópia)")
+    orig_item_ids = {i["id"] for i in created["items"]}
+    dup_item_ids = {i["id"] for i in dup["items"]}
+    assert orig_item_ids.isdisjoint(dup_item_ids)
+
+    # Update name & notes
+    created["name"] = "Domingo · Teatro"
+    r_upd = client.put(f"/api/shows/{show_id}", json=created)
+    assert r_upd.status_code == 200
+    assert r_upd.json()["name"] == "Domingo · Teatro"
+
+    # Delete copy
+    r_del = client.delete(f"/api/shows/{dup['show_id']}")
+    assert r_del.status_code == 200
+    assert r_del.json()["deleted"] is True
+    assert client.get(f"/api/shows/{dup['show_id']}").status_code == 404
+
+
+def test_show_plan_isolation_from_projects_and_orphan_survival(tmp_path: Path, monkeypatch):
+    projects_dir = tmp_path / "projects"
+    shows_dir = tmp_path / "shows"
+    monkeypatch.setattr(server, "PROJECTS_BASE_DIR", projects_dir)
+    monkeypatch.setattr(server, "SHOWS_BASE_DIR", shows_dir)
+
+    proj = ProjectMap(
+        project_id="vs_del",
+        title="Música Temporária",
+        source_filename="s.wav",
+        created_at="2026-12-27T00:00:00Z",
+    )
+    pipeline.save_project_map(proj, base_dir=projects_dir)
+
+    plan = ShowPlan(
+        name="Show Teste",
+        default_mix={"click": ShowTrackMixDefaults(volume=0.9, pan=-1.0, muted=False)},
+        items=[
+            ShowSongItem(project_id="vs_del", cached_title="Música Temporária", key="D", mix_overrides={"piano": PartialTrackMixOverride(volume=1.0)}),
+            ShowDividerItem(divider_kind="section", label="Bloco 2"),
+        ],
+    )
+    show_plans.save_show_plan(plan, shows_dir)
+
+    # list_projects must NOT see shows dir
+    assert [p.project_id for p in pipeline.list_projects(base_dir=projects_dir)] == ["vs_del"]
+
+    # Deleting project must NOT delete or break Show Plan
+    client = TestClient(server.app)
+    assert client.delete("/api/projects/vs_del").status_code == 200
+    loaded = show_plans.load_show_plan(plan.show_id, shows_dir)
+    assert len(loaded.items) == 2
+    assert loaded.items[0].project_id == "vs_del"
+    assert loaded.items[0].cached_title == "Música Temporária"
+
+
+def test_show_id_path_traversal_rejected(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(server, "SHOWS_BASE_DIR", tmp_path / "shows")
+    with pytest.raises(ValueError):
+        show_plans.validate_show_id("../evil")
+    with pytest.raises(ValueError):
+        show_plans.validate_show_id("foo/bar")
+    client = TestClient(server.app)
+    assert client.get("/api/shows/bad..id").status_code == 400
+
+
+def test_migrate_show_plan_idempotent():
+    raw = {
+        "show_id": "show_abc",
+        "name": "Legado",
+        "default_mix": {"drums": {"muted": True, "solo": True, "volume": 0.7}},
+        "items": [],
+    }
+    m1 = migrate_show_plan(raw)
+    m2 = migrate_show_plan(m1)
+    assert m1 == m2
+    assert m1["schema_version"] == 1
+    assert "solo" not in m1["default_mix"]["drums"]

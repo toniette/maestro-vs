@@ -108,10 +108,10 @@ export const ExportInspector: React.FC<ExportInspectorProps> = ({
                 onChangeClickSettings({ ...clickSettings, preset: e.target.value as ClickPreset })
               }
             >
-              <option value="ableton_wood">Woodblock</option>
-              <option value="digital_beep">Digital Beep</option>
-              <option value="rimshot">Rimshot</option>
-              <option value="cowbell">Cowbell</option>
+              <option value="ableton_wood">Madeira (Clássico)</option>
+              <option value="digital_beep">Eletrônico</option>
+              <option value="rimshot">Aro de Caixa</option>
+              <option value="cowbell">Sino</option>
             </select>
           </div>
           <div className="field">
@@ -155,7 +155,7 @@ export const ExportInspector: React.FC<ExportInspectorProps> = ({
           </div>
           <div className="field" style={{ justifyContent: "flex-end" }}>
             <label className="checkbox-row">
-              <span>Acentuar T1</span>
+              <span>Marcar tempo 1</span>
               <input
                 type="checkbox"
                 checked={clickSettings.accent_downbeat}
@@ -197,11 +197,11 @@ export const ExportInspector: React.FC<ExportInspectorProps> = ({
         </div>
 
         <div style={{ fontSize: 10.5, color: "var(--text-muted)", fontFamily: "var(--font-mono)", lineHeight: 1.45 }}>
-          Pré-roll: {project.lead_in_bars ?? project.count_in_bars}c (
+          Entrada: {project.lead_in_bars ?? project.count_in_bars} comp. (
           {project.announcement_bars ?? 0} anúncio + {project.config.click.count_in_bars} cont.) ·
-          Duração uniforme: {project.total_duration_sec.toFixed(2)}s
+          Duração final: {project.total_duration_sec.toFixed(1)}s
           {project.click_stop_sample != null && (
-            <> · Click até {(project.click_stop_sample / (project.sample_rate || 44100)).toFixed(2)}s</>
+            <> · Click até {(project.click_stop_sample / (project.sample_rate || 44100)).toFixed(1)}s</>
           )}
         </div>
 
@@ -251,7 +251,7 @@ export const ExportInspector: React.FC<ExportInspectorProps> = ({
 
         <div style={{ borderTop: "1px solid var(--border-subtle)", paddingTop: 8 }}>
           <label className="checkbox-row">
-            <span>Gerar Guia combinada (03_Click_e_Regencia.wav)</span>
+            <span>Gerar guia combinada (Click + Regência)</span>
             <input
               type="checkbox"
               checked={includeCombinedGuide}
@@ -259,7 +259,7 @@ export const ExportInspector: React.FC<ExportInspectorProps> = ({
             />
           </label>
           <label className="checkbox-row">
-            <span>Gerar Mix VS sem Click (10_VS_Mix_Sem_Click.wav)</span>
+            <span>Gerar mix da banda sem Click</span>
             <input
               type="checkbox"
               checked={includeVsMix}

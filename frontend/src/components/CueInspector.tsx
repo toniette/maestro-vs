@@ -1,9 +1,12 @@
 import React, { useMemo, useState } from "react";
 import { Plus, RefreshCw, Trash2, Volume2 } from "lucide-react";
-import type { CueCategory, CueEvent, RegenciaSettings, VoiceOption } from "../types";
+import type { CueCategory, CueEvent, RegenciaSettings, TempoRegion, VoiceOption } from "../types";
+import { getVoiceLabel } from "../uiLabels";
+import { computeCueTimes } from "../utils/timelineGrid";
 
 interface CueInspectorProps {
   cues: CueEvent[];
+  regions: TempoRegion[];
   selectedCueId: string | null;
   currentBar: number;
   currentBeat: number;
@@ -49,13 +52,14 @@ const CATEGORY_LABELS: Record<CueCategory, string> = {
   solo: "Solo",
   virada: "Virada",
   frase: "Frase",
-  pausa: "Pausa / Break",
+  pausa: "Pausa",
   andamento: "Andamento",
   personalizado: "Personalizado",
 };
 
 export const CueInspector: React.FC<CueInspectorProps> = ({
   cues,
+  regions,
   selectedCueId,
   currentBar,
   currentBeat,
@@ -86,21 +90,44 @@ export const CueInspector: React.FC<CueInspectorProps> = ({
 
   const updateSelected = (patch: Partial<CueEvent>) => {
     if (!selected) return;
-    onChangeCues(cues.map((c) => (c.id === selected.id ? { ...c, ...patch } : c)));
+    onChangeCues(
+      cues.map((c) => {
+        if (c.id !== selected.id) return c;
+        const merged = { ...c, ...patch };
+        if (
+          patch.event_bar !== undefined ||
+          patch.event_beat !== undefined ||
+          patch.lead_beats !== undefined
+        ) {
+          const times = computeCueTimes(
+            merged.event_bar,
+            merged.event_beat,
+            merged.lead_beats,
+            regions
+          );
+          merged.time_quant = times.time_quant;
+          merged.speak_time_quant = times.speak_time_quant;
+        }
+        return merged;
+      })
+    );
   };
 
   const addCueAtPlayhead = (preset?: { label: string; text: string; category: CueCategory; lead: number }) => {
     const bar = Math.max(1, Math.min(totalBars, currentBar));
+    const beat = preset?.category === "virada" ? 3 : Math.max(1, currentBeat);
+    const lead = preset?.lead ?? 2;
+    const times = computeCueTimes(bar, beat, lead, regions);
     const newCue: CueEvent = {
       id: `cue_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
       text: preset?.text ?? "Atenção",
-      display_label: preset?.label ?? "Novo Cue",
+      display_label: preset?.label ?? "Novo Aviso",
       category: preset?.category ?? "personalizado",
       event_bar: bar,
-      event_beat: preset?.category === "virada" ? 3 : Math.max(1, currentBeat),
-      lead_beats: preset?.lead ?? 2,
-      time_quant: 0,
-      speak_time_quant: 0,
+      event_beat: beat,
+      lead_beats: lead,
+      time_quant: times.time_quant,
+      speak_time_quant: times.speak_time_quant,
       enabled: true,
       auto_detected: false,
       confidence: 1.0,
@@ -123,7 +150,7 @@ export const CueInspector: React.FC<CueInspectorProps> = ({
         </div>
 
         <div className="field">
-          <label>Locutor / Motor de Voz</label>
+          <label>Voz da Regência</label>
           <select
             className="select"
             value={regenciaSettings.voice}
@@ -131,10 +158,12 @@ export const CueInspector: React.FC<CueInspectorProps> = ({
           >
             {(voices.length > 0
               ? voices
-              : [{ id: "pt-BR-AntonioNeural", name: "Antônio (PT-BR Masculino)", engine: "edge-tts" }]
+              : [{ id: "pt-BR-AntonioNeural", name: "Antônio", engine: "edge-tts" }]
             ).map((v) => (
               <option key={v.id} value={v.id} disabled={v.available === false}>
-                {v.available === false ? `${v.name} (indisponível)` : v.name}
+                {v.available === false
+                  ? `${getVoiceLabel(v.id, v.name)} (indisponível)`
+                  : getVoiceLabel(v.id, v.name)}
               </option>
             ))}
           </select>
@@ -192,8 +221,8 @@ export const CueInspector: React.FC<CueInspectorProps> = ({
                 </button>
               </div>
               <div style={{ fontSize: 10.5, color: "var(--text-muted)", fontFamily: "var(--font-mono)" }}>
-                Pré-contagem: {countInBarsConfig}c · Reaproveita {reusedAnnouncementBars}c · Adiciona{" "}
-                {extraAnnouncementBars}c · Pré-roll total: {leadInBarsTotal}c
+                Contagem: {countInBarsConfig} comp. · Reaproveita {reusedAnnouncementBars} · Adiciona{" "}
+                {extraAnnouncementBars} · Total: {leadInBarsTotal} comp.
               </div>
             </>
           )}
@@ -203,7 +232,7 @@ export const CueInspector: React.FC<CueInspectorProps> = ({
       {/* Quick Insert Preset Cues */}
       <div className="inspector-section">
         <div className="section-heading">
-          <span>Inserir Cue no Compasso {Math.max(1, currentBar)}</span>
+          <span>Inserir Aviso no Compasso {Math.max(1, currentBar)}</span>
           <button className="btn btn-secondary btn-sm" onClick={() => addCueAtPlayhead()}>
             <Plus size={12} /> Livre
           </button>
@@ -226,7 +255,7 @@ export const CueInspector: React.FC<CueInspectorProps> = ({
       {selected && (
         <div className="inspector-section">
           <div className="section-heading">
-            <span>Editar Cue Selecionado</span>
+            <span>Editar Aviso Selecionado</span>
             <div style={{ display: "flex", gap: 6 }}>
               <button
                 className="btn btn-secondary btn-sm"
@@ -238,7 +267,7 @@ export const CueInspector: React.FC<CueInspectorProps> = ({
               <button
                 className="btn btn-danger btn-sm"
                 onClick={removeSelected}
-                title="Remover cue"
+                title="Remover aviso"
               >
                 <Trash2 size={12} />
               </button>
@@ -307,8 +336,10 @@ export const CueInspector: React.FC<CueInspectorProps> = ({
                 type="number"
                 className="input input-mono"
                 min={1}
-                max={6}
-                step={0.5}
+                max={
+                  (regions.find((r) => selected.event_bar >= r.start_bar && selected.event_bar < r.end_bar)?.time_signature_num) ?? 6
+                }
+                step={1}
                 value={selected.event_beat}
                 onChange={(e) =>
                   updateSelected({ event_beat: Math.max(1, parseFloat(e.target.value) || 1) })
@@ -318,7 +349,7 @@ export const CueInspector: React.FC<CueInspectorProps> = ({
           </div>
 
           <label className="checkbox-row">
-            <span>Cue ativo na faixa de Regência</span>
+            <span>Aviso ativo na faixa de Regência</span>
             <input
               type="checkbox"
               checked={selected.enabled}
@@ -336,13 +367,13 @@ export const CueInspector: React.FC<CueInspectorProps> = ({
         onClick={onApplyRegencia}
       >
         <RefreshCw size={14} />
-        {isSaving ? "Gerando Regência..." : dirty ? "Salvar e Regenerar Regência" : "Regenerar Faixa de Regência"}
+        {isSaving ? "Atualizando Regência..." : dirty ? "Salvar e Atualizar Regência" : "Atualizar Faixa de Regência"}
       </button>
 
       {/* Cue List */}
       <div className="inspector-section">
         <div className="section-heading">
-          <span>Todos os Cues ({sortedCues.length})</span>
+          <span>Todos os Avisos ({sortedCues.length})</span>
           <select
             className="select"
             style={{ width: 124, padding: "2px 6px", fontSize: 11 }}

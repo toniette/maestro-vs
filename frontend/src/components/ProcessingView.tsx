@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from "react";
-import { AlertTriangle, Cpu, Square, XCircle } from "lucide-react";
+import { AlertTriangle, Music2, Square, XCircle } from "lucide-react";
 import type { JobProgress } from "../types";
+import { getFriendlyErrorMessage, getSubStageLabel } from "../uiLabels";
 
 interface ProcessingViewProps {
   job: JobProgress;
@@ -8,18 +9,6 @@ interface ProcessingViewProps {
   onCancel?: () => void;
   onDismissError: () => void;
 }
-
-const SUB_STAGE_LABELS: Record<string, string> = {
-  queued: "Na fila",
-  starting: "Iniciando",
-  downloading_model: "Download único de checkpoint",
-  loading_model: "Carregando modelo",
-  separating: "Separação neural",
-  quantizing: "Alinhamento / Bypass R3",
-  rendering_guides: "Click & Regência",
-  cancelling: "Cancelando...",
-  cancelled: "Cancelado",
-};
 
 function formatElapsed(sec: number): string {
   const m = Math.floor(sec / 60);
@@ -47,7 +36,12 @@ export const ProcessingView: React.FC<ProcessingViewProps> = ({
     return () => window.clearInterval(id);
   }, [job.job_id, job.started_at, isTerminal]);
 
-  const subLabel = job.sub_stage ? SUB_STAGE_LABELS[job.sub_stage] : "";
+  const subLabel = getSubStageLabel(job.sub_stage);
+  const friendlyDetail = isError
+    ? getFriendlyErrorMessage(job.error || job.detail)
+    : isCancelled
+      ? "Operação cancelada. A versão anterior permanece intacta."
+      : subLabel;
 
   return (
     <div className="modal-backdrop">
@@ -73,32 +67,25 @@ export const ProcessingView: React.FC<ProcessingViewProps> = ({
               justifyContent: "center",
             }}
           >
-            {isError ? <AlertTriangle size={20} /> : isCancelled ? <XCircle size={20} /> : <Cpu size={20} />}
+            {isError ? <AlertTriangle size={20} /> : isCancelled ? <XCircle size={20} /> : <Music2 size={20} />}
           </div>
           <div style={{ minWidth: 0, flex: 1 }}>
             <h2 style={{ fontSize: 16, fontWeight: 700 }}>
               {isError
-                ? "Erro no Processamento"
+                ? "Não foi possível concluir"
                 : isCancelled
                   ? "Processamento Cancelado"
                   : isReseparation
-                    ? "Re-separando Stems do Projeto"
-                    : "Construindo Versão VS Multipista"}
+                    ? "Atualizando Instrumentos"
+                    : "Preparando Sua Música"}
             </h2>
-            <p style={{ fontSize: 12, color: "var(--text-secondary)" }}>{job.stage}</p>
+            <p style={{ fontSize: 12, color: "var(--text-secondary)" }}>{subLabel}</p>
           </div>
-          {job.device && (
-            <span className="status-pill warn" style={{ flexShrink: 0 }}>
-              {job.device.toUpperCase()}
-            </span>
-          )}
         </div>
 
-        {(subLabel || !isTerminal) && (
+        {!isTerminal && (
           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", fontSize: 11 }}>
-            <span className="status-pill ok" style={{ opacity: subLabel ? 1 : 0.7 }}>
-              {subLabel || "Processando"}
-            </span>
+            <span className="status-pill ok">{subLabel}</span>
             <span style={{ fontFamily: "var(--font-mono)", color: "var(--text-muted)" }}>
               Tempo decorrido: {formatElapsed(elapsedSec)}
             </span>
@@ -107,8 +94,8 @@ export const ProcessingView: React.FC<ProcessingViewProps> = ({
 
         {isReseparation && !isTerminal && (
           <p style={{ fontSize: 11.5, color: "var(--text-secondary)", lineHeight: 1.45 }}>
-            Suas regiões de andamento, cues de regência e controles do mixer serão preservados; os
-            stems atuais só serão substituídos após o sucesso completo.
+            Suas regiões, avisos de regência e mixagem serão preservados; os instrumentos só serão
+            substituídos ao final.
           </p>
         )}
 
@@ -118,7 +105,7 @@ export const ProcessingView: React.FC<ProcessingViewProps> = ({
 
         <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12, gap: 10 }}>
           <span style={{ color: "var(--text-secondary)", minWidth: 0, overflow: "hidden", textOverflow: "ellipsis" }}>
-            {job.detail || "Processando áudio..."}
+            {friendlyDetail}
           </span>
           <span style={{ fontFamily: "var(--font-mono)", fontWeight: 700, color: "var(--accent-amber)", flexShrink: 0 }}>
             {Math.round(job.progress)}%
@@ -129,6 +116,7 @@ export const ProcessingView: React.FC<ProcessingViewProps> = ({
           <div style={{ display: "flex", justifyContent: "flex-end" }}>
             <button
               id="btn-cancel-job"
+              type="button"
               className="btn btn-secondary btn-sm"
               onClick={onCancel}
               disabled={job.sub_stage === "cancelling"}
@@ -147,16 +135,14 @@ export const ProcessingView: React.FC<ProcessingViewProps> = ({
                 border: isError ? "1px solid rgba(244,63,94,0.35)" : "1px solid var(--border-medium)",
                 borderRadius: 6,
                 padding: 10,
-                fontFamily: "var(--font-mono)",
-                fontSize: 11,
+                fontSize: 12,
                 color: isError ? "#fda4af" : "var(--text-secondary)",
-                maxHeight: 120,
-                overflow: "auto",
+                lineHeight: 1.45,
               }}
             >
-              {job.error || job.detail || (isCancelled ? "Operação cancelada. O projeto anterior permanece intacto." : "")}
+              {friendlyDetail}
             </div>
-            <button className="btn btn-secondary" onClick={onDismissError}>
+            <button type="button" className="btn btn-secondary" onClick={onDismissError}>
               Fechar
             </button>
           </>

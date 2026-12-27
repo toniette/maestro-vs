@@ -22,9 +22,9 @@ FALLBACK_NEURAL_VOICES = ("pt-BR-AntonioNeural", "pt-BR-FranciscaNeural")
 UNSUPPORTED_EDGE_VOICES = {"pt-BR-FabioNeural", "pt-BR-GiovannaNeural"}
 
 AVAILABLE_VOICES = [
-    {"id": "pt-BR-AntonioNeural", "name": "Antônio (PT-BR Masculino · MD Clássico)", "engine": "edge-tts"},
-    {"id": "pt-BR-FranciscaNeural", "name": "Francisca (PT-BR Feminino · Claro)", "engine": "edge-tts"},
-    {"id": "offline-espeak-pt-br", "name": "Voz Local Offline (espeak-ng PT-BR)", "engine": "espeak-ng"},
+    {"id": "pt-BR-AntonioNeural", "name": "Antônio (Masculino · Claro)", "engine": "edge-tts"},
+    {"id": "pt-BR-FranciscaNeural", "name": "Francisca (Feminino · Suave)", "engine": "edge-tts"},
+    {"id": "offline-espeak-pt-br", "name": "Voz Local (Sem Internet)", "engine": "espeak-ng"},
 ]
 
 

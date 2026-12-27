@@ -1,23 +1,46 @@
-import React, { useMemo, useRef } from "react";
-import { Activity, Headphones, Layers, Mic, ZoomIn, ZoomOut } from "lucide-react";
-import type { CueEvent, ProjectMap, TempoRegion, TrackMixState } from "../types";
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import { Activity, GripVertical, Headphones, Layers, Mic, ZoomIn, ZoomOut } from "lucide-react";
+import type { AppMode, CueEvent, ProjectMap, TempoRegion, TrackMixState } from "../types";
 import { TrackHeader } from "./TrackHeader";
+import { quantTimeToSnappedBarBeat } from "../utils/timelineGrid";
 
 interface TimelineWorkspaceProps {
+  mode: AppMode;
   project: ProjectMap;
   mixStates: Record<string, TrackMixState>;
+  overrideTrackIds?: Set<string>;
   onChangeMix: (trackId: string, patch: Partial<TrackMixState>) => void;
   onApplyStageSplit: () => void;
   onResetStereoPan: () => void;
   currentTime: number;
+  isPlaying: boolean;
   zoomPps: number; // pixels per second
   onZoomChange: (pps: number) => void;
   selectedRegionId: string | null;
   onSelectRegion: (id: string) => void;
   selectedCueId: string | null;
   onSelectCue: (id: string) => void;
+  onMoveCue?: (cueId: string, patch: Pick<CueEvent, "event_bar" | "event_beat" | "time_quant" | "speak_time_quant">) => void;
+  regionsDirty?: boolean;
+  cuesDirty?: boolean;
   onSeek: (sec: number) => void;
   isLoadingAudio: boolean;
+}
+
+interface DragState {
+  cueId: string;
+  pointerId: number;
+  startClientX: number;
+  grabOffsetPx: number;
+  moved: boolean;
+  frozenRow: number;
+  leadBeats: number;
+  previewBar: number;
+  previewBeat: number;
+  previewTimeQuant: number;
+  previewSpeakQuant: number;
+  origBar: number;
+  origBeat: number;
 }
 
 const WaveformSvg: React.FC<{
@@ -45,34 +68,64 @@ const WaveformSvg: React.FC<{
   return (
     <svg width={width} height={height} style={{ display: "block" }}>
       <line x1={0} y1={height / 2} x2={width} y2={height / 2} stroke="rgba(255,255,255,0.06)" />
-      <path d={pathD} stroke={color} strokeWidth={Math.max(1.1, width / Math.max(1, peaks.length) * 0.72)} opacity={0.86} />
+      <path d={pathD} stroke={color} strokeWidth={Math.max(1.1, (width / Math.max(1, peaks.length)) * 0.72)} opacity={0.86} />
     </svg>
   );
 });
 
 export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
+  mode,
   project,
   mixStates,
+  overrideTrackIds,
   onChangeMix,
   onApplyStageSplit,
   onResetStereoPan,
   currentTime,
+  isPlaying,
   zoomPps,
   onZoomChange,
   selectedRegionId,
   onSelectRegion,
   selectedCueId,
   onSelectCue,
+  onMoveCue,
+  regionsDirty = false,
+  cuesDirty = false,
   onSeek,
   isLoadingAudio,
 }) => {
+  const isShow = mode === "show";
   const headersRef = useRef<HTMLDivElement | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const [drag, setDrag] = useState<DragState | null>(null);
 
   const totalWidth = Math.max(920, Math.ceil(project.total_duration_sec * zoomPps) + 40);
   const px = (sec: number) => sec * zoomPps;
 
-  // Keep vertical scrolling synced between headers and timeline lanes
+  // Auto-follow playhead horizontally during playback (essential on stage in Show Mode)
+  useEffect(() => {
+    if (!isPlaying || !scrollRef.current || drag) return;
+    const sc = scrollRef.current;
+    const playheadX = px(currentTime);
+    const viewW = sc.clientWidth;
+    if (playheadX > sc.scrollLeft + viewW * 0.82 || playheadX < sc.scrollLeft) {
+      sc.scrollLeft = Math.max(0, playheadX - viewW * 0.2);
+    }
+  }, [currentTime, isPlaying, zoomPps, drag]);
+
+  // Escape cancels active cue drag cleanly
+  useEffect(() => {
+    if (!drag) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setDrag(null);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [drag]);
+
   const handleTimelineScroll = () => {
     if (scrollRef.current && headersRef.current) {
       headersRef.current.scrollTop = scrollRef.current.scrollTop;
@@ -85,14 +138,16 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
     }
   };
 
+  // OQ2 = A: Live-Guard blocks single-click seek while playing in Show Mode
+  const seekLocked = isShow && isPlaying;
   const handleClickSeek = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (seekLocked) return;
     const rect = e.currentTarget.getBoundingClientRect();
     const x = e.clientX - rect.left;
     const t = Math.max(0, Math.min(project.total_duration_sec, x / zoomPps));
     onSeek(t);
   };
 
-  // BPM curve path (original raw BPM vs quantized flat region BPM)
   const bpmPlot = useMemo(() => {
     const pts = project.bpm_curve;
     if (!pts.length) return { rawPath: "", quantPath: "", minBpm: 60, maxBpm: 160 };
@@ -106,7 +161,6 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
     const rawCoords = pts.map((p) => `${(p.time_quant * zoomPps).toFixed(1)},${mapY(p.raw_bpm).toFixed(1)}`);
     const rawPath = `M${rawCoords.join(" L")}`;
 
-    // Stepped flat quantized line across regions
     let quantPath = "";
     project.regions.forEach((reg, idx) => {
       const x0 = (reg.start_time_quant * zoomPps).toFixed(1);
@@ -118,19 +172,17 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
     return { rawPath, quantPath, minBpm, maxBpm };
   }, [project.bpm_curve, project.regions, zoomPps]);
 
-  // Arrange cues into 3 clean vertical rows to avoid visual text collision on dense transitions
   const laidOutCues = useMemo(() => {
     const sorted = [...project.cues].sort((a, b) => a.time_quant - b.time_quant);
     const rowLastX = [-999, -999, -999];
     return sorted.map((cue) => {
       const x = cue.time_quant * zoomPps;
-      const approxWidth = Math.max(68, cue.display_label.length * 6.8 + 18);
+      const approxWidth = Math.max(68, cue.display_label.length * 6.8 + 26);
       let row = 0;
       const freeRow = rowLastX.findIndex((lastX) => x >= lastX + 6);
       if (freeRow >= 0) {
         row = freeRow;
       } else {
-        // Pick whichever row ends earliest
         row = rowLastX.indexOf(Math.min(...rowLastX));
       }
       rowLastX[row] = x + approxWidth;
@@ -138,14 +190,95 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
     });
   }, [project.cues, zoomPps]);
 
+  const canDragCues = !isShow && !regionsDirty && Boolean(onMoveCue);
+
+  const handleCuePointerDown = (
+    e: React.PointerEvent<HTMLButtonElement>,
+    cue: CueEvent,
+    cueX: number,
+    row: number
+  ) => {
+    e.stopPropagation();
+    if (!canDragCues || e.button !== 0 || !scrollRef.current) return;
+    const sc = scrollRef.current;
+    const canvasX = e.clientX - sc.getBoundingClientRect().left + sc.scrollLeft;
+    e.currentTarget.setPointerCapture(e.pointerId);
+    setDrag({
+      cueId: cue.id,
+      pointerId: e.pointerId,
+      startClientX: e.clientX,
+      grabOffsetPx: canvasX - cueX,
+      moved: false,
+      frozenRow: row,
+      leadBeats: cue.lead_beats,
+      previewBar: cue.event_bar,
+      previewBeat: cue.event_beat,
+      previewTimeQuant: cue.time_quant,
+      previewSpeakQuant: cue.speak_time_quant,
+      origBar: cue.event_bar,
+      origBeat: cue.event_beat,
+    });
+  };
+
+  const handleCuePointerMove = (e: React.PointerEvent<HTMLButtonElement>) => {
+    if (!drag || e.pointerId !== drag.pointerId || !scrollRef.current) return;
+    const sc = scrollRef.current;
+    const dx = Math.abs(e.clientX - drag.startClientX);
+    if (!drag.moved && dx < 5) return;
+
+    const canvasX = e.clientX - sc.getBoundingClientRect().left + sc.scrollLeft - drag.grabOffsetPx;
+    const snapped = quantTimeToSnappedBarBeat(
+      canvasX / zoomPps,
+      project.regions,
+      project.total_duration_sec,
+      drag.leadBeats
+    );
+    setDrag((prev) =>
+      prev
+        ? {
+            ...prev,
+            moved: true,
+            previewBar: snapped.event_bar,
+            previewBeat: snapped.event_beat,
+            previewTimeQuant: snapped.time_quant,
+            previewSpeakQuant: snapped.speak_time_quant,
+          }
+        : null
+    );
+  };
+
+  const handleCuePointerUp = (e: React.PointerEvent<HTMLButtonElement>, cueId: string) => {
+    if (!drag || e.pointerId !== drag.pointerId) return;
+    e.stopPropagation();
+    try {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    } catch {
+      // already released
+    }
+    const finalDrag = drag;
+    setDrag(null);
+    if (!finalDrag.moved) {
+      onSelectCue(cueId);
+      return;
+    }
+    if (
+      onMoveCue &&
+      (finalDrag.previewBar !== finalDrag.origBar || finalDrag.previewBeat !== finalDrag.origBeat)
+    ) {
+      onMoveCue(cueId, {
+        event_bar: finalDrag.previewBar,
+        event_beat: finalDrag.previewBeat,
+        time_quant: finalDrag.previewTimeQuant,
+        speak_time_quant: finalDrag.previewSpeakQuant,
+      });
+    }
+  };
+
   const anySolo = useMemo(() => Object.values(mixStates).some((m) => m.solo), [mixStates]);
   const totalCanvasHeight = 30 + 46 + 54 + 76 + project.tracks.length * 68;
   const leadInBars = project.lead_in_bars ?? project.count_in_bars;
   const firstReg = project.regions[0];
-  const preRollBarSec =
-    firstReg && leadInBars > 0
-      ? project.count_in_duration_sec / leadInBars
-      : 0;
+  const preRollBarSec = firstReg && leadInBars > 0 ? project.count_in_duration_sec / leadInBars : 0;
   const preRollBarTimes = useMemo(() => {
     if (leadInBars <= 0 || preRollBarSec <= 0) return [] as number[];
     return Array.from({ length: leadInBars }, (_, i) => i * preRollBarSec);
@@ -159,70 +292,84 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
   const tailFadeSec = tailFadeMs / 1000;
 
   return (
-    <section className="timeline-container">
+    <section className={`timeline-container ${isShow ? "show-mode" : ""}`}>
       <div className="timeline-toolbar">
         <div className="toolbar-group">
           <span className="badge-stat">
-            Regiões: <strong>{project.regions.length}</strong>
+            Partes: <strong>{project.regions.length}</strong>
           </span>
           <span className="badge-stat">
             Compassos: <strong>{project.total_bars}</strong>
           </span>
           <span className="badge-stat">
-            Cues Regência: <strong>{project.cues.filter((c) => c.enabled).length}</strong>
+            Avisos: <strong>{project.cues.filter((c) => c.enabled).length}</strong>
           </span>
-          <span className="badge-stat">
-            Motor: <strong>{project.separation_engine_used}</strong>
-          </span>
+          {!isShow && cuesDirty && (
+            <span className="status-pill warn">Avisos com alterações não salvas</span>
+          )}
+          {!isShow && regionsDirty && (
+            <span className="status-pill warn">Aplique as regiões para arrastar avisos</span>
+          )}
+          {isShow && isPlaying && (
+            <span className="status-pill ok">Proteção de palco ativa</span>
+          )}
           {isLoadingAudio && (
-            <span className="status-pill warn">Carregando buffers de áudio...</span>
+            <span className="status-pill warn">Preparando áudio...</span>
           )}
         </div>
 
         <div className="toolbar-group">
           <button
+            type="button"
             className="btn btn-secondary btn-sm"
-            onClick={onApplyStageSplit}
-            title="Joga Click + Regência para L e Stems do VS para R (monitoração de palco)"
+            onClick={(e) => {
+              e.currentTarget.blur();
+              onApplyStageSplit();
+            }}
+            title="Joga Click + Regência para a Esquerda e Música para a Direita"
           >
             <Headphones size={13} />
-            Split Palco L/R
+            Palco E/D
           </button>
           <button
+            type="button"
             className="btn btn-secondary btn-sm"
-            onClick={onResetStereoPan}
-            title="Centralizar Pan de todos os stems"
+            onClick={(e) => {
+              e.currentTarget.blur();
+              onResetStereoPan();
+            }}
+            title="Centralizar balanço de todas as faixas"
           >
-            Estéreo C
+            Centro
           </button>
-          <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
-            <button
-              className="btn btn-secondary btn-icon"
-              onClick={() => onZoomChange(Math.max(10, zoomPps * 0.75))}
-              title="Diminuir zoom da timeline"
-            >
-              <ZoomOut size={14} />
-            </button>
-            <span className="badge-stat" style={{ minWidth: 52, justifyContent: "center" }}>
-              {Math.round(zoomPps)}px
-            </span>
-            <button
-              className="btn btn-secondary btn-icon"
-              onClick={() => onZoomChange(Math.min(120, zoomPps * 1.33))}
-              title="Aumentar zoom da timeline"
-            >
-              <ZoomIn size={14} />
-            </button>
-          </div>
+          {!isShow && (
+            <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
+              <button
+                type="button"
+                className="btn btn-secondary btn-icon"
+                onClick={() => onZoomChange(Math.max(10, zoomPps * 0.75))}
+                title="Diminuir zoom"
+              >
+                <ZoomOut size={14} />
+              </button>
+              <button
+                type="button"
+                className="btn btn-secondary btn-icon"
+                onClick={() => onZoomChange(Math.min(120, zoomPps * 1.33))}
+                title="Aumentar zoom"
+              >
+                <ZoomIn size={14} />
+              </button>
+            </div>
+          )}
         </div>
       </div>
 
       <div className="timeline-split">
-        {/* Left Fixed Channel Strip Headers */}
         <div className="track-headers-col" ref={headersRef} onScroll={handleHeaderScroll}>
           <div className="lane-header ruler-h">
-            <span>Grade / Compassos</span>
-            <span>{project.count_in_bars} pré</span>
+            <span>Compassos</span>
+            <span>{leadInBars} entrada</span>
           </div>
           <div className="lane-header regions-h">
             <span style={{ display: "flex", alignItems: "center", gap: 6 }}>
@@ -235,7 +382,7 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
             </span>
             <div style={{ display: "flex", gap: 10, fontSize: 9.5, fontFamily: "var(--font-mono)", textTransform: "none", letterSpacing: 0 }}>
               <span style={{ color: "#94a3b8" }}>--- Original</span>
-              <span style={{ color: "#10b981" }}>━ Quantizado</span>
+              <span style={{ color: "#10b981" }}>━ Alinhado</span>
             </div>
           </div>
           <div className="lane-header cues-h">
@@ -247,7 +394,10 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
           {project.tracks.map((tr) => (
             <TrackHeader
               key={tr.id}
+              mode={mode}
+              isPlaying={isPlaying}
               track={tr}
+              hasOverride={overrideTrackIds?.has(tr.id)}
               mix={
                 mixStates[tr.id] ?? {
                   volume: tr.default_volume,
@@ -261,18 +411,12 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
           ))}
         </div>
 
-        {/* Right Scrollable Multi-Lane Canvas */}
         <div className="timeline-scroll" ref={scrollRef} onScroll={handleTimelineScroll}>
           <div className="timeline-canvas-inner" style={{ width: totalWidth, height: totalCanvasHeight }}>
-            {/* Count-in shaded zone */}
             {project.count_in_duration_sec > 0 && (
-              <div
-                className="count-in-shade"
-                style={{ width: px(project.count_in_duration_sec) }}
-              />
+              <div className="count-in-shade" style={{ width: px(project.count_in_duration_sec) }} />
             )}
 
-            {/* Vertical Bar & Beat Grid Overlay */}
             <svg className="timeline-grid-svg" width={totalWidth} height={totalCanvasHeight}>
               {preRollBarTimes.map((bt, idx) => (
                 <line
@@ -319,9 +463,18 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
                   strokeWidth={1.3}
                 />
               )}
+              {drag && drag.moved && (
+                <line
+                  x1={px(drag.previewTimeQuant)}
+                  y1={0}
+                  x2={px(drag.previewTimeQuant)}
+                  y2={totalCanvasHeight}
+                  stroke="#38bdf8"
+                  strokeWidth={1.6}
+                />
+              )}
             </svg>
 
-            {/* Tail Fade-Out Envelope Overlay */}
             {tailFadeSec > 0.01 && (
               <div
                 style={{
@@ -333,16 +486,18 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
                   background: "linear-gradient(90deg, rgba(16,185,129,0.0) 0%, rgba(16,185,129,0.20) 100%)",
                   pointerEvents: "none",
                 }}
-                title={`Fade-out final: ${tailFadeMs} ms`}
+                title="Final suave automático"
               />
             )}
 
-            {/* 1. Bar Ruler */}
-            <div className="lane-row ruler-row" onClick={handleClickSeek}>
+            <div className={`lane-row ruler-row ${seekLocked ? "seek-locked" : ""}`} onClick={handleClickSeek}>
               {preRollBarTimes.map((bt, idx) => {
                 const negBar = idx - leadInBars;
                 const isAnnounceBar = announceBars > 0 && idx < announceBars;
-                const isCountBar = project.config.regencia.include_count_in && project.config.click.count_in_bars >= 1 && idx === leadInBars - 1;
+                const isCountBar =
+                  project.config.regencia.include_count_in &&
+                  project.config.click.count_in_bars >= 1 &&
+                  idx === leadInBars - 1;
                 const lbl = isAnnounceBar ? `${negBar} Anúncio` : isCountBar ? `${negBar} Cont.` : `${negBar}`;
                 return (
                   <span
@@ -366,7 +521,7 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
                 <span
                   style={{
                     position: "absolute",
-                    left: Math.max(4, px(clickStopSec) - 66),
+                    left: Math.max(4, px(clickStopSec) - 72),
                     top: 17,
                     fontSize: 9,
                     fontFamily: "var(--font-mono)",
@@ -375,11 +530,10 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
                     pointerEvents: "none",
                   }}
                 >
-                  Click para
+                  Fim do Click
                 </span>
               )}
               {project.bar_start_times_quant.map((bt, idx) => {
-                // Skip dense labels when zoomed out
                 const step = zoomPps < 18 ? 4 : zoomPps < 32 ? 2 : 1;
                 if (idx % step !== 0) return null;
                 return (
@@ -401,12 +555,11 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
               })}
             </div>
 
-            {/* 2. Tempo Regions Lane */}
             <div className="lane-row regions-row">
               {project.regions.map((reg: TempoRegion) => {
                 const left = px(reg.start_time_quant);
                 const width = Math.max(24, px(reg.end_time_quant - reg.start_time_quant) - 2);
-                const isSel = reg.id === selectedRegionId;
+                const isSel = !isShow && reg.id === selectedRegionId;
                 return (
                   <div
                     key={reg.id}
@@ -415,21 +568,23 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
                       left,
                       width,
                       background: `linear-gradient(180deg, ${reg.color}dd 0%, ${reg.color}99 100%)`,
+                      cursor: isShow ? "default" : "pointer",
                     }}
-                    onClick={() => onSelectRegion(reg.id)}
-                    title={`${reg.name} · Quantizado: ${reg.target_bpm} BPM (Original: ${reg.original_bpm} BPM) · Compassos ${reg.start_bar}–${reg.end_bar - 1}`}
+                    onClick={() => {
+                      if (!isShow) onSelectRegion(reg.id);
+                    }}
+                    title={`${reg.name} · ${reg.target_bpm} BPM · Compassos ${reg.start_bar}–${reg.end_bar - 1}`}
                   >
                     <div className="region-block-title">{reg.name}</div>
                     <div className="region-block-meta">
-                      {reg.target_bpm.toFixed(0)} BPM · {reg.time_signature_num}/{reg.time_signature_den} · c.{reg.start_bar}–{reg.end_bar - 1}
+                      {Math.round(reg.target_bpm)} BPM · {reg.time_signature_num}/{reg.time_signature_den} · {reg.start_bar}–{reg.end_bar - 1}
                     </div>
                   </div>
                 );
               })}
             </div>
 
-            {/* 3. BPM Curve Comparison Lane */}
-            <div className="lane-row bpm-row" onClick={handleClickSeek}>
+            <div className={`lane-row bpm-row ${seekLocked ? "seek-locked" : ""}`} onClick={handleClickSeek}>
               <svg width={totalWidth} height={54} style={{ display: "block" }}>
                 <path
                   d={bpmPlot.rawPath}
@@ -439,58 +594,73 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
                   strokeDasharray="4 3"
                   opacity={0.75}
                 />
-                <path
-                  d={bpmPlot.quantPath}
-                  fill="none"
-                  stroke="#10b981"
-                  strokeWidth={2.3}
-                />
+                <path d={bpmPlot.quantPath} fill="none" stroke="#10b981" strokeWidth={2.3} />
               </svg>
             </div>
 
-            {/* 4. Regência Cues Lane */}
             <div className="lane-row cues-row">
               {laidOutCues.map(({ cue, x, speakX, row }) => {
-                const isSel = cue.id === selectedCueId;
-                const rowTop = row === 0 ? 4 : row === 1 ? 27 : 50;
+                const isDragging = drag?.cueId === cue.id && drag.moved;
+                const drawX = isDragging ? px(drag.previewTimeQuant) : x;
+                const drawSpeakX = isDragging ? px(drag.previewSpeakQuant) : speakX;
+                const drawRow = isDragging ? drag.frozenRow : row;
+                const isSel = !isShow && cue.id === selectedCueId;
+                const rowTop = drawRow === 0 ? 4 : drawRow === 1 ? 27 : 50;
                 return (
                   <React.Fragment key={cue.id}>
-                    {/* Lead-in connector from speak_time to musical event */}
-                    {cue.enabled && x > speakX + 4 && (
+                    {cue.enabled && drawX > drawSpeakX + 4 && (
                       <div
                         style={{
                           position: "absolute",
-                          left: speakX,
-                          width: x - speakX,
+                          left: drawSpeakX,
+                          width: drawX - drawSpeakX,
                           top: rowTop + 9,
                           height: 1,
-                          background: "rgba(56, 189, 248, 0.45)",
+                          background: isDragging ? "#38bdf8" : "rgba(56, 189, 248, 0.45)",
                           pointerEvents: "none",
                         }}
                       />
                     )}
                     <button
+                      type="button"
                       className={`cue-flag cue-cat-${cue.category} ${isSel ? "selected" : ""} ${
                         !cue.enabled ? "disabled" : ""
-                      }`}
+                      } ${isDragging ? "dragging" : ""} ${canDragCues ? "draggable" : ""}`}
                       style={{
-                        left: Math.max(2, x - 2),
+                        left: Math.max(2, drawX - 2),
                         top: rowTop,
+                        transition: isDragging ? "none" : undefined,
                       }}
+                      onPointerDown={(e) => handleCuePointerDown(e, cue, x, row)}
+                      onPointerMove={handleCuePointerMove}
+                      onPointerUp={(e) => handleCuePointerUp(e, cue.id)}
+                      onPointerCancel={() => setDrag(null)}
                       onClick={(e) => {
                         e.stopPropagation();
-                        onSelectCue(cue.id);
+                        if (!canDragCues && !isShow) onSelectCue(cue.id);
                       }}
-                      title={`${cue.text} · Evento em Compasso ${cue.event_bar}:${cue.event_beat} (fala ${cue.lead_beats} tempos antes)`}
+                      title={
+                        regionsDirty && !isShow
+                          ? "Aplique as regiões antes de arrastar avisos."
+                          : `${cue.text} · Compasso ${cue.event_bar}:${cue.event_beat} (fala ${cue.lead_beats} tempos antes)`
+                      }
                     >
+                      {canDragCues && <GripVertical size={9} style={{ opacity: 0.65, flexShrink: 0 }} />}
                       <span>{cue.display_label}</span>
                     </button>
+                    {isDragging && (
+                      <div
+                        className="cue-drag-hud"
+                        style={{ left: Math.max(4, drawX), top: Math.max(0, rowTop - 20) }}
+                      >
+                        Compasso {drag.previewBar} · Tempo {drag.previewBeat}
+                      </div>
+                    )}
                   </React.Fragment>
                 );
               })}
             </div>
 
-            {/* 5. Multitrack Waveforms */}
             {project.tracks.map((tr) => {
               const st = mixStates[tr.id];
               const isAudiblyMuted = st ? st.muted || (anySolo && !st.solo) : false;
@@ -498,7 +668,7 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
               return (
                 <div
                   key={tr.id}
-                  className={`lane-row track-row ${isAudiblyMuted ? "track-muted" : ""}`}
+                  className={`lane-row track-row ${isAudiblyMuted ? "track-muted" : ""} ${seekLocked ? "seek-locked" : ""}`}
                   onClick={handleClickSeek}
                 >
                   <WaveformSvg
@@ -511,11 +681,7 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
               );
             })}
 
-            {/* Playhead */}
-            <div
-              className="playhead-line"
-              style={{ transform: `translateX(${px(currentTime)}px)` }}
-            >
+            <div className="playhead-line" style={{ transform: `translateX(${px(currentTime)}px)` }}>
               <div className="playhead-cap" />
             </div>
           </div>

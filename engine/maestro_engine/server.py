@@ -54,6 +54,15 @@ from .separation_backends import (
     detect_compute_device,
     get_backend_capabilities,
 )
+from .show_plans import (
+    ShowPlan,
+    delete_show_plan,
+    duplicate_show_plan,
+    list_show_plans,
+    load_show_plan,
+    save_show_plan,
+    validate_show_id,
+)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -91,6 +100,19 @@ def _get_project_lock(project_id: str) -> threading.Lock:
 
 PROJECTS_BASE_DIR = Path(os.environ.get("MAESTRO_PROJECTS_DIR", str(WORKSPACE_PROJECTS_DIR)))
 PROJECTS_BASE_DIR.mkdir(parents=True, exist_ok=True)
+SHOWS_BASE_DIR = Path(os.environ.get("MAESTRO_SHOWS_DIR", str(PROJECTS_BASE_DIR.parent / "shows")))
+SHOWS_BASE_DIR.mkdir(parents=True, exist_ok=True)
+SHOW_LOCKS: Dict[str, threading.Lock] = {}
+SHOW_LOCKS_GUARD = threading.Lock()
+
+
+def _get_show_lock(show_id: str) -> threading.Lock:
+    with SHOW_LOCKS_GUARD:
+        lock = SHOW_LOCKS.get(show_id)
+        if lock is None:
+            lock = threading.Lock()
+            SHOW_LOCKS[show_id] = lock
+        return lock
 
 
 class UpdateRegionsPayload(BaseModel):
@@ -133,7 +155,7 @@ def _ensure_project_not_busy(project_id: str) -> None:
         if active_id:
             raise HTTPException(
                 status_code=409,
-                detail=f"Projeto '{project_id}' possui um job em andamento ({active_id}). Aguarde ou cancele antes de editar.",
+                detail="Esta música está sendo processada no momento. Aguarde ou cancele antes de editar.",
             )
 
 
@@ -169,19 +191,19 @@ def _run_pipeline_bg(
     acquired = False
     try:
         if is_neural:
-            _set_job(job_id, status="queued", stage="Aguardando vaga na fila neural local...", sub_stage="queued")
+            _set_job(job_id, status="queued", stage="Aguardando na fila...", sub_stage="queued")
             while not cancel_evt.is_set():
                 if NEURAL_JOB_SEMAPHORE.acquire(timeout=0.3):
                     acquired = True
                     break
             if cancel_evt.is_set():
-                raise SeparationCancelledError("Job cancelado na fila.")
+                raise SeparationCancelledError("Cancelado antes de iniciar.")
 
         _set_job(
             job_id,
             status="running",
             progress=2.0,
-            stage="Iniciando pipeline VS...",
+            stage="Preparando música...",
             sub_stage="starting",
             cancellable=True,
         )
@@ -205,13 +227,13 @@ def _run_pipeline_bg(
             progress_cb=cb,
             cancel_event=cancel_evt,
         )
-        _set_job(job_id, status="completed", progress=100.0, stage="Concluído", sub_stage="completed", detail="Projeto VS pronto.", cancellable=False)
+        _set_job(job_id, status="completed", progress=100.0, stage="Concluído", sub_stage="completed", detail="Música pronta para uso.", cancellable=False)
     except SeparationCancelledError as exc:
         logger.info("Job cancelled: job_id=%s project_id=%s", job_id, project_id)
-        _set_job(job_id, status="cancelled", stage="Cancelado", sub_stage="cancelled", error=str(exc), detail=str(exc), cancellable=False)
+        _set_job(job_id, status="cancelled", stage="Cancelado", sub_stage="cancelled", error=str(exc), detail="Operação cancelada.", cancellable=False)
     except Exception as exc:
         logger.exception("Pipeline job failed: job_id=%s project_id=%s", job_id, project_id)
-        _set_job(job_id, status="failed", stage="Erro no processamento", sub_stage="failed", error=str(exc), detail=str(exc), cancellable=False)
+        _set_job(job_id, status="failed", stage="Não foi possível concluir", sub_stage="failed", error=str(exc), detail="Ocorreu um problema durante o processamento.", cancellable=False)
     finally:
         if acquired:
             NEURAL_JOB_SEMAPHORE.release()
@@ -232,19 +254,19 @@ def _run_reseparate_bg(
     acquired = False
     try:
         if is_neural:
-            _set_job(job_id, status="queued", stage="Aguardando vaga na fila neural local...", sub_stage="queued")
+            _set_job(job_id, status="queued", stage="Aguardando na fila...", sub_stage="queued")
             while not cancel_evt.is_set():
                 if NEURAL_JOB_SEMAPHORE.acquire(timeout=0.3):
                     acquired = True
                     break
             if cancel_evt.is_set():
-                raise SeparationCancelledError("Re-separação cancelada na fila.")
+                raise SeparationCancelledError("Cancelado antes de iniciar.")
 
         _set_job(
             job_id,
             status="running",
             progress=2.0,
-            stage=f"Iniciando re-separação ({engine.value})...",
+            stage="Preparando nova separação...",
             sub_stage="starting",
             cancellable=True,
         )
@@ -272,15 +294,15 @@ def _run_reseparate_bg(
             progress=100.0,
             stage="Concluído",
             sub_stage="completed",
-            detail="Stems re-separados com regiões e cues preservados.",
+            detail="Instrumentos atualizados com suas edições preservadas.",
             cancellable=False,
         )
     except SeparationCancelledError as exc:
         logger.info("Re-separation cancelled: job_id=%s project_id=%s", job_id, project_id)
-        _set_job(job_id, status="cancelled", stage="Cancelado", sub_stage="cancelled", error=str(exc), detail=str(exc), cancellable=False)
+        _set_job(job_id, status="cancelled", stage="Cancelado", sub_stage="cancelled", error=str(exc), detail="Operação cancelada.", cancellable=False)
     except Exception as exc:
         logger.exception("Re-separation job failed: job_id=%s project_id=%s", job_id, project_id)
-        _set_job(job_id, status="failed", stage="Erro na re-separação", sub_stage="failed", error=str(exc), detail=str(exc), cancellable=False)
+        _set_job(job_id, status="failed", stage="Não foi possível concluir", sub_stage="failed", error=str(exc), detail="Ocorreu um problema durante o processamento.", cancellable=False)
     finally:
         if acquired:
             NEURAL_JOB_SEMAPHORE.release()
@@ -459,7 +481,7 @@ def api_reseparate_project(project_id: str, payload: ReseparatePayload = Body(de
             job_id=job_id,
             project_id=project_id,
             status="queued",
-            stage=f"Re-separação ({payload.separation_engine.value}) na fila...",
+            stage="Aguardando na fila...",
             sub_stage="queued",
             device=detect_compute_device() if _is_neural_engine(payload.separation_engine) else "cpu",
             cancellable=True,
@@ -482,6 +504,71 @@ def api_get_job(job_id: str):
     if not job:
         raise HTTPException(status_code=404, detail="Job não encontrado.")
     return job
+
+
+@app.get("/api/shows", response_model=List[ShowPlan])
+def api_list_shows():
+    return list_show_plans(base_dir=SHOWS_BASE_DIR)
+
+
+@app.post("/api/shows", response_model=ShowPlan, status_code=201)
+def api_create_show(plan: ShowPlan):
+    try:
+        validate_show_id(plan.show_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    with _get_show_lock(plan.show_id):
+        save_show_plan(plan, base_dir=SHOWS_BASE_DIR)
+        return load_show_plan(plan.show_id, base_dir=SHOWS_BASE_DIR)
+
+
+@app.get("/api/shows/{show_id}", response_model=ShowPlan)
+def api_get_show(show_id: str):
+    try:
+        return load_show_plan(show_id, base_dir=SHOWS_BASE_DIR)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="Plano de show não encontrado.")
+
+
+@app.put("/api/shows/{show_id}", response_model=ShowPlan)
+def api_update_show(show_id: str, plan: ShowPlan):
+    try:
+        safe_id = validate_show_id(show_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    with _get_show_lock(safe_id):
+        plan.show_id = safe_id
+        save_show_plan(plan, base_dir=SHOWS_BASE_DIR)
+        return load_show_plan(safe_id, base_dir=SHOWS_BASE_DIR)
+
+
+@app.post("/api/shows/{show_id}/duplicate", response_model=ShowPlan, status_code=201)
+def api_duplicate_show(show_id: str):
+    try:
+        safe_id = validate_show_id(show_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    with _get_show_lock(safe_id):
+        try:
+            return duplicate_show_plan(safe_id, base_dir=SHOWS_BASE_DIR)
+        except FileNotFoundError:
+            raise HTTPException(status_code=404, detail="Plano de show não encontrado.")
+
+
+@app.delete("/api/shows/{show_id}")
+def api_delete_show(show_id: str):
+    try:
+        safe_id = validate_show_id(show_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    with _get_show_lock(safe_id):
+        try:
+            delete_show_plan(safe_id, base_dir=SHOWS_BASE_DIR)
+            return {"deleted": True, "show_id": safe_id}
+        except FileNotFoundError:
+            raise HTTPException(status_code=404, detail="Plano de show não encontrado.")
 
 
 @app.get("/api/projects/{project_id}/tracks/{track_id}.wav")

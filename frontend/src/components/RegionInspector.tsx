@@ -1,6 +1,7 @@
 import React from "react";
 import { GitMerge, RefreshCw, Scissors } from "lucide-react";
 import type { ProcessingTelemetry, TempoRegion } from "../types";
+import { getQuantizationLabel } from "../uiLabels";
 
 interface RegionInspectorProps {
   regions: TempoRegion[];
@@ -147,7 +148,7 @@ export const RegionInspector: React.FC<RegionInspectorProps> = ({
 
           <div className="field-grid">
             <div className="field">
-              <label>BPM Quantizado (Alvo)</label>
+              <label>Andamento Desejado (BPM)</label>
               <input
                 type="number"
                 className="input input-mono"
@@ -208,22 +209,12 @@ export const RegionInspector: React.FC<RegionInspectorProps> = ({
       <div className="inspector-section">
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
           <span className={`status-pill ${telemetry?.quantization_mode === "bypass_identity" ? "ok" : "warn"}`}>
-            {telemetry?.quantization_mode === "bypass_identity"
-              ? "Original · Bypass zero-warp"
-              : telemetry?.quantization_mode === "librosa_fallback"
-                ? "Quantizado · Librosa"
-                : "Quantizado · RubberBand R3"}
+            {getQuantizationLabel(telemetry?.quantization_mode)}
           </span>
-          {telemetry && (
-            <span style={{ fontFamily: "var(--font-mono)", fontSize: 10.5, color: "var(--text-muted)" }}>
-              drift {telemetry.max_timemap_drift_ms.toFixed(2)} ms
-            </span>
-          )}
         </div>
         <p style={{ fontSize: 11.5, color: "var(--text-secondary)", lineHeight: 1.5 }}>
-          Faixas estáveis com drift cumulativo &lt;= 4 ms usam <strong>bypass zero-warp</strong>{" "}
-          (preservando transientes originais). Quando o andamento é alterado ou varia entre regiões,
-          o <strong>RubberBand R3</strong> é aplicado mantendo o pitch original.
+          Músicas com andamento firme mantêm a gravação original intacta. Se você mudar o BPM ou
+          dividir partes, as faixas são realinhadas mantendo a afinação original.
         </p>
         <button
           id="btn-apply-quantization"
@@ -232,7 +223,7 @@ export const RegionInspector: React.FC<RegionInspectorProps> = ({
           onClick={onApplyQuantization}
         >
           <RefreshCw size={14} className={isSaving ? "spin" : ""} />
-          {isSaving ? "Re-Quantizando Stems..." : dirty ? "Aplicar e Re-Quantizar Stems" : "Re-Quantizar Stems Agora"}
+          {isSaving ? "Aplicando Andamento..." : dirty ? "Aplicar e Alinhar Faixas" : "Realinhar Faixas Agora"}
         </button>
       </div>
     </div>

@@ -2,18 +2,23 @@ import React from "react";
 import {
   Download,
   FolderPlus,
+  ListMusic,
   Pause,
   Play,
   Radio,
   RefreshCw,
   Repeat,
+  SlidersHorizontal,
   Square,
   Volume2,
   Waves,
 } from "lucide-react";
-import type { CueEvent, ProjectMap, TempoRegion } from "../types";
+import type { AppMode, CueEvent, ProjectMap, TempoRegion } from "../types";
 
 interface TopTransportBarProps {
+  mode: AppMode;
+  modeSwitchDisabled?: boolean;
+  onChangeMode: (mode: AppMode) => void;
   projects: ProjectMap[];
   activeProject: ProjectMap | null;
   onSelectProject: (id: string) => void;
@@ -42,6 +47,9 @@ function formatTime(sec: number): string {
 }
 
 export const TopTransportBar: React.FC<TopTransportBarProps> = ({
+  mode,
+  modeSwitchDisabled = false,
+  onChangeMode,
   projects,
   activeProject,
   onSelectProject,
@@ -61,12 +69,13 @@ export const TopTransportBar: React.FC<TopTransportBarProps> = ({
   masterVolume,
   onMasterVolumeChange,
 }) => {
+  const isShow = mode === "show";
   const barStr = currentBarBeat.isCountIn
-    ? String(currentBarBeat.bar) // e.g., -2, -1
+    ? String(currentBarBeat.bar)
     : String(currentBarBeat.bar).padStart(3, "0");
 
   return (
-    <header className="transport-bar">
+    <header className={`transport-bar ${isShow ? "show-mode" : ""}`}>
       <div className="transport-left">
         <div className="brand-mark">
           <div className="brand-emblem" aria-hidden="true">
@@ -74,36 +83,69 @@ export const TopTransportBar: React.FC<TopTransportBarProps> = ({
           </div>
           <div>
             <div className="brand-title">MaestroVS</div>
-            <div className="brand-sub">Estúdio Multipista</div>
+            <div className="brand-sub">{isShow ? "Modo Show" : "Estúdio"}</div>
           </div>
         </div>
 
-        <div className="project-selector">
-          {projects.length > 0 && (
-            <select
-              id="project-switcher"
-              className="project-select"
-              value={activeProject?.project_id ?? ""}
-              onChange={(e) => onSelectProject(e.target.value)}
-              title="Trocar projeto VS"
+        {/* Mode Toggle */}
+        {activeProject && (
+          <div className="mode-switcher" role="group" aria-label="Modo de uso">
+            <button
+              id="btn-mode-studio"
+              type="button"
+              className={`mode-btn ${!isShow ? "active" : ""}`}
+              disabled={modeSwitchDisabled}
+              onClick={(e) => {
+                e.currentTarget.blur();
+                onChangeMode("studio");
+              }}
             >
-              {projects.map((p) => (
-                <option key={p.project_id} value={p.project_id}>
-                  {p.title}
-                </option>
-              ))}
-            </select>
-          )}
-          <button
-            id="btn-new-song"
-            className="btn btn-secondary btn-sm"
-            onClick={onOpenImport}
-            title="Importar nova música ou gerar demo"
-          >
-            <FolderPlus size={14} />
-            Nova Música
-          </button>
-        </div>
+              <SlidersHorizontal size={13} /> Estúdio
+            </button>
+            <button
+              id="btn-mode-show"
+              type="button"
+              className={`mode-btn show ${isShow ? "active" : ""}`}
+              disabled={modeSwitchDisabled}
+              onClick={(e) => {
+                e.currentTarget.blur();
+                onChangeMode("show");
+              }}
+            >
+              <ListMusic size={13} /> Modo Show
+            </button>
+          </div>
+        )}
+
+        {!isShow && (
+          <div className="project-selector">
+            {projects.length > 0 && (
+              <select
+                id="project-switcher"
+                className="project-select"
+                value={activeProject?.project_id ?? ""}
+                onChange={(e) => onSelectProject(e.target.value)}
+                title="Trocar música"
+              >
+                {projects.map((p) => (
+                  <option key={p.project_id} value={p.project_id}>
+                    {p.title}
+                  </option>
+                ))}
+              </select>
+            )}
+            <button
+              id="btn-new-song"
+              type="button"
+              className="btn btn-secondary btn-sm"
+              onClick={onOpenImport}
+              title="Adicionar nova música"
+            >
+              <FolderPlus size={14} />
+              Nova Música
+            </button>
+          </div>
+        )}
       </div>
 
       {activeProject && (
@@ -111,31 +153,45 @@ export const TopTransportBar: React.FC<TopTransportBarProps> = ({
           <div className="transport-controls">
             <button
               id="btn-transport-play"
-              className={`transport-btn ${isPlaying ? "play-active" : ""}`}
-              onClick={onTogglePlay}
+              type="button"
+              className={`transport-btn ${isShow ? "stage-lg" : ""} ${isPlaying ? "play-active" : ""}`}
+              onClick={(e) => {
+                e.currentTarget.blur();
+                onTogglePlay();
+              }}
               disabled={isLoadingAudio}
               title="Reproduzir / Pausar (Espaço)"
             >
-              {isPlaying ? <Pause size={16} /> : <Play size={16} />}
+              {isPlaying ? <Pause size={isShow ? 18 : 16} /> : <Play size={isShow ? 18 : 16} />}
             </button>
             <button
               id="btn-transport-stop"
-              className="transport-btn"
-              onClick={onStop}
+              type="button"
+              className={`transport-btn ${isShow ? "stage-lg" : ""}`}
+              onClick={(e) => {
+                e.currentTarget.blur();
+                onStop();
+              }}
               disabled={isLoadingAudio}
               title="Parar e voltar ao início"
             >
-              <Square size={14} />
+              <Square size={isShow ? 16 : 14} />
             </button>
-            <button
-              id="btn-transport-loop"
-              className={`transport-btn ${loopRegion ? "loop-active" : ""}`}
-              onClick={onToggleLoop}
-              disabled={isLoadingAudio || !activeRegion}
-              title="Repetir região selecionada em loop"
-            >
-              <Repeat size={15} />
-            </button>
+            {!isShow && (
+              <button
+                id="btn-transport-loop"
+                type="button"
+                className={`transport-btn ${loopRegion ? "loop-active" : ""}`}
+                onClick={(e) => {
+                  e.currentTarget.blur();
+                  onToggleLoop();
+                }}
+                disabled={isLoadingAudio || !activeRegion}
+                title="Repetir parte selecionada"
+              >
+                <Repeat size={15} />
+              </button>
+            )}
           </div>
 
           <div className="lcd-display">
@@ -152,7 +208,7 @@ export const TopTransportBar: React.FC<TopTransportBarProps> = ({
             </div>
             <div className="lcd-divider" />
             <div className="lcd-cell">
-              <span className="lcd-label">Região BPM</span>
+              <span className="lcd-label">Andamento</span>
               <span className="lcd-value emerald">
                 {activeRegion
                   ? Number.isInteger(activeRegion.target_bpm)
@@ -173,7 +229,7 @@ export const TopTransportBar: React.FC<TopTransportBarProps> = ({
           </div>
 
           {upcomingCue && (
-            <div className="live-cue-banner" title={`Próxima regência: ${upcomingCue.text}`}>
+            <div className={`live-cue-banner ${isShow ? "stage" : ""}`} title={`Próximo aviso: ${upcomingCue.text}`}>
               <Radio size={13} />
               <span>{upcomingCue.display_label}</span>
             </div>
@@ -184,7 +240,7 @@ export const TopTransportBar: React.FC<TopTransportBarProps> = ({
       <div className="transport-right">
         {activeProject && (
           <>
-            <div className="master-volume" title="Volume Master">
+            <div className="master-volume" title="Volume Geral">
               <Volume2 size={14} color="#a2adbe" />
               <input
                 type="range"
@@ -194,26 +250,33 @@ export const TopTransportBar: React.FC<TopTransportBarProps> = ({
                 max={1.2}
                 step={0.02}
                 value={masterVolume}
+                onWheel={(e) => e.currentTarget.blur()}
                 onChange={(e) => onMasterVolumeChange(parseFloat(e.target.value))}
               />
             </div>
-            <button
-              id="btn-reseparate-header"
-              className="btn btn-secondary btn-sm"
-              onClick={onOpenReseparate}
-              title={`Stems atuais: ${activeProject.separation_engine_used}. Re-separar preservando regiões e cues.`}
-            >
-              <RefreshCw size={13} />
-              Re-separar ({activeProject.separation_engine_used})
-            </button>
-            <button
-              id="btn-export-header"
-              className="btn btn-primary btn-sm"
-              onClick={onOpenExportTab}
-            >
-              <Download size={14} />
-              Exportar WAVs
-            </button>
+            {!isShow && (
+              <>
+                <button
+                  id="btn-reseparate-header"
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  onClick={onOpenReseparate}
+                  title="Refazer separação dos instrumentos preservando suas edições"
+                >
+                  <RefreshCw size={13} />
+                  Separar novamente
+                </button>
+                <button
+                  id="btn-export-header"
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  onClick={onOpenExportTab}
+                >
+                  <Download size={14} />
+                  Exportar WAVs
+                </button>
+              </>
+            )}
           </>
         )}
       </div>

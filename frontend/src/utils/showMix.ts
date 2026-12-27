@@ -1,0 +1,107 @@
+import type {
+  PartialTrackMixOverride,
+  ShowItem,
+  ShowTrackMixDefaults,
+  StemTrackInfo,
+  TrackMixState,
+} from "../types";
+
+/**
+ * Pure 3-tier mixer resolver (OQ1 = A):
+ * project track defaults -> show default_mix -> item sparse mix_overrides.
+ * Always forces transient `solo: false` when switching/resolving songs.
+ */
+export function resolveShowTrackMix(
+  tracks: StemTrackInfo[],
+  defaultMix: Record<string, ShowTrackMixDefaults>,
+  itemOverrides?: Record<string, PartialTrackMixOverride>
+): Record<string, TrackMixState> {
+  const out: Record<string, TrackMixState> = {};
+  for (const tr of tracks) {
+    const def = defaultMix[tr.id];
+    const ov = itemOverrides?.[tr.id];
+    out[tr.id] = {
+      volume: ov?.volume ?? def?.volume ?? tr.default_volume,
+      pan: ov?.pan ?? def?.pan ?? tr.default_pan,
+      muted: ov?.muted ?? def?.muted ?? tr.muted ?? false,
+      solo: false,
+    };
+  }
+  return out;
+}
+
+/**
+ * Compute minimal sparse override patch relative to the base default state.
+ * Never persists transient `solo`.
+ */
+export function computeTrackOverridePatch(
+  existing: PartialTrackMixOverride | undefined,
+  patch: Partial<TrackMixState>,
+  baseDefault: ShowTrackMixDefaults
+): PartialTrackMixOverride | undefined {
+  const next: PartialTrackMixOverride = { ...(existing ?? {}) };
+  if (patch.volume !== undefined) {
+    if (Math.abs(patch.volume - baseDefault.volume) < 0.005) {
+      delete next.volume;
+    } else {
+      next.volume = Number(patch.volume.toFixed(3));
+    }
+  }
+  if (patch.pan !== undefined) {
+    if (Math.abs(patch.pan - baseDefault.pan) < 0.01) {
+      delete next.pan;
+    } else {
+      next.pan = Number(patch.pan.toFixed(2));
+    }
+  }
+  if (patch.muted !== undefined) {
+    if (patch.muted === baseDefault.muted) {
+      delete next.muted;
+    } else {
+      next.muted = patch.muted;
+    }
+  }
+  return Object.keys(next).length > 0 ? next : undefined;
+}
+
+export interface NextPlayableResult {
+  index: number;
+  crossedDividerLabel: string | null;
+}
+
+/**
+ * Find the next playable song index strictly after `fromIdx`, skipping section/break dividers
+ * and missing/deleted projects while capturing the last divider label crossed.
+ */
+export function findNextPlayableSongIndex(
+  items: ShowItem[],
+  fromIdx: number,
+  availableProjectIds: Set<string>
+): NextPlayableResult {
+  let crossedDividerLabel: string | null = null;
+  for (let i = Math.max(0, fromIdx + 1); i < items.length; i++) {
+    const item = items[i];
+    if (item.type === "divider") {
+      crossedDividerLabel = item.label;
+      continue;
+    }
+    if (availableProjectIds.has(item.project_id)) {
+      return { index: i, crossedDividerLabel };
+    }
+  }
+  return { index: -1, crossedDividerLabel };
+}
+
+export function findPrevPlayableSongIndex(
+  items: ShowItem[],
+  fromIdx: number,
+  availableProjectIds: Set<string>
+): number {
+  for (let i = Math.min(items.length - 1, fromIdx - 1); i >= 0; i--) {
+    const item = items[i];
+    if (item.type === "song" && availableProjectIds.has(item.project_id)) {
+      return i;
+    }
+  }
+  return -1;
+}
