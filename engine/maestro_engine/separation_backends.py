@@ -11,6 +11,7 @@ import sys
 import tempfile
 import threading
 import time
+from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Protocol
@@ -258,6 +259,35 @@ def _run_audio_separator_stage(
 
     output_files: List[str] = []
     worker_error: Optional[tuple[str, str]] = None
+    stderr_lines: deque[str] = deque(maxlen=40)
+    ansi_re = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+    tqdm_pct_re = re.compile(r"(\d{1,3})%\|")
+    span = max(0.01, stage_pct_end - stage_pct_start)
+    last_emit_pct = -1
+    last_emit_ts = 0.0
+
+    def _drain_stderr() -> None:
+        nonlocal last_emit_pct, last_emit_ts
+        if proc.stderr is None:
+            return
+        try:
+            for raw_err in proc.stderr:
+                clean = ansi_re.sub("", raw_err).strip()
+                if not clean:
+                    continue
+                stderr_lines.append(clean)
+                m = tqdm_pct_re.search(clean)
+                if m and progress_cb is not None:
+                    raw_pct = max(0, min(100, int(m.group(1))))
+                    now = time.monotonic()
+                    if raw_pct != last_emit_pct and (raw_pct == 100 or raw_pct >= last_emit_pct + 1 or (now - last_emit_ts) >= 1.0):
+                        last_emit_pct = raw_pct
+                        last_emit_ts = now
+                        mapped = stage_pct_start + (0.12 + 0.85 * (raw_pct / 100.0)) * span
+                        detail_msg = clean[:140]
+                        progress_cb(mapped, "separating", f"{stage_label}: {detail_msg}")
+        except Exception as exc:
+            logger.debug("stderr drain exited: %s", exc)
 
     def _cancel_watcher() -> None:
         if cancel_event is None:
@@ -269,6 +299,8 @@ def _run_audio_separator_stage(
                 return
             time.sleep(0.25)
 
+    stderr_thread = threading.Thread(target=_drain_stderr, daemon=True)
+    stderr_thread.start()
     watcher = threading.Thread(target=_cancel_watcher, daemon=True)
     watcher.start()
 
@@ -290,15 +322,17 @@ def _run_audio_separator_stage(
                 sub = str(evt.get("sub_stage", "separating"))
                 detail = str(evt.get("detail", stage_label))
                 if progress_cb:
-                    pct = stage_pct_start + (0.15 if sub == "downloading_model" else 0.45) * (stage_pct_end - stage_pct_start)
-                    progress_cb(pct, sub, f"{stage_label}: {detail}")
+                    pct = stage_pct_start + (0.08 if sub == "downloading_model" else 0.12) * span
+                    if last_emit_pct < 0 or sub == "downloading_model":
+                        progress_cb(pct, sub, f"{stage_label}: {detail}")
             elif etype == "done":
                 output_files = [str(f) for f in (evt.get("files") or [])]
             elif etype == "error":
                 worker_error = (str(evt.get("code", "runtime_error")), str(evt.get("message", "Erro desconhecido")))
 
-        stderr_tail = proc.stderr.read()[-1200:] if proc.stderr is not None else ""
         rc = proc.wait()
+        stderr_thread.join(timeout=3.0)
+        stderr_tail = "\n".join(stderr_lines)[-1200:]
     finally:
         _terminate_process_group(proc)
 

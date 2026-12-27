@@ -322,3 +322,45 @@ def test_server_jobs_cancel_and_project_lock_409(tmp_path: Path, monkeypatch):
             server.PROJECT_ACTIVE_JOBS.pop("vs_lock", None)
             server.JOB_CANCEL_EVENTS.pop("job_active_1", None)
             server.JOBS.pop("job_active_1", None)
+
+
+def test_worker_stderr_flood_no_deadlock_and_parses_tqdm(tmp_path: Path, monkeypatch):
+    """Regression test: >256 KB of tqdm \\r progress on stderr must never deadlock pipe_write."""
+    import subprocess
+    import sys
+
+    out_dir = tmp_path / "stage_out"
+    out_dir.mkdir()
+    fake_stem = out_dir / "test_(Vocals).wav"
+    fake_stem.write_bytes(b"RIFF")
+
+    flood_script = (
+        "import json, sys; "
+        "print(json.dumps({'event': 'stage', 'sub_stage': 'separating', 'detail': 'start'}), flush=True); "
+        "[sys.stderr.write(f'\\r{i % 101:3d}%|##########| {i}/3000 [00:01<00:02, 100it/s] ' + 'x'*80) for i in range(3000)]; "
+        "sys.stderr.write('\\n100%|##########| 3000/3000 [00:03<00:00, 100it/s]\\n'); sys.stderr.flush(); "
+        f"print(json.dumps({{'event': 'done', 'files': [{str(fake_stem)!r}]}}), flush=True)"
+    )
+
+    real_popen = subprocess.Popen
+
+    def _fake_popen(cmd, **kwargs):
+        return real_popen([sys.executable, "-c", flood_script], **kwargs)
+
+    monkeypatch.setattr(separation_backends.subprocess, "Popen", _fake_popen)
+
+    events = []
+    res = separation_backends._run_audio_separator_stage(
+        input_wav=tmp_path / "in.wav",
+        output_dir=out_dir,
+        model_name="mock.ckpt",
+        models_dir=tmp_path,
+        sr=44100,
+        stage_pct_start=0.0,
+        stage_pct_end=0.5,
+        stage_label="Estágio 1/2",
+        progress_cb=lambda pct, sub, msg: events.append((pct, sub, msg)),
+    )
+    assert "vocals" in res
+    assert any("100%" in msg for _, _, msg in events)
+    assert max(pct for pct, _, _ in events) >= 0.45
