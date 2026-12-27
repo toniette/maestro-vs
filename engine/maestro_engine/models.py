@@ -1,14 +1,64 @@
 from __future__ import annotations
 
 from enum import Enum
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 from pydantic import BaseModel, Field
+
+from .stems_catalog import ALL_TRACK_IDS
 
 
 class SeparationEngine(str, Enum):
+    BS_ROFORMER_CASCADE = "bs_roformer_cascade"
+    BS_ROFORMER_SW = "bs_roformer_sw"
     HTDEMUCS_6S = "htdemucs_6s"
     HTDEMUCS = "htdemucs"
     FAST_DSP = "fast_dsp"
+
+
+class ProcessingTelemetry(BaseModel):
+    backend_id: str = "local"
+    models_used: List[str] = Field(default_factory=list)
+    device: str = "cpu"
+    residual_policy: str = "direct"
+    harmonic_bed_snr_db: Optional[float] = None
+    alignment_lag_samples: int = 0
+    linked_gain_scale: float = 1.0
+    linked_gain_db: float = 0.0
+    quantization_mode: str = "rubberband_r3"  # bypass_identity | rubberband_r3 | librosa_fallback
+    max_timemap_drift_ms: float = 0.0
+    trim_mode: str = "disabled"               # auto | manual | disabled
+    head_trim_sec: float = 0.0
+    tail_trim_sec: Optional[float] = None
+    auto_head_trim_sec: float = 0.0
+    auto_tail_trim_sec: Optional[float] = None
+    head_floor_db: Optional[float] = None
+    tail_floor_db: Optional[float] = None
+    tail_fade_out_ms: int = 0
+    click_stop_sec: Optional[float] = None
+    announcement_engine: Optional[str] = None
+    announcement_duration_sec: float = 0.0
+    announcement_bars: int = 0
+    lead_in_bars: int = 1
+    total_num_samples: int = 0
+    stage_timings_sec: Dict[str, float] = Field(default_factory=dict)
+    warnings: List[str] = Field(default_factory=list)
+
+
+class TrimSettings(BaseModel):
+    enabled: bool = True
+    mode: Literal["auto", "manual"] = "auto"
+    start_sample: int = Field(default=0, ge=0)
+    end_sample: Optional[int] = Field(default=None, ge=1)
+    tail_fade_out_ms: int = Field(default=120, ge=0, le=1000)
+
+
+class TrimAnalysis(BaseModel):
+    auto_start_sample: int = 0
+    auto_end_sample: Optional[int] = None
+    head_floor_db: Optional[float] = None
+    tail_floor_db: Optional[float] = None
+    confidence: float = 0.0
+    bailout_reason: Optional[str] = None
 
 
 class ClickPreset(str, Enum):
@@ -89,12 +139,17 @@ class ClickSettings(BaseModel):
     count_in_bars: int = Field(default=1, ge=0, le=4)
     accent_downbeat: bool = True
     volume: float = Field(default=0.85, ge=0.0, le=1.5)
+    stop_before_tail: bool = True
+    manual_stop_bar: Optional[int] = Field(default=None, ge=1)
+    manual_stop_beat: Optional[float] = Field(default=None, ge=1.0)
 
 
 class RegenciaSettings(BaseModel):
     voice: str = "pt-BR-AntonioNeural"
     speech_rate: str = "+12%"           # Slightly crisp/snappy MD delivery
     include_count_in: bool = True
+    announce_track_name: bool = False
+    track_name_text: str = Field(default="", max_length=80)
     include_structure: bool = True
     include_entrances: bool = True
     include_solos: bool = True
@@ -112,6 +167,7 @@ class ProcessingConfig(BaseModel):
     force_single_bpm: Optional[float] = None
     click: ClickSettings = Field(default_factory=ClickSettings)
     regencia: RegenciaSettings = Field(default_factory=RegenciaSettings)
+    trim: TrimSettings = Field(default_factory=TrimSettings)
 
 
 class BpmCurvePoint(BaseModel):
@@ -122,17 +178,30 @@ class BpmCurvePoint(BaseModel):
 
 
 class ProjectMap(BaseModel):
+    schema_version: int = 3
     project_id: str
     title: str
     source_filename: str
+    source_relpath: Optional[str] = None
+    source_num_samples: Optional[int] = None
     created_at: str
     sample_rate: int = 44100
     count_in_bars: int = 1
     count_in_duration_sec: float = 0.0
+    announcement_bars: int = 0
+    reused_announcement_bars: int = 0
+    extra_announcement_bars: int = 0
+    lead_in_bars: int = 1
+    announcement_duration_sec: float = 0.0
     total_bars: int = 0
     total_duration_sec: float = 0.0
+    total_num_samples: int = 0
+    click_stop_sample: Optional[int] = None
     average_bpm: float = 120.0
     separation_engine_used: str = "fast_dsp"
+    processing_telemetry: Optional[ProcessingTelemetry] = None
+    trim_analysis: Optional[TrimAnalysis] = None
+    source_peaks_db: List[float] = Field(default_factory=list)
     config: ProcessingConfig = Field(default_factory=ProcessingConfig)
     regions: List[TempoRegion] = Field(default_factory=list)
     cues: List[CueEvent] = Field(default_factory=list)
@@ -143,13 +212,64 @@ class ProjectMap(BaseModel):
     bar_start_times_quant: List[float] = Field(default_factory=list)
 
 
+def migrate_project_map(raw: Dict[str, Any]) -> Dict[str, Any]:
+    """Idempotently migrate legacy schema_version 1/2 project JSON dicts to schema_version=3 (no-op behavior)."""
+    data = dict(raw)
+    version = int(data.get("schema_version") or 1)
+    if version < 2:
+        data["schema_version"] = 2
+        data.setdefault("source_relpath", None)
+        data.setdefault("source_num_samples", None)
+        data.setdefault("processing_telemetry", None)
+        version = 2
+    if version < 3:
+        data["schema_version"] = 3
+        cfg = dict(data.get("config") or {})
+        cfg.setdefault(
+            "trim",
+            {
+                "enabled": False,
+                "mode": "auto",
+                "start_sample": 0,
+                "end_sample": None,
+                "tail_fade_out_ms": 0,
+            },
+        )
+        click_cfg = dict(cfg.get("click") or {})
+        click_cfg.setdefault("stop_before_tail", False)
+        click_cfg.setdefault("manual_stop_bar", None)
+        click_cfg.setdefault("manual_stop_beat", None)
+        cfg["click"] = click_cfg
+
+        reg_cfg = dict(cfg.get("regencia") or {})
+        reg_cfg.setdefault("announce_track_name", False)
+        reg_cfg.setdefault("track_name_text", "")
+        cfg["regencia"] = reg_cfg
+        data["config"] = cfg
+
+        data.setdefault("trim_analysis", None)
+        data.setdefault("source_peaks_db", [])
+        data.setdefault("announcement_bars", 0)
+        data.setdefault("reused_announcement_bars", 0)
+        data.setdefault("extra_announcement_bars", 0)
+        data.setdefault("lead_in_bars", int(data.get("count_in_bars", 1)))
+        data.setdefault("announcement_duration_sec", 0.0)
+        data.setdefault("total_num_samples", 0)
+        data.setdefault("click_stop_sample", None)
+    return data
+
+
 class JobProgress(BaseModel):
     job_id: str
     project_id: str
-    status: str = "queued"              # queued | running | completed | failed
+    status: str = "queued"              # queued | running | completed | failed | cancelled
     stage: str = "Inicializando..."
+    sub_stage: str = ""
     progress: float = 0.0               # 0.0 to 100.0
     detail: str = ""
+    device: Optional[str] = None
+    cancellable: bool = False
+    started_at: Optional[str] = None
     error: Optional[str] = None
 
 
@@ -157,11 +277,7 @@ class ExportRequest(BaseModel):
     output_dir: Optional[str] = None    # If None, exports to project exports folder and returns ZIP path
     sample_rate: int = 44100
     bit_depth: int = 24                 # 16 or 24
-    include_tracks: List[str] = Field(
-        default_factory=lambda: [
-            "click", "regencia", "drums", "bass", "guitar", "piano", "vocals", "other"
-        ]
-    )
+    include_tracks: List[str] = Field(default_factory=lambda: list(ALL_TRACK_IDS))
     include_combined_guide: bool = True # 03_Click_e_Regencia.wav
     include_vs_mix: bool = True         # 10_VS_Mix_Sem_Click.wav
     exclude_vocals_from_vs_mix: bool = False

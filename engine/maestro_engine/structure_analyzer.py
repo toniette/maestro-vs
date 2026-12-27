@@ -208,30 +208,40 @@ def _detect_structural_sections(
             labeled.append((b0, b1, "Final", "final"))
             continue
 
-        # 3) Check similarity to Refrão prototype
-        if refrao_feat is not None:
-            sim_ref = float(
-                np.dot(st["feat"], refrao_feat)
-                / (np.linalg.norm(st["feat"]) * np.linalg.norm(refrao_feat) + 1e-6)
-            )
-            if idx == refrao_idx or (sim_ref > 0.88 and st["energy"] >= max_energy - 3.5):
+        # 3) Check similarity to Refrão prototype (separate chroma vs MFCC+RMS, never two consecutive Refrão)
+        prev_label = labeled[-1][2] if labeled else None
+        if refrao_feat is not None and prev_label != "Refrão":
+            c_a, c_b = st["feat"][:12], refrao_feat[:12]
+            m_a, m_b = st["feat"][12:], refrao_feat[12:]
+            sim_chroma = float(np.dot(c_a, c_b) / (np.linalg.norm(c_a) * np.linalg.norm(c_b) + 1e-6))
+            sim_timbre = float(np.dot(m_a, m_b) / (np.linalg.norm(m_a) * np.linalg.norm(m_b) + 1e-6))
+            sim_ref = 0.6 * sim_chroma + 0.4 * sim_timbre
+            if idx == refrao_idx or (sim_ref > 0.92 and st["energy"] >= max_energy - 2.0 and st["vocals"] >= voc_thresh):
                 labeled.append((b0, b1, "Refrão", "refrao"))
                 continue
 
         # 4) Match existing Parte A / B / C or allocate next letter
         matched_label = None
         for proto_feat, proto_label in assigned_parts:
-            sim = float(
-                np.dot(st["feat"], proto_feat)
-                / (np.linalg.norm(st["feat"]) * np.linalg.norm(proto_feat) + 1e-6)
-            )
-            if sim > 0.90:
+            c_a, c_b = st["feat"][:12], proto_feat[:12]
+            m_a, m_b = st["feat"][12:], proto_feat[12:]
+            sim_chroma = float(np.dot(c_a, c_b) / (np.linalg.norm(c_a) * np.linalg.norm(c_b) + 1e-6))
+            sim_timbre = float(np.dot(m_a, m_b) / (np.linalg.norm(m_a) * np.linalg.norm(m_b) + 1e-6))
+            sim = 0.6 * sim_chroma + 0.4 * sim_timbre
+            if sim > 0.93 and proto_label != prev_label:
                 matched_label = proto_label
                 break
 
         if matched_label is None:
+            # Prefer a letter different from the immediately preceding label
             label = part_letters[min(next_part_idx, len(part_letters) - 1)]
-            next_part_idx += 1
+            if label == prev_label:
+                for alt in part_letters:
+                    if alt != prev_label:
+                        label = alt
+                        break
+            else:
+                next_part_idx += 1
             assigned_parts.append((st["feat"], label))
         else:
             label = matched_label
@@ -239,7 +249,16 @@ def _detect_structural_sections(
         sec_type = label.lower().replace(" ", "_")
         labeled.append((b0, b1, label, sec_type))
 
-    return labeled
+    # Merge adjacent non-Intro/non-Final sections that somehow ended up with the exact same label
+    cleaned: List[Tuple[int, int, str, str]] = []
+    for item in labeled:
+        if cleaned and cleaned[-1][2] == item[2] and item[2] not in ("Intro", "Final"):
+            prev = cleaned[-1]
+            cleaned[-1] = (prev[0], item[1], prev[2], prev[3])
+        else:
+            cleaned.append(item)
+
+    return cleaned
 
 
 def analyze_structure_and_cues(
@@ -293,7 +312,7 @@ def analyze_structure_and_cues(
             stem_active[k] = np.zeros(0, dtype=bool)
             continue
         p85 = float(np.percentile(db_arr, 85))
-        thresh = max(-36.0, p85 - 12.0)
+        thresh = max(-40.0, p85 - 15.0)
         stem_active[k] = db_arr >= thresh
 
     cues: List[CueEvent] = []
@@ -381,8 +400,10 @@ def analyze_structure_and_cues(
                 )
 
     # 3) Instrument & Vocal Entrances
+    band_entrance_bars = set()
     if regencia_settings.include_entrances:
         band_keys = ["drums", "bass", "guitar", "piano"]
+        last_entrance_bar: Dict[str, int] = {}
         for b in range(1, total_bars):  # 0-indexed bar index (bar b+1 in 1-indexed)
             entering_band = []
             for k in band_keys:
@@ -390,13 +411,19 @@ def analyze_structure_and_cues(
                 db_arr = stem_db.get(k)
                 if act is None or db_arr is None:
                     continue
-                # Transition from inactive for >=2 bars (or bar 0) to active with clear dB jump
-                was_quiet = (not act[b - 1]) and (b < 2 or not act[b - 2])
+                if b - last_entrance_bar.get(k, -100) < 8:
+                    continue
+                # Transition from inactive for >= 3 consecutive bars (or start of song) with clear dB jump
+                quiet_lookback = min(3, b)
+                was_quiet = quiet_lookback > 0 and all(not act[b - j] for j in range(1, quiet_lookback + 1))
                 db_jump = float(db_arr[b] - db_arr[b - 1])
-                if act[b] and was_quiet and db_jump >= 5.5:
+                if act[b] and was_quiet and db_jump >= 7.0:
                     entering_band.append(k)
 
             if len(entering_band) >= 3 or ("drums" in entering_band and "bass" in entering_band):
+                band_entrance_bars.add(b + 1)
+                for k in entering_band:
+                    last_entrance_bar[k] = b
                 add_cue(
                     text="Entra banda",
                     display_label="Entra banda",
@@ -409,6 +436,7 @@ def analyze_structure_and_cues(
                 )
             else:
                 for k in entering_band[:2]:
+                    last_entrance_bar[k] = b
                     pt_name = INSTRUMENT_PT[k]
                     add_cue(
                         text=f"Entra {pt_name}",
@@ -421,11 +449,14 @@ def analyze_structure_and_cues(
                         instrument=k,
                     )
 
-            # Vocal entrance after >= 2 bars of silence
+            # Vocal entrance after >= 3 bars of silence (at least 8 bars since previous vocal entrance)
             v_act = stem_active.get("vocals")
             v_db = stem_db.get("vocals")
-            if v_act is not None and v_db is not None:
-                if v_act[b] and (not v_act[b - 1]) and (b < 2 or not v_act[b - 2]) and (v_db[b] - v_db[b - 1] >= 5.0):
+            if v_act is not None and v_db is not None and (b - last_entrance_bar.get("vocals", -100) >= 8):
+                quiet_v = min(3, b)
+                v_was_quiet = quiet_v > 0 and all(not v_act[b - j] for j in range(1, quiet_v + 1))
+                if v_act[b] and v_was_quiet and (v_db[b] - v_db[b - 1] >= 6.0):
+                    last_entrance_bar["vocals"] = b
                     add_cue(
                         text="Entra voz",
                         display_label="Entra voz",
@@ -443,6 +474,9 @@ def analyze_structure_and_cues(
         v_act = stem_active.get("vocals", np.zeros(total_bars, dtype=bool))
         b = 0
         while b < total_bars - 1:
+            if (b + 1) in band_entrance_bars:
+                b += 1
+                continue
             if not v_act[b]:
                 # Find if one lead stem clearly spikes above its song median
                 best_inst = None

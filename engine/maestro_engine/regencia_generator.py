@@ -7,7 +7,7 @@ import shutil
 import subprocess
 import tempfile
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
 
 import numpy as np
 from scipy.signal import butter, sosfiltfilt
@@ -15,11 +15,15 @@ from scipy.signal import butter, sosfiltfilt
 from .audio_io import load_audio_stereo, to_mono
 from .models import CueEvent, RegenciaSettings, TempoRegion
 
+if TYPE_CHECKING:
+    from .lead_in_planner import LeadInPlan
+
+FALLBACK_NEURAL_VOICES = ("pt-BR-AntonioNeural", "pt-BR-FranciscaNeural")
+UNSUPPORTED_EDGE_VOICES = {"pt-BR-FabioNeural", "pt-BR-GiovannaNeural"}
+
 AVAILABLE_VOICES = [
     {"id": "pt-BR-AntonioNeural", "name": "Antônio (PT-BR Masculino · MD Clássico)", "engine": "edge-tts"},
     {"id": "pt-BR-FranciscaNeural", "name": "Francisca (PT-BR Feminino · Claro)", "engine": "edge-tts"},
-    {"id": "pt-BR-FabioNeural", "name": "Fábio (PT-BR Masculino · Enérgico)", "engine": "edge-tts"},
-    {"id": "pt-BR-GiovannaNeural", "name": "Giovanna (PT-BR Feminino · Suave)", "engine": "edge-tts"},
     {"id": "offline-espeak-pt-br", "name": "Voz Local Offline (espeak-ng PT-BR)", "engine": "espeak-ng"},
 ]
 
@@ -82,6 +86,8 @@ def _polish_cue_voice(mono: np.ndarray, sr: int) -> np.ndarray:
 
 def _synth_edge_tts_to_wav(text: str, voice: str, rate: str, out_wav: Path, sr: int) -> bool:
     """Synthesize Portuguese neural voice via edge-tts, converting MP3 to WAV via ffmpeg."""
+    import time
+
     try:
         import edge_tts
     except Exception:
@@ -91,9 +97,11 @@ def _synth_edge_tts_to_wav(text: str, voice: str, rate: str, out_wav: Path, sr: 
         comm = edge_tts.Communicate(text=text, voice=voice, rate=rate)
         await comm.save(str(mp3_path))
 
-    try:
-        with tempfile.NamedTemporaryFile(suffix=".mp3", delete=True) as tmp_mp3:
-            mp3_path = Path(tmp_mp3.name)
+    for attempt in range(2):
+        mp3_path: Optional[Path] = None
+        try:
+            with tempfile.NamedTemporaryFile(suffix=".mp3", delete=False) as tmp_mp3:
+                mp3_path = Path(tmp_mp3.name)
             try:
                 loop = asyncio.get_running_loop()
             except RuntimeError:
@@ -108,6 +116,9 @@ def _synth_edge_tts_to_wav(text: str, voice: str, rate: str, out_wav: Path, sr: 
                 asyncio.run(_run(mp3_path))
 
             if not mp3_path.exists() or mp3_path.stat().st_size < 100:
+                if attempt == 0:
+                    time.sleep(0.4)
+                    continue
                 return False
 
             cmd = [
@@ -118,9 +129,20 @@ def _synth_edge_tts_to_wav(text: str, voice: str, rate: str, out_wav: Path, sr: 
                 str(out_wav),
             ]
             proc = subprocess.run(cmd, capture_output=True, text=True)
-            return proc.returncode == 0 and out_wav.exists()
-    except Exception:
-        return False
+            if proc.returncode == 0 and out_wav.exists() and out_wav.stat().st_size > 200:
+                return True
+            if attempt == 0:
+                time.sleep(0.4)
+        except Exception:
+            if attempt == 0:
+                time.sleep(0.4)
+        finally:
+            if mp3_path is not None and mp3_path.exists():
+                try:
+                    mp3_path.unlink()
+                except Exception:
+                    pass
+    return False
 
 
 def _synth_espeak_to_wav(text: str, out_wav: Path, sr: int) -> bool:
@@ -152,6 +174,79 @@ def _synth_beep_fallback(sr: int) -> np.ndarray:
     return (0.45 * np.sin(2 * np.pi * 660 * t) * np.exp(-t * 18.0)).astype(np.float32)
 
 
+def _resolve_neural_candidates(voice: str) -> List[str]:
+    if voice == "offline-espeak-pt-br":
+        return []
+    candidates: List[str] = []
+    if voice and voice not in UNSUPPORTED_EDGE_VOICES:
+        candidates.append(voice)
+    for fb in FALLBACK_NEURAL_VOICES:
+        if fb not in candidates:
+            candidates.append(fb)
+    return candidates
+
+
+def synthesize_cue_phrase_with_meta(
+    text: str,
+    voice: str,
+    rate: str,
+    sr: int,
+    cache_dir: Path = DEFAULT_CACHE_DIR,
+) -> Tuple[np.ndarray, str, float]:
+    """
+    Synthesize (or load from disk cache) a Portuguese regência cue clip and return
+    (mono_float32_audio, engine_used, duration_sec) where engine_used is one of
+    'edge-tts', 'espeak-ng', or 'beep_fallback'.
+    """
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    normalized_text = text.strip().lower()
+
+    def _cache_path(eff_voice: str) -> Path:
+        key_str = f"{eff_voice}|{rate}|{sr}|{normalized_text}"
+        cache_hash = hashlib.sha1(key_str.encode("utf-8")).hexdigest()[:16]
+        return cache_dir / f"cue_{cache_hash}.wav"
+
+    neural_candidates = _resolve_neural_candidates(voice)
+    if neural_candidates:
+        for cand in neural_candidates:
+            cached_wav = _cache_path(cand)
+            if cached_wav.exists() and cached_wav.stat().st_size > 200:
+                audio, _ = load_audio_stereo(cached_wav, sr=sr)
+                polished = _polish_cue_voice(to_mono(audio), sr)
+                return polished, "edge-tts", len(polished) / float(max(1, sr))
+        for cand in neural_candidates:
+            cached_wav = _cache_path(cand)
+            if _synth_edge_tts_to_wav(text, cand, rate, cached_wav, sr) and cached_wav.exists() and cached_wav.stat().st_size > 200:
+                audio, _ = load_audio_stereo(cached_wav, sr=sr)
+                polished = _polish_cue_voice(to_mono(audio), sr)
+                return polished, "edge-tts", len(polished) / float(max(1, sr))
+
+    espeak_wav = _cache_path("offline-espeak-pt-br")
+    if espeak_wav.exists() and espeak_wav.stat().st_size > 200:
+        audio, _ = load_audio_stereo(espeak_wav, sr=sr)
+        polished = _polish_cue_voice(to_mono(audio), sr)
+        return polished, "espeak-ng", len(polished) / float(max(1, sr))
+    if _synth_espeak_to_wav(text, espeak_wav, sr) and espeak_wav.exists() and espeak_wav.stat().st_size > 200:
+        audio, _ = load_audio_stereo(espeak_wav, sr=sr)
+        polished = _polish_cue_voice(to_mono(audio), sr)
+        return polished, "espeak-ng", len(polished) / float(max(1, sr))
+
+    beep = _synth_beep_fallback(sr)
+    return beep, "beep_fallback", len(beep) / float(max(1, sr))
+
+
+def measure_cue_phrase_duration(
+    text: str,
+    voice: str,
+    rate: str,
+    sr: int,
+    cache_dir: Path = DEFAULT_CACHE_DIR,
+) -> Tuple[float, str]:
+    """Synthesize (or reuse cached) phrase and return (duration_sec, engine_used)."""
+    _, engine_used, dur_sec = synthesize_cue_phrase_with_meta(text, voice, rate, sr, cache_dir=cache_dir)
+    return dur_sec, engine_used
+
+
 def synthesize_cue_phrase(
     text: str,
     voice: str,
@@ -161,28 +256,11 @@ def synthesize_cue_phrase(
 ) -> np.ndarray:
     """
     Synthesize (or load from disk cache) a single Portuguese regência cue clip as polished mono float32.
-    Automatically tries edge-tts neural voice first (unless offline voice requested) and falls back to espeak-ng.
+    Automatically tries edge-tts neural voices first (falling back from unsupported/failing voices)
+    and then falls back to espeak-ng.
     """
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    key_str = f"{voice}|{rate}|{sr}|{text.strip().lower()}"
-    cache_hash = hashlib.sha1(key_str.encode("utf-8")).hexdigest()[:16]
-    cached_wav = cache_dir / f"cue_{cache_hash}.wav"
-
-    if cached_wav.exists() and cached_wav.stat().st_size > 200:
-        audio, _ = load_audio_stereo(cached_wav, sr=sr)
-        return _polish_cue_voice(to_mono(audio), sr)
-
-    ok = False
-    if voice != "offline-espeak-pt-br":
-        ok = _synth_edge_tts_to_wav(text, voice, rate, cached_wav, sr)
-    if not ok:
-        ok = _synth_espeak_to_wav(text, cached_wav, sr)
-
-    if ok and cached_wav.exists():
-        audio, _ = load_audio_stereo(cached_wav, sr=sr)
-        return _polish_cue_voice(to_mono(audio), sr)
-
-    return _synth_beep_fallback(sr)
+    audio, _, _ = synthesize_cue_phrase_with_meta(text, voice, rate, sr, cache_dir=cache_dir)
+    return audio
 
 
 def generate_regencia_track(
@@ -193,35 +271,79 @@ def generate_regencia_track(
     sr: int,
     settings: RegenciaSettings,
     cache_dir: Path = DEFAULT_CACHE_DIR,
+    total_target_samples: Optional[int] = None,
+    lead_in_plan: Optional["LeadInPlan"] = None,
 ) -> np.ndarray:
     """
     Render the complete synchronized Portuguese Regência (MD Voice Guide) track.
-    - Places beat-synced count-in ("Um, dois, três, quatro") during the count-in bar if enabled.
-    - Combines/spaces colliding cues cleanly so phrases never talk over each other.
+    - Places optional Track Name announcement at t=0.05s inside lead_in_plan window (never beep).
+    - Places beat-synced count-in ("Um, dois, três, quatro") during the final pre-Bar-1 bar if enabled.
+    - Prevents Bar-1 cues from colliding with either Track Name announcement or spoken count-in.
+    - Skips cues whose musical time_quant falls beyond total_target_samples without deleting them.
     """
-    total_samples = max(1, int(round(total_duration_sec * sr)))
+    total_samples = (
+        max(1, int(total_target_samples))
+        if total_target_samples is not None
+        else max(1, int(round(total_duration_sec * sr)))
+    )
+    total_sec_limit = total_samples / float(max(1, sr))
     mono = np.zeros(total_samples, dtype=np.float32)
 
-    def mix_clip(start_sec: float, clip: np.ndarray, gain: float = 1.0) -> int:
+    def mix_clip(start_sec: float, clip: np.ndarray, gain: float = 1.0, max_end_sec: Optional[float] = None) -> int:
         s0 = max(0, int(round(start_sec * sr)))
         if s0 >= total_samples:
             return total_samples
-        end = min(total_samples, s0 + len(clip))
+        limit_sample = total_samples
+        if max_end_sec is not None:
+            limit_sample = min(limit_sample, max(s0, int(round(max_end_sec * sr))))
+        end = min(limit_sample, s0 + len(clip))
+        if end <= s0:
+            return s0
         mono[s0:end] += clip[: end - s0] * gain
         return end
 
-    # 1) Beat-synced spoken Count-in during the final count-in bar
-    occupied_until_sample = 0
-    if settings.include_count_in and count_in_bars >= 1 and regions:
+    effective_lead_in_bars = lead_in_plan.total_lead_in_bars if lead_in_plan is not None else count_in_bars
+    announcement_active = bool(lead_in_plan and lead_in_plan.announcement_active)
+    announcement_end_sample = 0
+    count_in_start_sec = (
+        lead_in_plan.count_in_start_sec
+        if lead_in_plan is not None
+        else (
+            max(0, effective_lead_in_bars - 1) * regions[0].time_signature_num * (60.0 / max(30.0, regions[0].target_bpm))
+            if regions
+            else 0.0
+        )
+    )
+
+    # 0) Optional Track Name Announcement (strictly non-beep, inside [0.05s, count_in_start_sec])
+    if announcement_active and lead_in_plan is not None:
+        clip, engine_used, _ = synthesize_cue_phrase_with_meta(
+            lead_in_plan.announcement_text,
+            settings.voice,
+            settings.speech_rate,
+            sr,
+            cache_dir=cache_dir,
+        )
+        if engine_used != "beep_fallback":
+            safe_max_end = max(0.05, count_in_start_sec - 0.08) if regions else total_sec_limit
+            announcement_end_sample = mix_clip(0.05, clip, gain=1.0, max_end_sec=safe_max_end)
+
+    # 1) Beat-synced spoken Count-in during the final pre-Bar-1 bar
+    occupied_until_sample = announcement_end_sample
+    has_spoken_count_in = (
+        settings.include_count_in
+        and (lead_in_plan.count_in_bars_config if lead_in_plan is not None else count_in_bars) >= 1
+        and effective_lead_in_bars >= 1
+        and bool(regions)
+    )
+    if has_spoken_count_in:
         first_reg = regions[0]
         beat_dur = 60.0 / max(30.0, first_reg.target_bpm)
         n_beats = first_reg.time_signature_num
         count_words = ["Um", "Dois", "Três", "Quatro", "Cinco", "Seis"][:n_beats]
-        # Place on the final count-in bar right before Bar 1
-        bar_start_sec = (count_in_bars - 1) * n_beats * beat_dur
+        bar_start_sec = (effective_lead_in_bars - 1) * n_beats * beat_dur
         for b_idx, word in enumerate(count_words):
             clip = synthesize_cue_phrase(word, settings.voice, "+18%", sr, cache_dir=cache_dir)
-            # Shorten if beat is super fast
             max_len = int(beat_dur * 0.85 * sr)
             if len(clip) > max_len and max_len > 64:
                 clip = clip[:max_len]
@@ -230,21 +352,32 @@ def generate_regencia_track(
                 mix_clip(bar_start_sec + b_idx * beat_dur, clip, gain=0.95),
             )
 
-    # 2) Group enabled cues that trigger within 0.45s of each other into one clean spoken phrase
-    active_cues = [c for c in cues if c.enabled]
+    # 2) Group enabled cues that trigger within 0.55s of each other into one clean spoken phrase
+    active_cues = [c for c in cues if c.enabled and c.time_quant < total_sec_limit]
     active_cues.sort(key=lambda c: (c.speak_time_quant, c.event_bar, c.event_beat))
 
     merged_events: List[Tuple[float, str]] = []
+    announce_guard_sec = (announcement_end_sample / float(sr)) + 0.15 if announcement_end_sample > 0 else 0.0
     for cue in active_cues:
         t_speak = cue.speak_time_quant
-        # Skip bar-1 cue if it collides directly with count-in unless shifted slightly before/after
-        if settings.include_count_in and count_in_bars >= 1 and cue.event_bar == 1 and t_speak < occupied_until_sample / sr:
-            # Announce Intro on beat 1 of count-in if count_in_bars >= 2, else right at 0.05s before count
-            if count_in_bars >= 2:
-                t_speak = 0.05
-            else:
-                # Say e.g. "Intro" slightly before beat 1 or skip duplicate overlap
-                t_speak = max(0.0, (regions[0].start_time_quant if regions else 0.0) - 0.15)
+        if cue.event_bar == 1:
+            # Never overwrite Track Name announcement (replaces old t_speak=0.05 shortcut)
+            if announcement_active and t_speak < announce_guard_sec:
+                free_slot_end = (count_in_start_sec - 0.15) if has_spoken_count_in else (regions[0].start_time_quant - 0.15 if regions else 0.0)
+                if announce_guard_sec + 0.35 <= free_slot_end:
+                    t_speak = announce_guard_sec
+                else:
+                    continue
+            elif has_spoken_count_in:
+                if effective_lead_in_bars == 1 and cue.category.value == "estrutura":
+                    continue
+                if t_speak < occupied_until_sample / float(sr):
+                    if effective_lead_in_bars >= 2 and not announcement_active:
+                        t_speak = 0.05
+                    else:
+                        continue
+        if t_speak >= total_sec_limit:
+            continue
         if merged_events and abs(t_speak - merged_events[-1][0]) < 0.55:
             prev_t, prev_txt = merged_events[-1]
             if cue.text.lower() not in prev_txt.lower():
@@ -252,14 +385,17 @@ def generate_regencia_track(
         else:
             merged_events.append((t_speak, cue.text))
 
-    # 3) Render each cue phrase with anti-overlap spacing
-    last_end_sec = 0.0
+    # 3) Render each cue phrase with anti-overlap spacing (starting after announcement/count-in!)
+    last_end_sec = occupied_until_sample / float(sr)
     for t_speak, phrase in merged_events:
         clip = synthesize_cue_phrase(phrase, settings.voice, settings.speech_rate, sr, cache_dir=cache_dir)
-        # Prevent overlap with previous cue (except count-in bar 1 special case)
         start_sec = max(t_speak, last_end_sec + 0.06) if t_speak >= last_end_sec - 0.8 else t_speak
+        if announcement_active and start_sec < announce_guard_sec:
+            start_sec = announce_guard_sec
+        if start_sec >= total_sec_limit:
+            continue
         end_sample = mix_clip(start_sec, clip, gain=1.0)
-        last_end_sec = max(last_end_sec, end_sample / sr)
+        last_end_sec = max(last_end_sec, end_sample / float(sr))
 
     mono = np.clip(mono * settings.volume, -0.96, 0.96).astype(np.float32)
     return np.stack([mono, mono], axis=0)

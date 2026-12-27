@@ -140,6 +140,23 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
 
   const anySolo = useMemo(() => Object.values(mixStates).some((m) => m.solo), [mixStates]);
   const totalCanvasHeight = 30 + 46 + 54 + 76 + project.tracks.length * 68;
+  const leadInBars = project.lead_in_bars ?? project.count_in_bars;
+  const firstReg = project.regions[0];
+  const preRollBarSec =
+    firstReg && leadInBars > 0
+      ? project.count_in_duration_sec / leadInBars
+      : 0;
+  const preRollBarTimes = useMemo(() => {
+    if (leadInBars <= 0 || preRollBarSec <= 0) return [] as number[];
+    return Array.from({ length: leadInBars }, (_, i) => i * preRollBarSec);
+  }, [leadInBars, preRollBarSec]);
+  const announceBars = project.announcement_bars ?? 0;
+  const clickStopSec =
+    project.click_stop_sample != null && project.sample_rate > 0
+      ? project.click_stop_sample / project.sample_rate
+      : null;
+  const tailFadeMs = project.config.trim?.enabled ? (project.config.trim.tail_fade_out_ms ?? 0) : 0;
+  const tailFadeSec = tailFadeMs / 1000;
 
   return (
     <section className="timeline-container">
@@ -257,6 +274,18 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
 
             {/* Vertical Bar & Beat Grid Overlay */}
             <svg className="timeline-grid-svg" width={totalWidth} height={totalCanvasHeight}>
+              {preRollBarTimes.map((bt, idx) => (
+                <line
+                  key={`prebar-${idx}`}
+                  x1={px(bt)}
+                  y1={0}
+                  x2={px(bt)}
+                  y2={totalCanvasHeight}
+                  stroke="rgba(245, 158, 11, 0.22)"
+                  strokeDasharray="3 3"
+                  strokeWidth={1}
+                />
+              ))}
               {project.beat_times_quant.map((bt, idx) => (
                 <line
                   key={`beat-${idx}`}
@@ -279,23 +308,74 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
                   strokeWidth={1}
                 />
               ))}
+              {clickStopSec !== null && clickStopSec < project.total_duration_sec - 0.05 && (
+                <line
+                  x1={px(clickStopSec)}
+                  y1={0}
+                  x2={px(clickStopSec)}
+                  y2={totalCanvasHeight}
+                  stroke="rgba(248, 113, 113, 0.65)"
+                  strokeDasharray="4 3"
+                  strokeWidth={1.3}
+                />
+              )}
             </svg>
+
+            {/* Tail Fade-Out Envelope Overlay */}
+            {tailFadeSec > 0.01 && (
+              <div
+                style={{
+                  position: "absolute",
+                  left: Math.max(0, px(project.total_duration_sec - tailFadeSec)),
+                  width: Math.max(2, px(tailFadeSec)),
+                  top: 30,
+                  height: totalCanvasHeight - 30,
+                  background: "linear-gradient(90deg, rgba(16,185,129,0.0) 0%, rgba(16,185,129,0.20) 100%)",
+                  pointerEvents: "none",
+                }}
+                title={`Fade-out final: ${tailFadeMs} ms`}
+              />
+            )}
 
             {/* 1. Bar Ruler */}
             <div className="lane-row ruler-row" onClick={handleClickSeek}>
-              {project.count_in_duration_sec > 0 && (
+              {preRollBarTimes.map((bt, idx) => {
+                const negBar = idx - leadInBars;
+                const isAnnounceBar = announceBars > 0 && idx < announceBars;
+                const isCountBar = project.config.regencia.include_count_in && project.config.click.count_in_bars >= 1 && idx === leadInBars - 1;
+                const lbl = isAnnounceBar ? `${negBar} Anúncio` : isCountBar ? `${negBar} Cont.` : `${negBar}`;
+                return (
+                  <span
+                    key={`prelbl-${idx}`}
+                    style={{
+                      position: "absolute",
+                      left: px(bt) + 4,
+                      top: 7,
+                      fontSize: 9.5,
+                      fontFamily: "var(--font-mono)",
+                      color: isAnnounceBar ? "#38bdf8" : "#f59e0b",
+                      fontWeight: 700,
+                      whiteSpace: "nowrap",
+                    }}
+                  >
+                    {lbl}
+                  </span>
+                );
+              })}
+              {clickStopSec !== null && clickStopSec < project.total_duration_sec - 0.05 && (
                 <span
                   style={{
                     position: "absolute",
-                    left: 6,
-                    top: 7,
-                    fontSize: 10,
+                    left: Math.max(4, px(clickStopSec) - 66),
+                    top: 17,
+                    fontSize: 9,
                     fontFamily: "var(--font-mono)",
-                    color: "#f59e0b",
+                    color: "#f87171",
                     fontWeight: 700,
+                    pointerEvents: "none",
                   }}
                 >
-                  PRE ({project.count_in_bars}c)
+                  Click para
                 </span>
               )}
               {project.bar_start_times_quant.map((bt, idx) => {

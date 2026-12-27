@@ -1,4 +1,55 @@
-export type SeparationEngine = "htdemucs_6s" | "htdemucs" | "fast_dsp";
+export type SeparationEngine =
+  | "bs_roformer_cascade"
+  | "bs_roformer_sw"
+  | "htdemucs_6s"
+  | "htdemucs"
+  | "fast_dsp";
+
+export interface TrimSettings {
+  enabled: boolean;
+  mode: "auto" | "manual";
+  start_sample: number;
+  end_sample?: number | null;
+  tail_fade_out_ms: number;
+}
+
+export interface TrimAnalysis {
+  auto_start_sample: number;
+  auto_end_sample?: number | null;
+  head_floor_db?: number | null;
+  tail_floor_db?: number | null;
+  confidence: number;
+  bailout_reason?: string | null;
+}
+
+export interface ProcessingTelemetry {
+  backend_id: string;
+  models_used: string[];
+  device: string;
+  residual_policy: string;
+  harmonic_bed_snr_db?: number | null;
+  alignment_lag_samples: number;
+  linked_gain_scale: number;
+  linked_gain_db: number;
+  quantization_mode: "bypass_identity" | "rubberband_r3" | "librosa_fallback" | string;
+  max_timemap_drift_ms: number;
+  trim_mode?: string;
+  head_trim_sec?: number;
+  tail_trim_sec?: number | null;
+  auto_head_trim_sec?: number;
+  auto_tail_trim_sec?: number | null;
+  head_floor_db?: number | null;
+  tail_floor_db?: number | null;
+  tail_fade_out_ms?: number;
+  click_stop_sec?: number | null;
+  announcement_engine?: string | null;
+  announcement_duration_sec?: number;
+  announcement_bars?: number;
+  lead_in_bars?: number;
+  total_num_samples?: number;
+  stage_timings_sec: Record<string, number>;
+  warnings: string[];
+}
 export type ClickPreset = "ableton_wood" | "digital_beep" | "rimshot" | "cowbell";
 export type ClickSubdivision = "1/4" | "1/8" | "1/16";
 export type CueCategory =
@@ -64,12 +115,17 @@ export interface ClickSettings {
   count_in_bars: number;
   accent_downbeat: boolean;
   volume: number;
+  stop_before_tail?: boolean;
+  manual_stop_bar?: number | null;
+  manual_stop_beat?: number | null;
 }
 
 export interface RegenciaSettings {
   voice: string;
   speech_rate: string;
   include_count_in: boolean;
+  announce_track_name?: boolean;
+  track_name_text?: string;
   include_structure: boolean;
   include_entrances: boolean;
   include_solos: boolean;
@@ -87,6 +143,7 @@ export interface ProcessingConfig {
   force_single_bpm?: number | null;
   click: ClickSettings;
   regencia: RegenciaSettings;
+  trim?: TrimSettings;
 }
 
 export interface BpmCurvePoint {
@@ -97,17 +154,30 @@ export interface BpmCurvePoint {
 }
 
 export interface ProjectMap {
+  schema_version?: number;
   project_id: string;
   title: string;
   source_filename: string;
+  source_relpath?: string | null;
+  source_num_samples?: number | null;
   created_at: string;
   sample_rate: number;
   count_in_bars: number;
   count_in_duration_sec: number;
+  announcement_bars?: number;
+  reused_announcement_bars?: number;
+  extra_announcement_bars?: number;
+  lead_in_bars?: number;
+  announcement_duration_sec?: number;
   total_bars: number;
   total_duration_sec: number;
+  total_num_samples?: number;
+  click_stop_sample?: number | null;
   average_bpm: number;
   separation_engine_used: string;
+  processing_telemetry?: ProcessingTelemetry | null;
+  trim_analysis?: TrimAnalysis | null;
+  source_peaks_db?: number[];
   config: ProcessingConfig;
   regions: TempoRegion[];
   cues: CueEvent[];
@@ -121,10 +191,14 @@ export interface ProjectMap {
 export interface JobProgress {
   job_id: string;
   project_id: string;
-  status: "queued" | "running" | "completed" | "failed";
+  status: "queued" | "running" | "completed" | "failed" | "cancelled";
   stage: string;
+  sub_stage?: string;
   progress: number;
   detail: string;
+  device?: string | null;
+  cancellable?: boolean;
+  started_at?: string | null;
   error?: string | null;
 }
 
@@ -139,10 +213,15 @@ export interface HealthInfo {
   status: string;
   version: string;
   demucs_available: boolean;
+  audio_separator_available?: boolean;
   rubberband_available: boolean;
   ffmpeg_available: boolean;
   edge_tts_available?: boolean;
   espeak_available?: boolean;
+  device?: string;
+  models_dir?: string;
+  cached_models?: string[];
+  active_backend?: string;
   voices: VoiceOption[];
 }
 

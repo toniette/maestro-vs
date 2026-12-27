@@ -8,7 +8,9 @@ import type {
   ProcessingConfig,
   ProjectMap,
   RegenciaSettings,
+  SeparationEngine,
   TempoRegion,
+  TrimSettings,
 } from "./types";
 
 let baseApiUrl = "";
@@ -95,6 +97,29 @@ export async function fetchJob(jobId: string): Promise<JobProgress> {
   return handleJson<JobProgress>(await fetch(apiUrl(`/api/jobs/${jobId}`)));
 }
 
+export async function fetchActiveJobs(): Promise<JobProgress[]> {
+  return handleJson<JobProgress[]>(await fetch(apiUrl("/api/jobs")));
+}
+
+export async function cancelJob(jobId: string): Promise<JobProgress> {
+  return handleJson<JobProgress>(
+    await fetch(apiUrl(`/api/jobs/${jobId}/cancel`), { method: "POST" })
+  );
+}
+
+export async function reseparateProject(
+  projectId: string,
+  separationEngine: SeparationEngine
+): Promise<{ job_id: string; project_id: string }> {
+  return handleJson(
+    await fetch(apiUrl(`/api/projects/${projectId}/reseparate`), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ separation_engine: separationEngine }),
+    })
+  );
+}
+
 export async function updateRegions(
   projectId: string,
   regions: TempoRegion[],
@@ -133,6 +158,19 @@ export async function updateClick(
       method: "PUT",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(click),
+    })
+  );
+}
+
+export async function updateTrim(
+  projectId: string,
+  trim: TrimSettings
+): Promise<ProjectMap> {
+  return handleJson<ProjectMap>(
+    await fetch(apiUrl(`/api/projects/${projectId}/trim`), {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(trim),
     })
   );
 }

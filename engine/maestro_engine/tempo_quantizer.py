@@ -11,7 +11,15 @@ import librosa
 import numpy as np
 from scipy.ndimage import median_filter
 
-from .audio_io import load_audio_stereo, pad_or_trim, prepend_silence, save_audio_wav, to_mono
+from .audio_io import (
+    apply_fade_in,
+    apply_fade_out,
+    load_audio_stereo,
+    pad_or_trim,
+    prepend_silence,
+    save_audio_wav,
+    to_mono,
+)
 from .models import BpmCurvePoint, TempoRegion
 
 REGION_PALETTE = [
@@ -36,7 +44,15 @@ class TempoAnalysisResult:
     total_bars: int
     total_duration_quant: float
     average_bpm: float
-    timemap_pairs: List[Tuple[int, int]]  # (orig_sample, quant_sample) without count-in offset
+    timemap_pairs: List[Tuple[int, int]]  # (post-first-beat orig_sample, quant_sample) without count-in offset
+    first_beat_orig_sec: float = 0.0
+    steady_linear_bpm: Optional[float] = None
+
+
+@dataclass
+class QuantizationReport:
+    mode: str  # bypass_identity | rubberband_r3 | librosa_fallback
+    max_drift_ms: float
 
 
 def _build_rhythm_signal(stems: Dict[str, np.ndarray], full_audio: np.ndarray) -> np.ndarray:
@@ -55,43 +71,170 @@ def _build_rhythm_signal(stems: Dict[str, np.ndarray], full_audio: np.ndarray) -
     return sig
 
 
+def _build_kick_envelope(
+    stems: Dict[str, np.ndarray],
+    full_audio: np.ndarray,
+    sr: int,
+    hop_length: int,
+) -> np.ndarray:
+    """Compute low-band (35-130 Hz) positive spectral flux envelope emphasizing kick drum hits."""
+    src = to_mono(stems["drums"]) if "drums" in stems else to_mono(full_audio)
+    if len(src) < 2048:
+        return np.zeros(1, dtype=np.float32)
+    S = np.abs(librosa.stft(src, n_fft=2048, hop_length=hop_length))
+    freqs = librosa.fft_frequencies(sr=sr, n_fft=2048)
+    low_band = np.mean(S[(freqs >= 35.0) & (freqs <= 130.0), :], axis=0)
+    kick_env = np.maximum(0.0, np.diff(low_band, prepend=low_band[0])).astype(np.float32)
+    return kick_env
+
+
+def _is_harmonic_ratio(bpm_a: float, bpm_b: float) -> bool:
+    """Detect common metric/harmonic BPM confusions: 2:1 (octave), 3:2, and 4:3 (dotted-8th)."""
+    lo = min(bpm_a, bpm_b)
+    hi = max(bpm_a, bpm_b)
+    if lo < 1e-6:
+        return False
+    ratio = hi / lo
+    return (1.90 <= ratio <= 2.10) or (1.44 <= ratio <= 1.56) or (1.28 <= ratio <= 1.38)
+
+
+def _window_autocorr_curve(env: np.ndarray) -> np.ndarray:
+    """Exact overlap-normalized autocorrelation via FFT for fast multi-lag BPM scoring."""
+    x = np.asarray(env, dtype=np.float64)
+    n = len(x)
+    if n < 16:
+        return np.zeros(1, dtype=np.float64)
+    n_fft = 1 << int(np.ceil(np.log2(2 * n)))
+    fx = np.fft.rfft(x, n=n_fft)
+    ac = np.fft.irfft(fx * np.conj(fx), n=n_fft)[:n]
+    x2 = x * x
+    cs = np.concatenate([[0.0], np.cumsum(x2)])
+    lags = np.arange(n)
+    e_prefix = cs[n - lags]
+    e_suffix = cs[n] - cs[lags]
+    prod = e_prefix * e_suffix
+    out = np.zeros(n, dtype=np.float64)
+    valid = prod > 1e-12
+    out[valid] = ac[valid] / np.sqrt(prod[valid])
+    return out
+
+
+def _score_bpm_grid(
+    oenv_win: np.ndarray,
+    kick_win: np.ndarray,
+    fps: float,
+    bpm_grid: np.ndarray,
+) -> np.ndarray:
+    """
+    Score candidate BPMs combining 1-beat, 2-beat (half-bar), and 4-beat (full-bar)
+    autocorrelation on onset strength plus kick-drum 1-beat and 2-beat periodicity.
+    """
+    ac_o = _window_autocorr_curve(oenv_win)
+    ac_k = _window_autocorr_curve(kick_win)
+    n_o = len(ac_o)
+    n_k = len(ac_k)
+
+    def interp_ac(ac: np.ndarray, n: int, lags: np.ndarray) -> np.ndarray:
+        if n < 8:
+            return np.zeros_like(lags, dtype=np.float64)
+        valid = (lags >= 1.0) & (lags <= float(n - 2))
+        vals = np.zeros_like(lags, dtype=np.float64)
+        if np.any(valid):
+            vals[valid] = np.interp(lags[valid], np.arange(n, dtype=np.float64), ac)
+        return vals
+
+    l1 = fps * 60.0 / bpm_grid
+    l2 = l1 * 2.0
+    l4 = l1 * 4.0
+
+    c1 = interp_ac(ac_o, n_o, l1)
+    c2 = interp_ac(ac_o, n_o, l2)
+    c4 = interp_ac(ac_o, n_o, l4)
+    k1 = interp_ac(ac_k, n_k, l1)
+    k2 = interp_ac(ac_k, n_k, l2)
+
+    prior = np.exp(-0.5 * ((np.log2(bpm_grid / 100.0)) / 0.72) ** 2)
+    raw = 0.25 * c1 + 0.30 * c2 + 0.20 * c4 + 0.15 * k1 + 0.10 * k2
+    return raw * (0.82 + 0.18 * prior)
+
+
 def _estimate_local_tempo_curve(
     oenv: np.ndarray,
     sr: int,
     hop_length: int,
-    min_bpm: float = 55.0,
-    max_bpm: float = 195.0,
-) -> Tuple[np.ndarray, np.ndarray]:
+    kick_env: Optional[np.ndarray] = None,
+    min_bpm: float = 60.0,
+    max_bpm: float = 185.0,
+) -> Tuple[np.ndarray, np.ndarray, float, np.ndarray]:
     """
-    Estimate local BPM across time using sliding-window tempogram autocorrelation.
-    Returns (frame_times, local_bpm_per_frame).
+    Estimate local BPM across time using multi-lag harmonic & kick-aware autocorrelation.
+    Returns (window_center_times, local_bpm_per_window, global_bpm, active_mask).
     """
-    fps = sr / hop_length
-    win_frames = max(int(round(6.0 * fps)), 64)
-    tempogram = librosa.feature.tempogram(
-        onset_envelope=oenv,
-        sr=sr,
-        hop_length=hop_length,
-        win_length=win_frames,
-    )
-    freqs = librosa.tempo_frequencies(tempogram.shape[0], sr=sr, hop_length=hop_length)
+    fps = sr / float(hop_length)
+    bpm_grid = np.arange(min_bpm, max_bpm + 0.01, 0.5, dtype=np.float64)
+    if kick_env is None or len(kick_env) < len(oenv):
+        k_pad = np.zeros_like(oenv, dtype=np.float32)
+        if kick_env is not None and len(kick_env) > 0:
+            k_pad[: min(len(k_pad), len(kick_env))] = kick_env[: len(k_pad)]
+        kick_env = k_pad
+    else:
+        kick_env = kick_env[: len(oenv)]
 
-    valid_mask = (freqs >= min_bpm) & (freqs <= max_bpm)
-    valid_freqs = freqs[valid_mask]
-    valid_tg = tempogram[valid_mask, :]
+    global_scores = _score_bpm_grid(oenv, kick_env, fps, bpm_grid)
+    global_idx = int(np.argmax(global_scores))
+    global_bpm = float(bpm_grid[global_idx])
 
-    # Mild perceptual prior favoring musically natural 70-165 BPM over extreme harmonics
-    prior = np.exp(-0.5 * ((np.log2(valid_freqs / 115.0)) / 0.65) ** 2)[:, None]
-    weighted_tg = valid_tg * prior
+    duration_sec = len(oenv) / fps
+    win_sec = 10.0
+    step_sec = 2.0
+    win_frames = max(64, int(round(win_sec * fps)))
+    step_frames = max(16, int(round(step_sec * fps)))
 
-    best_idx = np.argmax(weighted_tg, axis=0)
-    raw_bpm = valid_freqs[best_idx].astype(np.float64)
+    if len(oenv) <= win_frames:
+        return np.array([duration_sec * 0.5]), np.array([global_bpm]), global_bpm, np.array([True])
 
-    # Smooth with a ~3.5s median filter to eliminate single-bar jitter while keeping sharp step changes
-    med_size = max(5, int(round(3.5 * fps)) | 1)
-    smooth_bpm = median_filter(raw_bpm, size=med_size, mode="nearest")
-    frame_times = librosa.frames_to_time(np.arange(len(smooth_bpm)), sr=sr, hop_length=hop_length)
-    return frame_times, smooth_bpm
+    oenv_p90 = float(np.percentile(oenv, 90)) if len(oenv) else 0.0
+    silent_thresh = max(1e-5, oenv_p90 * 0.12)
+
+    centers: List[float] = []
+    local_bpms: List[float] = []
+    active_flags: List[bool] = []
+
+    starts = list(range(0, max(1, len(oenv) - win_frames + 1), step_frames))
+    if starts[-1] + win_frames < len(oenv):
+        starts.append(len(oenv) - win_frames)
+
+    for s0 in starts:
+        s1 = min(len(oenv), s0 + win_frames)
+        w_o = oenv[s0:s1]
+        w_k = kick_env[s0:s1]
+        center_t = 0.5 * (s0 + s1) / fps
+        centers.append(center_t)
+
+        if float(np.max(w_o)) < silent_thresh:
+            local_bpms.append(global_bpm)
+            active_flags.append(False)
+            continue
+
+        scores = _score_bpm_grid(w_o, w_k, fps, bpm_grid)
+        best_i = int(np.argmax(scores))
+        cand_bpm = float(bpm_grid[best_i])
+        cand_score = float(scores[best_i])
+        g_score = float(scores[global_idx])
+
+        # Fold 2:1, 3:2, and 4:3 harmonic aliases back to global_bpm when global_bpm is strongly supported
+        if abs(cand_bpm - global_bpm) >= 3.0 and _is_harmonic_ratio(cand_bpm, global_bpm):
+            if g_score >= 0.78 * cand_score:
+                cand_bpm = global_bpm
+
+        local_bpms.append(cand_bpm)
+        active_flags.append(True)
+
+    bpm_arr = np.array(local_bpms, dtype=np.float64)
+    if len(bpm_arr) >= 3:
+        bpm_arr = median_filter(bpm_arr, size=3, mode="nearest")
+
+    return np.array(centers, dtype=np.float64), bpm_arr, global_bpm, np.array(active_flags, dtype=bool)
 
 
 def _detect_coarse_tempo_segments(
@@ -99,31 +242,61 @@ def _detect_coarse_tempo_segments(
     local_bpm: np.ndarray,
     duration_sec: float,
     sensitivity: float = 0.5,
+    global_bpm: Optional[float] = None,
+    active_mask: Optional[np.ndarray] = None,
 ) -> List[Tuple[float, float, float]]:
     """
-    Segment the smoothed local BPM curve into coarse constant-tempo intervals (start_s, end_s, median_bpm).
-    Higher sensitivity detects smaller tempo shifts (down to ~3.5 BPM); lower requires larger shifts (~8 BPM).
+    Segment the local BPM curve into coarse constant-tempo intervals (start_s, end_s, bpm).
+    Protects constant-tempo studio tracks from splitting on harmonic aliases (2:1, 3:2, 4:3)
+    while preserving genuine sustained tempo shifts (>= 6-8s).
     """
     if len(frame_times) == 0 or duration_sec < 8.0:
-        med = float(np.median(local_bpm)) if len(local_bpm) else 120.0
+        med = float(global_bpm if global_bpm is not None else (np.median(local_bpm) if len(local_bpm) else 120.0))
         return [(0.0, duration_sec, round(med, 1))]
 
+    ref_bpm = float(global_bpm if global_bpm is not None else np.median(local_bpm))
     # Threshold in BPM for a true region tempo change
-    bpm_thresh = 8.0 - 4.5 * np.clip(sensitivity, 0.0, 1.0)  # 8.0 (low) -> 5.75 (mid) -> 3.5 (high)
-    min_seg_sec = 7.0 - 2.0 * np.clip(sensitivity, 0.0, 1.0)  # at least ~5-7 seconds per tempo region
+    bpm_thresh = 8.0 - 4.5 * float(np.clip(sensitivity, 0.0, 1.0))  # 8.0 (low) -> 5.75 (mid) -> 3.5 (high)
+    min_seg_sec = max(6.0, 8.0 - 2.0 * float(np.clip(sensitivity, 0.0, 1.0)))
 
-    # Sample curve at 0.5s steps for fast DP change-point detection
-    step_sec = 0.5
+    # Step 1: Constant-tempo stability guard
+    mask = active_mask if (active_mask is not None and len(active_mask) == len(local_bpm) and np.any(active_mask)) else np.ones(len(local_bpm), dtype=bool)
+    active_vals = local_bpm[mask]
+    tol = max(3.5, bpm_thresh * 0.6)
+    matches_ref = np.array([
+        (abs(v - ref_bpm) <= tol) or _is_harmonic_ratio(float(v), ref_bpm)
+        for v in active_vals
+    ], dtype=bool)
+    frac_stable = float(np.mean(matches_ref)) if len(matches_ref) else 1.0
+
+    # Check if there is any contiguous run >= 4 active windows (~8s) deviating by a non-harmonic shift >= bpm_thresh
+    max_dev_run = 0
+    cur_run = 0
+    for v, act in zip(local_bpm, mask):
+        if not act:
+            cur_run = 0
+            continue
+        is_dev = (abs(float(v) - ref_bpm) >= bpm_thresh) and (not _is_harmonic_ratio(float(v), ref_bpm))
+        if is_dev:
+            cur_run += 1
+            max_dev_run = max(max_dev_run, cur_run)
+        else:
+            cur_run = 0
+
+    if frac_stable >= 0.80 and max_dev_run < 4:
+        return [(0.0, duration_sec, round(ref_bpm, 1))]
+
+    # Sample curve at 1.0s steps for DP change-point detection
+    step_sec = 1.0
     grid_t = np.arange(0.0, duration_sec, step_sec)
     if len(grid_t) < 6:
-        return [(0.0, duration_sec, round(float(np.median(local_bpm)), 1))]
+        return [(0.0, duration_sec, round(ref_bpm, 1))]
     vals = np.interp(grid_t, frame_times, local_bpm)
 
-    # Exact Dynamic Programming optimal piecewise-constant segmentation (handles A->B->A islands!)
     min_steps = max(4, int(round(min_seg_sec / step_sec)))
     n = len(vals)
     if n < 2 * min_steps:
-        return [(0.0, duration_sec, round(float(np.median(vals)), 1))]
+        return [(0.0, duration_sec, round(ref_bpm, 1))]
 
     # Prefix sums for O(1) segment SSE cost
     csum = np.concatenate([[0.0], np.cumsum(vals)])
@@ -135,7 +308,6 @@ def _detect_coarse_tempo_segments(
         s2 = csum2[b] - csum2[a]
         return max(0.0, float(s2 - (s * s) / length))
 
-    # Penalty tuned so a genuine shift of >= bpm_thresh over >= min_steps clearly pays off
     penalty = (bpm_thresh ** 2) * (min_steps * 0.42)
 
     dp = np.full(n + 1, np.inf, dtype=np.float64)
@@ -143,10 +315,8 @@ def _detect_coarse_tempo_segments(
     dp[0] = -penalty
 
     for b in range(min_steps, n + 1):
-        # Single segment [0, b)
         best_cost = seg_sse(0, b)
         best_a = 0
-        # Split at a >= min_steps
         for a in range(min_steps, b - min_steps + 1):
             c = dp[a] + seg_sse(a, b) + penalty
             if c < best_cost:
@@ -155,7 +325,6 @@ def _detect_coarse_tempo_segments(
         dp[b] = best_cost
         prev_idx[b] = best_a
 
-    # Backtrack optimal segment boundaries
     boundaries = [n]
     cur = n
     while cur > 0:
@@ -174,17 +343,19 @@ def _detect_coarse_tempo_segments(
         med = float(np.median(vals[a:b]))
         raw_segments.append((t0, t1, med))
 
-    # Merge adjacent segments whose medians ended up within threshold or are 2x octave glitches
+    # Merge adjacent segments within threshold or harmonic aliases (folding to the longer segment's BPM)
     merged: List[Tuple[float, float, float]] = []
     for seg in raw_segments:
         if merged:
             prev = merged[-1]
             diff = abs(prev[2] - seg[2])
-            ratio = max(prev[2], seg[2]) / max(1e-6, min(prev[2], seg[2]))
-            is_octave = 1.92 <= ratio <= 2.08
-            if diff < bpm_thresh * 0.85 or is_octave:
-                d1 = prev[1] - prev[0]
-                d2 = seg[1] - seg[0]
+            d1 = prev[1] - prev[0]
+            d2 = seg[1] - seg[0]
+            if _is_harmonic_ratio(prev[2], seg[2]):
+                keep_bpm = prev[2] if d1 >= d2 else seg[2]
+                merged[-1] = (prev[0], seg[1], keep_bpm)
+                continue
+            if diff < bpm_thresh * 0.85:
                 new_bpm = (prev[2] * d1 + seg[2] * d2) / max(1e-6, d1 + d2)
                 merged[-1] = (prev[0], seg[1], new_bpm)
                 continue
@@ -193,55 +364,132 @@ def _detect_coarse_tempo_segments(
     return [(s, e, round(b, 1)) for s, e, b in merged]
 
 
+def _fit_linear_beat_grid(
+    beat_times: List[float],
+    target_bpm: float,
+    t_start: float,
+    t_end: float,
+) -> Optional[Tuple[List[float], float]]:
+    """
+    If detected beats match a steady studio grid (high circular coherence & low residual),
+    return (linear_beat_grid, best_bpm) covering [t_start, t_end]; otherwise return None.
+    """
+    if len(beat_times) < 8:
+        return None
+    bt = np.asarray(beat_times, dtype=np.float64)
+    best_coh = -1.0
+    best_bpm = target_bpm
+    best_phase = 0.0
+
+    for bpm in np.arange(max(40.0, target_bpm - 0.6), target_bpm + 0.61, 0.02):
+        bd = 60.0 / bpm
+        ang = 2.0 * np.pi * (bt / bd)
+        mc = float(np.mean(np.cos(ang)))
+        ms = float(np.mean(np.sin(ang)))
+        coh = float(np.hypot(mc, ms))
+        if coh > best_coh:
+            best_coh = coh
+            best_bpm = float(bpm)
+            ph = (np.arctan2(ms, mc) / (2.0 * np.pi)) * bd
+            if ph < 0.0:
+                ph += bd
+            best_phase = float(ph)
+
+    bd = 60.0 / best_bpm
+    residuals = ((bt - best_phase + 0.5 * bd) % bd) - 0.5 * bd
+    med_abs = float(np.median(np.abs(residuals)))
+
+    if best_coh >= 0.68 and med_abs < 0.028:
+        k0 = int(np.ceil((t_start - 0.001 - best_phase) / bd))
+        first_t = best_phase + k0 * bd
+        if first_t < 0.0:
+            first_t += bd
+        n_beats = max(1, int(np.floor((t_end - first_t) / bd)) + 1)
+        return [float(first_t + i * bd) for i in range(n_beats)], round(best_bpm, 2)
+    return None
+
+
+def _smooth_beat_outliers(beats: List[float]) -> List[float]:
+    """Replace isolated beat outliers whose IBI deviates >22% from the local median IBI."""
+    if len(beats) < 6:
+        return beats
+    arr = np.asarray(beats, dtype=np.float64)
+    ibis = np.diff(arr)
+    med_ibi = float(np.median(ibis))
+    if med_ibi <= 1e-4:
+        return beats
+    cleaned = [float(arr[0])]
+    for i in range(1, len(arr)):
+        dt = float(arr[i] - cleaned[-1])
+        if dt < 0.78 * med_ibi:
+            continue
+        if dt > 1.22 * med_ibi:
+            n_fill = max(1, int(round(dt / med_ibi)))
+            step = dt / n_fill
+            for j in range(1, n_fill + 1):
+                cleaned.append(cleaned[-1] + step)
+        else:
+            cleaned.append(float(arr[i]))
+    return cleaned
+
+
 def _track_beats_per_segment(
     rhythm_sig: np.ndarray,
     sr: int,
     hop_length: int,
     coarse_segments: List[Tuple[float, float, float]],
-) -> List[float]:
+) -> Tuple[List[float], List[Optional[float]]]:
     """
-    Track beats accurately inside each coarse tempo segment so tempo shifts
-    are tracked tightly without librosa collapsing to a single global BPM.
+    Track beats accurately inside each coarse tempo segment using hard-locked bpm=seg_bpm.
+    On steady studio segments, snaps to the best-fit linear beat grid to eliminate syncopation jitter.
+    Returns (all_beats, fitted_bpms_per_segment).
     """
-    duration = len(rhythm_sig) / sr
+    duration = len(rhythm_sig) / float(sr)
     all_beats: List[float] = []
+    fitted_bpms: List[Optional[float]] = []
 
-    for seg_idx, (t_start, t_end, seg_bpm) in enumerate(coarse_segments):
+    for t_start, t_end, seg_bpm in coarse_segments:
         s0 = max(0, int(round(t_start * sr)))
         s1 = min(len(rhythm_sig), int(round(t_end * sr)))
         chunk = rhythm_sig[s0:s1]
         if len(chunk) < sr * 1.0:
+            fitted_bpms.append(None)
             continue
 
         oenv = librosa.onset.onset_strength(y=chunk, sr=sr, hop_length=hop_length)
         if float(np.max(oenv)) < 1e-6:
-            # Silent / ambient section: generate synthetic evenly spaced beats at seg_bpm
             beat_dur = 60.0 / max(40.0, seg_bpm)
             n_b = max(1, int(round((t_end - t_start) / beat_dur)))
             seg_beats = [t_start + i * beat_dur for i in range(n_b)]
+            fitted_bpms.append(round(float(seg_bpm), 2))
         else:
             _, beat_frames = librosa.beat.beat_track(
                 onset_envelope=oenv,
                 sr=sr,
                 hop_length=hop_length,
-                start_bpm=seg_bpm,
-                tightness=140,
+                bpm=float(seg_bpm),
+                tightness=160,
                 trim=False,
             )
             seg_beats = (librosa.frames_to_time(beat_frames, sr=sr, hop_length=hop_length) + t_start).tolist()
 
-            # Fill leading gap at segment start if librosa started late
-            beat_dur = 60.0 / max(40.0, seg_bpm)
-            if seg_beats:
-                while seg_beats[0] - beat_dur >= t_start - 0.12 * beat_dur:
-                    seg_beats.insert(0, seg_beats[0] - beat_dur)
-                while seg_beats[-1] + beat_dur <= t_end - 0.25 * beat_dur:
-                    seg_beats.append(seg_beats[-1] + beat_dur)
+            linear_fit = _fit_linear_beat_grid(seg_beats, float(seg_bpm), t_start, t_end)
+            if linear_fit is not None:
+                seg_beats, best_bpm = linear_fit
+                fitted_bpms.append(best_bpm)
             else:
-                n_b = max(1, int(round((t_end - t_start) / beat_dur)))
-                seg_beats = [t_start + i * beat_dur for i in range(n_b)]
+                fitted_bpms.append(None)
+                seg_beats = _smooth_beat_outliers(seg_beats)
+                beat_dur = 60.0 / max(40.0, seg_bpm)
+                if seg_beats:
+                    while seg_beats[0] - beat_dur >= t_start - 0.12 * beat_dur:
+                        seg_beats.insert(0, seg_beats[0] - beat_dur)
+                    while seg_beats[-1] + beat_dur <= t_end - 0.25 * beat_dur:
+                        seg_beats.append(seg_beats[-1] + beat_dur)
+                else:
+                    n_b = max(1, int(round((t_end - t_start) / beat_dur)))
+                    seg_beats = [t_start + i * beat_dur for i in range(n_b)]
 
-        # Stitch smoothly to previous segment avoiding duplicate/too-close beats at boundary
         for bt in seg_beats:
             if bt < 0.0 or bt > duration:
                 continue
@@ -251,14 +499,13 @@ def _track_beats_per_segment(
                     continue
             all_beats.append(float(bt))
 
-    # Ensure monotonic sorted list and extrapolate to start/end if needed
     all_beats = sorted(set(all_beats))
     if len(all_beats) < 4:
         bpm = coarse_segments[0][2] if coarse_segments else 120.0
         beat_dur = 60.0 / max(40.0, bpm)
         all_beats = [i * beat_dur for i in range(max(4, int(duration / beat_dur)))]
 
-    return all_beats
+    return all_beats, fitted_bpms
 
 
 def _detect_downbeat_offset(
@@ -299,32 +546,60 @@ def analyze_tempo_regions(
     tempo_change_sensitivity: float = 0.5,
     force_single_bpm: Optional[float] = None,
     progress_cb: Optional[Callable[[float, str], None]] = None,
+    analysis_window_samples: Optional[Tuple[int, int]] = None,
 ) -> TempoAnalysisResult:
     """
-    Detect beats, bar grid, and tempo regions across the song, then build the
-    quantized tempo map where each region is locked to a steady integer/half-integer BPM.
+    Detect beats, bar grid, and tempo regions across the active audio window, then map all
+    *_orig timestamps back into immutable full source sample coordinates before building the
+    quantized tempo map.
     """
-    hop_length = 512
-    duration_orig = full_audio.shape[1] / sr
+    hop_length = 256
+    full_num_samples = int(full_audio.shape[1])
+    full_duration_orig = full_num_samples / float(sr)
+
+    if analysis_window_samples is not None:
+        win_start = max(0, min(full_num_samples - 1, int(analysis_window_samples[0])))
+        win_end = max(win_start + 1, min(full_num_samples, int(analysis_window_samples[1])))
+    else:
+        win_start, win_end = 0, full_num_samples
+
+    offset_sec = win_start / float(sr)
+    if win_start > 0 or win_end < full_num_samples:
+        work_audio = full_audio[:, win_start:win_end]
+        work_stems = {k: v[:, win_start:win_end] for k, v in stems.items()}
+    else:
+        work_audio = full_audio
+        work_stems = stems
+
+    duration_orig = work_audio.shape[1] / float(sr)
 
     if progress_cb:
         progress_cb(0.15, "Analisando batidas e curva de andamento local...")
 
-    rhythm_sig = _build_rhythm_signal(stems, full_audio)
+    rhythm_sig = _build_rhythm_signal(work_stems, work_audio)
     oenv = librosa.onset.onset_strength(y=rhythm_sig, sr=sr, hop_length=hop_length)
-    frame_times, local_bpm = _estimate_local_tempo_curve(oenv, sr, hop_length)
+    kick_env = _build_kick_envelope(work_stems, work_audio, sr, hop_length)
+    frame_times, local_bpm, global_bpm, active_mask = _estimate_local_tempo_curve(
+        oenv, sr, hop_length, kick_env=kick_env
+    )
 
     if force_single_bpm and force_single_bpm > 30:
         coarse_segments = [(0.0, duration_orig, float(force_single_bpm))]
     else:
         coarse_segments = _detect_coarse_tempo_segments(
-            frame_times, local_bpm, duration_orig, sensitivity=tempo_change_sensitivity
+            frame_times,
+            local_bpm,
+            duration_orig,
+            sensitivity=tempo_change_sensitivity,
+            global_bpm=global_bpm,
+            active_mask=active_mask,
         )
 
     if progress_cb:
         progress_cb(0.45, f"Mapeando batidas em {len(coarse_segments)} região(ões) de andamento...")
 
-    beats_orig = _track_beats_per_segment(rhythm_sig, sr, hop_length, coarse_segments)
+    beats_orig, fitted_bpms = _track_beats_per_segment(rhythm_sig, sr, hop_length, coarse_segments)
+    steady_single_bpm = fitted_bpms[0] if (len(coarse_segments) == 1 and len(fitted_bpms) == 1 and fitted_bpms[0] is not None) else None
 
     # Align bar 1 downbeat near beginning of song
     beats_per_bar = 4
@@ -400,8 +675,13 @@ def analyze_tempo_regions(
 
         for idx, (b0, b1) in enumerate(zip(bar_boundaries[:-1], bar_boundaries[1:])):
             med_bpm = float(np.median(bar_raw_bpms[b0:b1]))
-            # Quantize region target BPM cleanly to nearest integer (standard for live VS!)
-            quant_bpm = float(round(med_bpm))
+            # Preserve native fractional BPM on steady single-region studio tracks (OQ2 = A)
+            if len(bar_boundaries) == 2 and steady_single_bpm is not None:
+                quant_bpm = round(float(steady_single_bpm), 2)
+                orig_bpm_val = round(float(steady_single_bpm), 2)
+            else:
+                quant_bpm = float(round(med_bpm))
+                orig_bpm_val = round(med_bpm, 1)
             t0_orig = 0.0 if idx == 0 else bar_start_orig[b0]
             t1_orig = duration_orig if idx == len(bar_boundaries) - 2 else bar_start_orig[b1]
             regions.append(
@@ -410,7 +690,7 @@ def analyze_tempo_regions(
                     name=f"Região {idx + 1}",
                     start_bar=b0 + 1,
                     end_bar=b1 + 1,
-                    original_bpm=round(med_bpm, 1),
+                    original_bpm=orig_bpm_val,
                     target_bpm=quant_bpm,
                     time_signature_num=beats_per_bar,
                     time_signature_den=4,
@@ -421,6 +701,15 @@ def analyze_tempo_regions(
                 )
             )
 
+    # Map all *_orig timestamps back into immutable source/raw_stems coordinates
+    if offset_sec > 0.0:
+        beats_orig = [t + offset_sec for t in beats_orig]
+        for reg in regions:
+            reg.start_time_orig = round(reg.start_time_orig + offset_sec, 4)
+            reg.end_time_orig = round(reg.end_time_orig + offset_sec, 4)
+    if regions:
+        regions[-1].end_time_orig = round(full_duration_orig, 4)
+
     if progress_cb:
         progress_cb(0.85, "Construindo mapa de quantização por região...")
 
@@ -428,7 +717,7 @@ def analyze_tempo_regions(
         regions=regions,
         beats_orig=beats_orig,
         bar_raw_bpms=bar_raw_bpms,
-        duration_orig=duration_orig,
+        duration_orig=full_duration_orig,
         sr=sr,
         count_in_bars=count_in_bars,
     )
@@ -528,27 +817,40 @@ def build_quantized_grid_from_regions(
     total_music_quant = cur_quant_music
     total_duration_quant = count_in_dur + total_music_quant
 
-    # Build strictly monotonic sample-accurate RubberBand timemap pairs (music space, before count-in)
+    # Build strictly monotonic sample-accurate RubberBand timemap pairs in post-first-beat space
+    # so Bar 1 Beat 1 maps to (0, 0) without squashing the leading pickup/intro!
+    first_beat_orig_sec = float(beat_times_orig_aligned[0]) if beat_times_orig_aligned else 0.0
     orig_total_samples = int(round(duration_orig * sr))
+    origin_sample = max(0, min(max(0, orig_total_samples - 1024), int(round(first_beat_orig_sec * sr))))
+    orig_body_samples = max(1, orig_total_samples - origin_sample)
     quant_total_samples = int(round(total_music_quant * sr))
+
+    # Build bar-level anchors (prevents beat-to-beat micro-jitter warps while locking every bar)
+    bar_anchor_beats = set()
+    cursor_b = 0
+    for reg in regions:
+        n_bars = max(1, reg.end_bar - reg.start_bar)
+        for local_bar in range(n_bars):
+            bar_anchor_beats.add(cursor_b + local_bar * reg.time_signature_num)
+        cursor_b += n_bars * reg.time_signature_num
 
     timemap_pairs: List[Tuple[int, int]] = [(0, 0)]
     prev_o, prev_q = 0, 0
-    # Use every beat as a quantization anchor so even intra-region drift is locked to the grid!
-    for t_o, t_q in zip(beat_times_orig_aligned, beat_times_quant_music):
-        s_o = int(round(t_o * sr))
+    min_step = int(0.05 * sr)
+    for b_idx, (t_o, t_q) in enumerate(zip(beat_times_orig_aligned, beat_times_quant_music)):
+        if b_idx == 0 or (b_idx not in bar_anchor_beats):
+            continue
+        s_o = int(round(t_o * sr)) - origin_sample
         s_q = int(round(t_q * sr))
-        # Enforce strict monotonicity & sane stretch bounds (0.5x to 2.0x per beat)
-        min_step = int(0.05 * sr)
         if s_o > prev_o + min_step and s_q > prev_q + min_step:
-            if s_o < orig_total_samples - min_step and s_q < quant_total_samples - min_step:
+            if s_o < orig_body_samples - min_step and s_q < quant_total_samples - min_step:
                 ratio = (s_q - prev_q) / max(1, (s_o - prev_o))
                 if 0.55 <= ratio <= 1.85:
                     timemap_pairs.append((s_o, s_q))
                     prev_o, prev_q = s_o, s_q
 
-    if orig_total_samples > prev_o and quant_total_samples > prev_q:
-        timemap_pairs.append((orig_total_samples, quant_total_samples))
+    if orig_body_samples > prev_o and quant_total_samples > prev_q:
+        timemap_pairs.append((orig_body_samples, quant_total_samples))
 
     # Weighted average BPM across all regions
     total_beats_all = sum((r.end_bar - r.start_bar) * r.time_signature_num for r in regions)
@@ -568,6 +870,7 @@ def build_quantized_grid_from_regions(
         total_duration_quant=round(total_duration_quant, 4),
         average_bpm=round(avg_bpm, 1),
         timemap_pairs=timemap_pairs,
+        first_beat_orig_sec=round(first_beat_orig_sec, 4),
     )
 
 
@@ -592,18 +895,18 @@ def _warp_audio_rubberband(
         out_wav = tmp / "out.wav"
         map_file = tmp / "timemap.txt"
 
-        save_audio_wav(in_wav, audio, sr=sr, bit_depth=24)
+        save_audio_wav(in_wav, audio, sr=sr, bit_depth=32, peak_limit=False)
         with open(map_file, "w", encoding="utf-8") as f:
             for s_in, s_out in timemap_pairs:
                 f.write(f"{s_in} {s_out}\n")
 
-        # RubberBand R3 fine engine (-3) with transient crispness tuned for drums vs harmonic stems
-        crisp = "6" if is_percussive else "5"
+        # RubberBand R3 fine engine (-3) requires an overall duration (-D) alongside --timemap
+        target_duration_sec = target_samples / float(sr)
         cmd = [
             rb_bin,
             "-3",
+            "-D", f"{target_duration_sec:.6f}",
             "--timemap", str(map_file),
-            "--crisp", crisp,
             "--quiet",
             str(in_wav),
             str(out_wav),
@@ -638,38 +941,169 @@ def _warp_audio_librosa_fallback(
     return out
 
 
+def should_bypass_quantization(
+    analysis: TempoAnalysisResult,
+    sr: int,
+    max_drift_ms: float = 4.0,
+) -> Tuple[bool, float]:
+    """
+    Determine whether RubberBand R3 can be safely bypassed with zero audible click drift.
+    Checks single-region steady tempo AND maximum cumulative error across interior bar anchors
+    (excluding the final bar-completion padding pair).
+    """
+    pairs = analysis.timemap_pairs
+    interior = pairs[:-1] if len(pairs) >= 2 else pairs
+    if not interior:
+        return len(analysis.regions) == 1, 0.0
+    max_err_samples = max(abs(int(s_q) - int(s_o)) for s_o, s_q in interior)
+    max_err_ms = round((max_err_samples / float(max(1, sr))) * 1000.0, 3)
+    can_bypass = (len(analysis.regions) == 1) and (max_err_ms <= max_drift_ms)
+    return can_bypass, max_err_ms
+
+
+def project_orig_to_quant_samples(
+    orig_sample: int,
+    origin_sample: int,
+    timemap_pairs: List[Tuple[int, int]],
+    bypass: bool,
+    final_ratio: float = 1.0,
+) -> int:
+    """
+    Map a source-domain sample index to post-origin quantized sample offset without distorting
+    the RubberBand final stretch ratio.
+    """
+    body_offset = max(0, int(orig_sample) - int(origin_sample))
+    if bypass or len(timemap_pairs) < 2:
+        return body_offset
+    for (o0, q0), (o1, q1) in zip(timemap_pairs[:-1], timemap_pairs[1:]):
+        if body_offset <= o1:
+            span_o = max(1, o1 - o0)
+            frac = max(0.0, min(1.0, (body_offset - o0) / float(span_o)))
+            return max(0, int(round(q0 + frac * (q1 - q0))))
+    last_o, last_q = timemap_pairs[-1]
+    extra_o = body_offset - last_o
+    return max(0, int(round(last_q + extra_o * final_ratio)))
+
+
 def quantize_stems(
     stems: Dict[str, np.ndarray],
     analysis: TempoAnalysisResult,
     sr: int,
     progress_cb: Optional[Callable[[float, str], None]] = None,
-) -> Dict[str, np.ndarray]:
+    return_report: bool = False,
+    lead_in_samples: Optional[int] = None,
+    trim_start_sample: int = 0,
+    trim_end_sample: Optional[int] = None,
+    total_target_samples: Optional[int] = None,
+    tail_fade_out_ms: int = 0,
+    source_num_samples: Optional[int] = None,
+):
     """
-    Quantize every stem identically using the exact same sample-level timemap,
-    then prepend exact count-in silence so every stem aligns with Click and Regência!
+    Quantize every stem identically using the exact same sample-level timemap (or skip RubberBand
+    entirely via zero-warp identity bypass when steady drift <= 4 ms), then prepend exact lead-in
+    silence, splice pre-Bar-1 pickup clamped to trim_start_sample (preventing trimmed head noise
+    from leaking into count-in), slice/pad to one authoritative integer total_target_samples, and
+    apply identical raised-cosine fades across all musical stems when trimmed.
     """
-    count_in_samples = int(round(analysis.count_in_duration_sec * sr))
-    total_target_samples = int(round(analysis.total_duration_quant * sr))
+    eff_lead_in_samples = (
+        int(lead_in_samples)
+        if lead_in_samples is not None
+        else int(round(analysis.count_in_duration_sec * sr))
+    )
+    origin_sample = max(0, int(round(analysis.first_beat_orig_sec * sr)))
+    eff_trim_start = max(0, min(origin_sample, int(trim_start_sample)))
+
+    bypass, max_drift_ms = should_bypass_quantization(analysis, sr=sr, max_drift_ms=4.0)
+    if bypass:
+        mode = "bypass_identity"
+    elif shutil.which("rubberband") is not None and len(analysis.timemap_pairs) >= 2:
+        mode = "rubberband_r3"
+    else:
+        mode = "librosa_fallback"
+
+    final_ratio = 1.0
+    if analysis.regions:
+        last_reg = analysis.regions[-1]
+        if last_reg.target_bpm > 0 and last_reg.original_bpm > 0:
+            final_ratio = float(last_reg.original_bpm) / float(last_reg.target_bpm)
+
+    if total_target_samples is not None:
+        eff_total_samples = max(1, int(total_target_samples))
+    elif trim_end_sample is not None:
+        tail_quant = project_orig_to_quant_samples(
+            orig_sample=trim_end_sample,
+            origin_sample=origin_sample,
+            timemap_pairs=analysis.timemap_pairs,
+            bypass=bypass,
+            final_ratio=final_ratio,
+        )
+        eff_total_samples = max(1, eff_lead_in_samples + tail_quant)
+    else:
+        eff_total_samples = max(1, int(round(analysis.total_duration_quant * sr)))
+
+    is_head_trimmed = eff_trim_start > 0
+    is_tail_trimmed = (
+        trim_end_sample is not None
+        and source_num_samples is not None
+        and int(trim_end_sample) < int(source_num_samples)
+    )
+    head_fade_samples = int(round(0.010 * sr)) if is_head_trimmed else int(round(0.010 * sr))
+    tail_fade_samples = int(round((max(0, int(tail_fade_out_ms)) / 1000.0) * sr)) if is_tail_trimmed else 0
 
     quantized: Dict[str, np.ndarray] = {}
     keys = list(stems.keys())
     for idx, key in enumerate(keys):
         if progress_cb:
-            progress_cb(
-                idx / max(1, len(keys)),
-                f"Quantizando stem '{key}' para o mapa de andamento por região...",
+            msg = (
+                f"Alinhando stem '{key}' sem time-stretch (bypass zero-warp, drift máx. {max_drift_ms:.2f} ms)..."
+                if bypass
+                else f"Quantizando stem '{key}' para o mapa de andamento por região..."
             )
-        warped = _warp_audio_rubberband(
-            stems[key],
-            sr=sr,
-            timemap_pairs=analysis.timemap_pairs,
-            is_percussive=(key == "drums"),
-        )
-        aligned = prepend_silence(warped, count_in_samples)
-        quantized[key] = pad_or_trim(aligned, total_target_samples)
+            progress_cb(idx / max(1, len(keys)), msg)
+        stem = stems[key]
+        use_origin = 0 < origin_sample < stem.shape[1] - 1024
+        body = stem[:, origin_sample:] if use_origin else stem
+        if bypass:
+            warped = body
+        else:
+            warped = _warp_audio_rubberband(
+                body,
+                sr=sr,
+                timemap_pairs=analysis.timemap_pairs,
+                is_percussive=(key == "drums"),
+            )
+        aligned = prepend_silence(warped, eff_lead_in_samples)
+        if use_origin and eff_lead_in_samples > 0:
+            available_pickup = max(0, origin_sample - eff_trim_start)
+            pickup_len = min(available_pickup, eff_lead_in_samples)
+            if pickup_len > 0:
+                pickup = stem[:, origin_sample - pickup_len : origin_sample].copy()
+                fade = min(head_fade_samples, pickup.shape[1] // 2)
+                if fade > 2:
+                    pickup = apply_fade_in(pickup, fade)
+                aligned[:, eff_lead_in_samples - pickup_len : eff_lead_in_samples] = pickup
+        elif is_head_trimmed and head_fade_samples > 2:
+            # No pickup splice; fade-in at Bar 1 boundary when head was trimmed right up to origin_sample
+            body_part = aligned[:, eff_lead_in_samples:]
+            if body_part.shape[1] > head_fade_samples:
+                aligned[:, eff_lead_in_samples:] = apply_fade_in(body_part, head_fade_samples)
+
+        out = pad_or_trim(aligned, eff_total_samples)
+        if tail_fade_samples > 2:
+            out = apply_fade_out(out, tail_fade_samples)
+        quantized[key] = out
 
     if progress_cb:
-        progress_cb(1.0, "Todos os stems quantizados e alinhados com precisão de sample.")
+        progress_cb(
+            1.0,
+            "Bypass zero-warp concluído (áudio original preservado)."
+            if bypass
+            else "Todos os stems quantizados e alinhados com precisão de sample.",
+        )
+
+    report = QuantizationReport(mode=mode, max_drift_ms=max_drift_ms)
+    if return_report:
+        return quantized, report
     return quantized
 
 

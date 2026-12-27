@@ -1,4 +1,4 @@
-import React, { useRef, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { FileAudio, Sparkles, Upload, X } from "lucide-react";
 import type {
   ClickPreset,
@@ -15,6 +15,12 @@ interface ImportModalProps {
   onSubmitDemo: (title: string, config: ProcessingConfig) => void;
 }
 
+function pickDefaultEngine(health: HealthInfo | null): SeparationEngine {
+  if (health?.audio_separator_available) return "bs_roformer_cascade";
+  if (health?.demucs_available) return "htdemucs_6s";
+  return "fast_dsp";
+}
+
 export const ImportModal: React.FC<ImportModalProps> = ({
   health,
   canClose,
@@ -27,13 +33,19 @@ export const ImportModal: React.FC<ImportModalProps> = ({
   const [title, setTitle] = useState<string>("");
   const [dragOver, setDragOver] = useState(false);
 
-  const [engine, setEngine] = useState<SeparationEngine>(
-    health?.demucs_available ? "htdemucs_6s" : "fast_dsp"
-  );
+  const [engine, setEngine] = useState<SeparationEngine>(() => pickDefaultEngine(health));
+  const [engineTouched, setEngineTouched] = useState(false);
   const [sensitivity, setSensitivity] = useState<number>(0.6);
   const [countInBars, setCountInBars] = useState<number>(1);
   const [clickPreset, setClickPreset] = useState<ClickPreset>("ableton_wood");
   const [voice, setVoice] = useState<string>("pt-BR-AntonioNeural");
+
+  // Sync default engine once /api/health resolves, without overriding manual user choice
+  useEffect(() => {
+    if (!engineTouched && health) {
+      setEngine(pickDefaultEngine(health));
+    }
+  }, [health, engineTouched]);
 
   const buildConfig = (overrideEngine?: SeparationEngine): ProcessingConfig => ({
     separation_engine: overrideEngine ?? engine,
@@ -46,11 +58,16 @@ export const ImportModal: React.FC<ImportModalProps> = ({
       count_in_bars: countInBars,
       accent_downbeat: true,
       volume: 0.85,
+      stop_before_tail: true,
+      manual_stop_bar: null,
+      manual_stop_beat: null,
     },
     regencia: {
       voice,
       speech_rate: "+12%",
       include_count_in: true,
+      announce_track_name: false,
+      track_name_text: "",
       include_structure: true,
       include_entrances: true,
       include_solos: true,
@@ -59,6 +76,13 @@ export const ImportModal: React.FC<ImportModalProps> = ({
       include_breaks: true,
       include_tempo_changes: true,
       volume: 0.95,
+    },
+    trim: {
+      enabled: true,
+      mode: "auto",
+      start_sample: 0,
+      end_sample: null,
+      tail_fade_out_ms: 120,
     },
   });
 
@@ -88,6 +112,11 @@ export const ImportModal: React.FC<ImportModalProps> = ({
           ? { cls: "warn", label: "Regência PT-BR: Apenas Offline" }
           : { cls: "warn", label: "Regência PT-BR: Beep Fallback" };
 
+  const roformerOk = Boolean(health?.audio_separator_available);
+  const cachedCount = health?.cached_models?.length ?? 0;
+  const deviceLabel = (health?.device ?? "cpu").toUpperCase();
+  const isRoformerSelected = engine === "bs_roformer_cascade" || engine === "bs_roformer_sw";
+
   const content = (
     <div className="welcome-card">
       <div className="welcome-header">
@@ -107,13 +136,26 @@ export const ImportModal: React.FC<ImportModalProps> = ({
 
       {/* Engine status strip */}
       <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
-        <span className={`status-pill ${health?.demucs_available ? "ok" : "warn"}`}>
-          Demucs 6-Stems: {health?.demucs_available ? "Ativo" : "Fallback DSP"}
+        <span className={`status-pill ${roformerOk ? "ok" : health?.demucs_available ? "warn" : "warn"}`}>
+          {roformerOk
+            ? `BS-RoFormer SOTA: Ativo (${deviceLabel})`
+            : health?.demucs_available
+              ? `Demucs 6-Stems: Ativo (${deviceLabel})`
+              : "Separação: Preview DSP"}
         </span>
         <span className={`status-pill ${health?.rubberband_available ? "ok" : "warn"}`}>
-          RubberBand R3 Quantizer: {health?.rubberband_available ? "Ativo" : "Librosa"}
+          RubberBand R3: {health?.rubberband_available ? "Ativo (+ Bypass)" : "Librosa"}
         </span>
         <span className={`status-pill ${regenciaStatus.cls}`}>{regenciaStatus.label}</span>
+        {roformerOk && (
+          <span className={`status-pill ${cachedCount >= 2 ? "ok" : "warn"}`}>
+            {cachedCount >= 2
+              ? "Modelos SOTA: Pronto offline"
+              : cachedCount === 1
+                ? "Modelos SOTA: 1/2 em cache"
+                : "Modelos SOTA: Download único na 1ª execução"}
+          </span>
+        )}
       </div>
 
       {/* Dropzone */}
@@ -169,19 +211,28 @@ export const ImportModal: React.FC<ImportModalProps> = ({
 
       <div className="config-grid-3">
         <div className="field">
-          <label>Motor de Separação de Stems</label>
+          <label>Perfil de Separação de Stems</label>
           <select
             className="select"
             value={engine}
-            onChange={(e) => setEngine(e.target.value as SeparationEngine)}
+            onChange={(e) => {
+              setEngineTouched(true);
+              setEngine(e.target.value as SeparationEngine);
+            }}
           >
+            <option value="bs_roformer_cascade" disabled={!roformerOk}>
+              Estúdio SOTA — 2 Estágios (BS-RoFormer)
+            </option>
+            <option value="bs_roformer_sw" disabled={!roformerOk}>
+              SOTA 6 Stems Rápido (BS-RoFormer-SW)
+            </option>
             <option value="htdemucs_6s" disabled={!health?.demucs_available}>
-              Demucs 6 Stems (Bateria, Baixo, Guit, Piano, Voz, Outros)
+              Legado (Demucs 6 Stems)
             </option>
             <option value="htdemucs" disabled={!health?.demucs_available}>
-              Demucs 4 Stems (Mais rápido)
+              Legado (Demucs 4 Stems)
             </option>
-            <option value="fast_dsp">DSP 6 Stems (Rápido / Preview)</option>
+            <option value="fast_dsp">Preview Rápido (DSP)</option>
           </select>
         </div>
 
@@ -221,10 +272,22 @@ export const ImportModal: React.FC<ImportModalProps> = ({
               <option value={0}>0c</option>
               <option value={1}>1c</option>
               <option value={2}>2c</option>
+              <option value={3}>3c</option>
+              <option value={4}>4c</option>
             </select>
           </div>
         </div>
       </div>
+
+      {isRoformerSelected && deviceLabel === "CPU" && (
+        <div style={{ fontSize: 11.5, color: "var(--text-secondary)", lineHeight: 1.45 }}>
+          Execução local em <strong>CPU</strong>: a separação SOTA em{" "}
+          {engine === "bs_roformer_cascade" ? "2 estágios" : "passe único"} prioriza qualidade máxima
+          para palco e pode levar vários minutos por música (cancelável a qualquer momento).
+          {cachedCount < (engine === "bs_roformer_cascade" ? 2 : 1) &&
+            " Na 1ª execução é necessária internet para baixar os checkpoints no cache persistente."}
+        </div>
+      )}
 
       <div className="field">
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
@@ -249,10 +312,10 @@ export const ImportModal: React.FC<ImportModalProps> = ({
           id="btn-generate-demo"
           className="btn btn-secondary"
           onClick={() => onSubmitDemo("Demo · Novo Dia (Multi-BPM)", buildConfig("fast_dsp"))}
-          title="Sintetiza uma música completa de teste com Intro 92 BPM, Parte A/Refrão 122 BPM, Pausa, Solo de Guitarra, Viradas e Ponte 96 BPM"
+          title="Usa Preview Rápido (fast_dsp) para sintetizar uma música de teste multi-BPM instantaneamente"
         >
           <Sparkles size={15} color="#fbbf24" />
-          Gerar Música Demo (Multi-BPM)
+          Gerar Demo (Preview DSP)
         </button>
 
         <button

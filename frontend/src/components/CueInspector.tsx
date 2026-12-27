@@ -8,6 +8,10 @@ interface CueInspectorProps {
   currentBar: number;
   currentBeat: number;
   totalBars: number;
+  countInBarsConfig: number;
+  leadInBarsTotal: number;
+  reusedAnnouncementBars: number;
+  extraAnnouncementBars: number;
   regenciaSettings: RegenciaSettings;
   voices: VoiceOption[];
   dirty: boolean;
@@ -56,6 +60,10 @@ export const CueInspector: React.FC<CueInspectorProps> = ({
   currentBar,
   currentBeat,
   totalBars,
+  countInBarsConfig,
+  leadInBarsTotal,
+  reusedAnnouncementBars,
+  extraAnnouncementBars,
   regenciaSettings,
   voices,
   dirty,
@@ -142,6 +150,54 @@ export const CueInspector: React.FC<CueInspectorProps> = ({
             }
           />
         </label>
+
+        <div style={{ borderTop: "1px solid var(--border-subtle)", paddingTop: 8, display: "flex", flexDirection: "column", gap: 6 }}>
+          <label className="checkbox-row">
+            <span>Anunciar nome da música no início</span>
+            <input
+              type="checkbox"
+              checked={Boolean(regenciaSettings.announce_track_name)}
+              onChange={(e) =>
+                onChangeRegenciaSettings({
+                  ...regenciaSettings,
+                  announce_track_name: e.target.checked,
+                })
+              }
+            />
+          </label>
+
+          {regenciaSettings.announce_track_name && (
+            <>
+              <div style={{ display: "flex", gap: 6 }}>
+                <input
+                  className="input"
+                  maxLength={80}
+                  placeholder="Ex.: Então Foge"
+                  value={regenciaSettings.track_name_text ?? ""}
+                  onChange={(e) =>
+                    onChangeRegenciaSettings({
+                      ...regenciaSettings,
+                      track_name_text: e.target.value,
+                    })
+                  }
+                />
+                <button
+                  className="btn btn-secondary btn-sm"
+                  type="button"
+                  disabled={!(regenciaSettings.track_name_text ?? "").trim()}
+                  onClick={() => onPreviewVoice((regenciaSettings.track_name_text ?? "").trim())}
+                  title="Ouvir anúncio da música"
+                >
+                  <Volume2 size={12} /> Ouvir
+                </button>
+              </div>
+              <div style={{ fontSize: 10.5, color: "var(--text-muted)", fontFamily: "var(--font-mono)" }}>
+                Pré-contagem: {countInBarsConfig}c · Reaproveita {reusedAnnouncementBars}c · Adiciona{" "}
+                {extraAnnouncementBars}c · Pré-roll total: {leadInBarsTotal}c
+              </div>
+            </>
+          )}
+        </div>
       </div>
 
       {/* Quick Insert Preset Cues */}

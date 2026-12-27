@@ -1,44 +1,88 @@
 from __future__ import annotations
 
 import json
+import logging
+import os
 import shutil
+import tempfile
+import threading
+import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Callable, Dict, List, Optional
+from typing import Callable, Dict, List, Optional, Tuple
 
 import numpy as np
 
-from .audio_io import compute_waveform_peaks, load_audio_stereo, save_audio_wav
+from .audio_io import (
+    compute_linked_gain,
+    compute_waveform_peaks,
+    load_audio_stereo,
+    pad_or_trim,
+    save_audio_wav,
+)
+from .audio_trimmer import (
+    compute_source_peaks_db,
+    detect_conservative_trim_bounds,
+    detect_tail_click_stop_sample,
+    resolve_effective_trim,
+)
 from .click_generator import generate_click_track
+from .lead_in_planner import LeadInPlan, plan_lead_in
 from .models import (
     ClickSettings,
     CueEvent,
     ProcessingConfig,
+    ProcessingTelemetry,
     ProjectMap,
     RegenciaSettings,
+    SeparationEngine,
     StemTrackInfo,
     TempoRegion,
+    TrimAnalysis,
+    TrimSettings,
+    migrate_project_map,
 )
-from .regencia_generator import generate_regencia_track
-from .separator import STEM_METADATA, STEM_ORDER, separate_stems
+from .regencia_generator import (
+    UNSUPPORTED_EDGE_VOICES,
+    generate_regencia_track,
+    measure_cue_phrase_duration,
+)
+from .separation_backends import SeparationCancelledError
+from .separator import separate_stems_with_result
+from .stems_catalog import CANONICAL_STEMS, GUIDE_METADATA, STEM_METADATA, STEM_ORDER
 from .structure_analyzer import analyze_structure_and_cues, recompute_all_cue_times
 from .tempo_quantizer import (
+    TempoAnalysisResult,
     analyze_tempo_regions,
+    bar_beat_to_quant_time,
     build_quantized_grid_from_regions,
+    project_orig_to_quant_samples,
     quantize_stems,
+    should_bypass_quantization,
 )
 
-WORKSPACE_PROJECTS_DIR = Path(__file__).resolve().parent.parent / "projects"
+logger = logging.getLogger(__name__)
 
-GUIDE_METADATA = {
-    "click": {"name": "Click / Metrônomo", "color": "#f59e0b", "default_volume": 0.85, "default_pan": -1.0},
-    "regencia": {"name": "Regência (Voz Guia)", "color": "#38bdf8", "default_volume": 0.95, "default_pan": -1.0},
-}
+WORKSPACE_PROJECTS_DIR = Path(__file__).resolve().parent.parent / "projects"
+MIN_FREE_DISK_BYTES = int(1.5 * 1024 * 1024 * 1024)  # 1.5 GiB safety margin for staging
+
+ProgressCb = Callable[[float, str, str], None]
 
 
 def get_project_dir(project_id: str, base_dir: Path = WORKSPACE_PROJECTS_DIR) -> Path:
     return base_dir / project_id
+
+
+def _find_source_file(project_dir: Path, project: Optional[ProjectMap] = None) -> Path:
+    if project and project.source_relpath:
+        cand = project_dir / project.source_relpath
+        if cand.exists():
+            return cand
+    source_candidates = sorted(p for p in project_dir.glob("source.*") if p.is_file())
+    if not source_candidates:
+        raise FileNotFoundError(f"Arquivo source não encontrado em '{project_dir}'.")
+    return source_candidates[0]
 
 
 def load_project_map(project_id: str, base_dir: Path = WORKSPACE_PROJECTS_DIR) -> ProjectMap:
@@ -46,15 +90,18 @@ def load_project_map(project_id: str, base_dir: Path = WORKSPACE_PROJECTS_DIR) -
     map_path = pdir / "project.json"
     if not map_path.exists():
         raise FileNotFoundError(f"Projeto '{project_id}' não encontrado.")
-    data = json.loads(map_path.read_text(encoding="utf-8"))
-    return ProjectMap.model_validate(data)
+    raw = json.loads(map_path.read_text(encoding="utf-8"))
+    migrated = migrate_project_map(raw)
+    return ProjectMap.model_validate(migrated)
 
 
 def save_project_map(project: ProjectMap, base_dir: Path = WORKSPACE_PROJECTS_DIR) -> Path:
     pdir = get_project_dir(project.project_id, base_dir)
     pdir.mkdir(parents=True, exist_ok=True)
     map_path = pdir / "project.json"
-    map_path.write_text(project.model_dump_json(indent=2), encoding="utf-8")
+    tmp_path = pdir / f".project_{uuid.uuid4().hex[:8]}.json.tmp"
+    tmp_path.write_text(project.model_dump_json(indent=2), encoding="utf-8")
+    os.replace(tmp_path, map_path)
     return map_path
 
 
@@ -63,10 +110,14 @@ def list_projects(base_dir: Path = WORKSPACE_PROJECTS_DIR) -> List[ProjectMap]:
         return []
     projects: List[ProjectMap] = []
     for sub in sorted(base_dir.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True):
-        if sub.is_dir() and (sub / "project.json").exists():
+        map_path = sub / "project.json"
+        if sub.is_dir() and map_path.exists():
             try:
-                projects.append(ProjectMap.model_validate_json((sub / "project.json").read_text(encoding="utf-8")))
-            except Exception:
+                raw = json.loads(map_path.read_text(encoding="utf-8"))
+                migrated = migrate_project_map(raw)
+                projects.append(ProjectMap.model_validate(migrated))
+            except Exception as exc:
+                logger.warning("Failed to load project map %s: %s", map_path, exc)
                 continue
     return projects
 
@@ -75,7 +126,11 @@ def _build_track_infos(
     tracks_dir: Path,
     track_arrays: Dict[str, np.ndarray],
     sr: int,
+    linked_gain: float = 1.0,
+    preserve_from: Optional[List[StemTrackInfo]] = None,
 ) -> List[StemTrackInfo]:
+    tracks_dir.mkdir(parents=True, exist_ok=True)
+    prev_map = {t.id: t for t in (preserve_from or [])}
     infos: List[StemTrackInfo] = []
     ordered_keys = ["click", "regencia"] + STEM_ORDER
     for key in ordered_keys:
@@ -83,20 +138,28 @@ def _build_track_infos(
             continue
         arr = track_arrays[key]
         fname = f"{key}.wav"
-        save_audio_wav(tracks_dir / fname, arr, sr=sr, bit_depth=24)
-        peaks = compute_waveform_peaks(arr, num_points=900)
+        if key in CANONICAL_STEMS:
+            save_audio_wav(tracks_dir / fname, arr, sr=sr, bit_depth=24, peak_limit=False, gain_scale=linked_gain)
+            peaks = compute_waveform_peaks(arr * linked_gain, num_points=900)
+        else:
+            save_audio_wav(tracks_dir / fname, arr, sr=sr, bit_depth=24, peak_limit=True)
+            peaks = compute_waveform_peaks(arr, num_points=900)
+
         dur = round(arr.shape[1] / float(sr), 4)
+        prev = prev_map.get(key)
         if key in GUIDE_METADATA:
             meta = GUIDE_METADATA[key]
             infos.append(
                 StemTrackInfo(
                     id=key,
-                    name=meta["name"],
+                    name=str(meta["name"]),
                     filename=fname,
                     category="guide",
-                    color=meta["color"],
-                    default_volume=meta["default_volume"],
-                    default_pan=meta["default_pan"],
+                    color=str(meta["color"]),
+                    default_volume=prev.default_volume if prev else float(meta["default_volume"]),
+                    default_pan=prev.default_pan if prev else float(meta["default_pan"]),
+                    muted=prev.muted if prev else False,
+                    solo=prev.solo if prev else False,
                     duration_sec=dur,
                     peaks=peaks,
                 )
@@ -106,17 +169,232 @@ def _build_track_infos(
             infos.append(
                 StemTrackInfo(
                     id=key,
-                    name=meta["name"],
+                    name=str(meta["name"]),
                     filename=fname,
                     category="stem",
-                    color=meta["color"],
-                    default_volume=meta["default_volume"],
-                    default_pan=0.0,
+                    color=str(meta["color"]),
+                    default_volume=prev.default_volume if prev else float(meta["default_volume"]),
+                    default_pan=prev.default_pan if prev else 0.0,
+                    muted=prev.muted if prev else False,
+                    solo=prev.solo if prev else False,
                     duration_sec=dur,
                     peaks=peaks,
                 )
             )
     return infos
+
+
+def _assert_sample_parity(tracks: Dict[str, np.ndarray], expected_samples: int) -> None:
+    """Enforce strict 0-sample length parity across all Studio tracks."""
+    mismatches = {k: int(v.shape[1]) for k, v in tracks.items() if int(v.shape[1]) != int(expected_samples)}
+    if mismatches:
+        raise RuntimeError(
+            f"Falha de paridade de samples (esperado={expected_samples}, divergentes={mismatches})."
+        )
+
+
+def _compute_total_target_samples(
+    tempo_res: TempoAnalysisResult,
+    lead_in_samples: int,
+    trim_end_sample: Optional[int],
+    source_num_samples: Optional[int],
+    trim_enabled: bool,
+    sr: int,
+) -> int:
+    if not trim_enabled or trim_end_sample is None:
+        return max(1, int(round(tempo_res.total_duration_quant * sr)))
+    if source_num_samples is not None and int(trim_end_sample) >= int(source_num_samples):
+        return max(1, int(round(tempo_res.total_duration_quant * sr)))
+    origin_sample = max(0, int(round(tempo_res.first_beat_orig_sec * sr)))
+    bypass, _ = should_bypass_quantization(tempo_res, sr=sr, max_drift_ms=4.0)
+    final_ratio = 1.0
+    if tempo_res.regions:
+        lr = tempo_res.regions[-1]
+        if lr.target_bpm > 0 and lr.original_bpm > 0:
+            final_ratio = float(lr.original_bpm) / float(lr.target_bpm)
+    tail_quant = project_orig_to_quant_samples(
+        orig_sample=trim_end_sample,
+        origin_sample=origin_sample,
+        timemap_pairs=tempo_res.timemap_pairs,
+        bypass=bypass,
+        final_ratio=final_ratio,
+    )
+    return max(1, int(lead_in_samples) + tail_quant)
+
+
+def _resolve_click_stop_sample(
+    click_settings: ClickSettings,
+    quantized_stems: Dict[str, np.ndarray],
+    tempo_res: TempoAnalysisResult,
+    lead_in_samples: int,
+    total_target_samples: int,
+    sr: int,
+) -> Optional[int]:
+    if click_settings.manual_stop_bar is not None:
+        beat = float(click_settings.manual_stop_beat or 1.0)
+        stop_sec = bar_beat_to_quant_time(
+            bar=int(click_settings.manual_stop_bar),
+            beat=beat,
+            regions=tempo_res.regions,
+            count_in_duration_sec=tempo_res.count_in_duration_sec,
+        )
+        # Allow the downbeat/beat hit itself to trigger cleanly
+        return max(0, min(total_target_samples, int(round(stop_sec * sr)) + int(0.06 * sr)))
+    if click_settings.stop_before_tail:
+        return detect_tail_click_stop_sample(
+            quantized_stems=quantized_stems,
+            regions=tempo_res.regions,
+            lead_in_samples=lead_in_samples,
+            total_target_samples=total_target_samples,
+            sr=sr,
+        )
+    return None
+
+
+def _render_tracks_to_dir(
+    tracks_dir: Path,
+    raw_stems: Dict[str, np.ndarray],
+    tempo_res: TempoAnalysisResult,
+    cues: List[CueEvent],
+    click_settings: ClickSettings,
+    regencia_settings: RegenciaSettings,
+    sr: int,
+    preserve_from: Optional[List[StemTrackInfo]] = None,
+    lead_in_plan: Optional[LeadInPlan] = None,
+    trim_start_sample: int = 0,
+    trim_end_sample: Optional[int] = None,
+    source_num_samples: Optional[int] = None,
+    trim_settings: Optional[TrimSettings] = None,
+    atomic_swap: bool = False,
+) -> Dict[str, object]:
+    """
+    Unified post-separation rendering orchestrator:
+    quantizes (or bypasses) stems, computes single authoritative total_target_samples,
+    applies linked gain G after trim/fade, synthesizes Click (with optional early tail stop)
+    and Regência (with non-colliding Track Name announcement), enforces strict 0-sample parity
+    across all 8 WAVs, and optionally commits via atomic staging swap.
+    """
+    eff_trim_cfg = trim_settings or TrimSettings(enabled=False, tail_fade_out_ms=0)
+    eff_lead_in = lead_in_plan or plan_lead_in(
+        click_settings=click_settings,
+        regencia_settings=regencia_settings,
+        first_reg=tempo_res.regions[0] if tempo_res.regions else None,
+        sr=sr,
+        measure_tts_fn=measure_cue_phrase_duration,
+    )
+    eff_lead_in_samples = eff_lead_in.lead_in_samples
+    total_target_samples = _compute_total_target_samples(
+        tempo_res=tempo_res,
+        lead_in_samples=eff_lead_in_samples,
+        trim_end_sample=trim_end_sample,
+        source_num_samples=source_num_samples,
+        trim_enabled=eff_trim_cfg.enabled,
+        sr=sr,
+    )
+
+    t_q = time.monotonic()
+    quantized_stems, q_report = quantize_stems(
+        raw_stems,
+        tempo_res,
+        sr=sr,
+        return_report=True,
+        lead_in_samples=eff_lead_in_samples,
+        trim_start_sample=trim_start_sample,
+        trim_end_sample=trim_end_sample,
+        total_target_samples=total_target_samples,
+        tail_fade_out_ms=eff_trim_cfg.tail_fade_out_ms if eff_trim_cfg.enabled else 0,
+        source_num_samples=source_num_samples,
+    )
+    quant_sec = round(time.monotonic() - t_q, 2)
+
+    linked_gain, linked_gain_db = compute_linked_gain(quantized_stems, ceiling=0.966, stem_keys=CANONICAL_STEMS)
+    click_stop_sample = _resolve_click_stop_sample(
+        click_settings=click_settings,
+        quantized_stems=quantized_stems,
+        tempo_res=tempo_res,
+        lead_in_samples=eff_lead_in_samples,
+        total_target_samples=total_target_samples,
+        sr=sr,
+    )
+
+    click_audio = generate_click_track(
+        regions=tempo_res.regions,
+        total_duration_sec=total_target_samples / float(sr),
+        count_in_bars=eff_lead_in.total_lead_in_bars,
+        sr=sr,
+        settings=click_settings,
+        total_target_samples=total_target_samples,
+        click_stop_sample=click_stop_sample,
+    )
+    regencia_audio = generate_regencia_track(
+        cues=cues,
+        regions=tempo_res.regions,
+        total_duration_sec=total_target_samples / float(sr),
+        count_in_bars=eff_lead_in.total_lead_in_bars,
+        sr=sr,
+        settings=regencia_settings,
+        total_target_samples=total_target_samples,
+        lead_in_plan=eff_lead_in,
+    )
+
+    click_audio = pad_or_trim(click_audio, total_target_samples)
+    regencia_audio = pad_or_trim(regencia_audio, total_target_samples)
+    all_tracks = {"click": click_audio, "regencia": regencia_audio, **quantized_stems}
+    _assert_sample_parity(all_tracks, total_target_samples)
+
+    if atomic_swap:
+        staging_dir = tracks_dir.parent / f".staging_tracks_{uuid.uuid4().hex[:8]}"
+        staging_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            track_infos = _build_track_infos(
+                tracks_dir=staging_dir,
+                track_arrays=all_tracks,
+                sr=sr,
+                linked_gain=linked_gain,
+                preserve_from=preserve_from,
+            )
+            _swap_dir_atomic(staging_dir, tracks_dir)
+        finally:
+            if staging_dir.exists():
+                shutil.rmtree(staging_dir, ignore_errors=True)
+    else:
+        track_infos = _build_track_infos(
+            tracks_dir=tracks_dir,
+            track_arrays=all_tracks,
+            sr=sr,
+            linked_gain=linked_gain,
+            preserve_from=preserve_from,
+        )
+
+    return {
+        "track_infos": track_infos,
+        "linked_gain": linked_gain,
+        "linked_gain_db": linked_gain_db,
+        "quant_mode": q_report.mode,
+        "max_drift_ms": q_report.max_drift_ms,
+        "quant_sec": quant_sec,
+        "lead_in_plan": eff_lead_in,
+        "total_target_samples": total_target_samples,
+        "click_stop_sample": click_stop_sample,
+        "quantized_stems": quantized_stems,
+    }
+
+
+def _swap_dir_atomic(src_dir: Path, dst_dir: Path) -> None:
+    """Replace dst_dir with src_dir using a sibling backup rename so failures leave dst_dir intact."""
+    backup_dir = dst_dir.parent / f".backup_{dst_dir.name}_{uuid.uuid4().hex[:6]}"
+    had_dst = dst_dir.exists()
+    if had_dst:
+        os.replace(dst_dir, backup_dir)
+    try:
+        os.replace(src_dir, dst_dir)
+    except Exception:
+        if had_dst and backup_dir.exists():
+            os.replace(backup_dir, dst_dir)
+        raise
+    else:
+        if backup_dir.exists():
+            shutil.rmtree(backup_dir, ignore_errors=True)
 
 
 def run_full_pipeline(
@@ -125,18 +403,20 @@ def run_full_pipeline(
     config: ProcessingConfig,
     project_id: Optional[str] = None,
     base_dir: Path = WORKSPACE_PROJECTS_DIR,
-    progress_cb: Optional[Callable[[float, str, str], None]] = None,
+    progress_cb: Optional[ProgressCb] = None,
+    cancel_event: Optional[threading.Event] = None,
 ) -> ProjectMap:
     """
     Execute the complete MaestroVS audio pipeline:
-      1. Decode & normalize input audio
-      2. Separate 6 instrument stems (Demucs or Fast DSP) and save unquantized raw stems
-      3. Detect beat grid, tempo regions, and build per-region quantization map
-      4. Quantize all 6 stems phase-locked with RubberBand timemap + count-in alignment
-      5. Analyze quantized stems for sections, entrances, solos, drum fills, phrases & breaks
-      6. Synthesize Click track & Portuguese Regência voice track
-      7. Compute waveform peaks & persist ProjectMap
+      1. Decode input audio once into canonical 44.1 kHz float32 WAV
+      2. Separate 6 stems via pluggable SeparationBackend (BS-RoFormer cascade/SW, Demucs, or Fast DSP)
+      3. Persist lossless float32 raw_stems (no independent peak clamping)
+      4. Detect beat grid, tempo regions (preserving native fractional BPM on steady tracks)
+      5. Quantize (or identity-bypass) all 6 stems + synthesize Click & PT-BR Regência
+      6. Apply single linked gain factor G on final 24-bit PCM stems
+      7. Persist ProjectMap (schema_version=2) atomically with ProcessingTelemetry
     """
+    t_total = time.monotonic()
     pid = project_id or f"vs_{uuid.uuid4().hex[:10]}"
     pdir = get_project_dir(pid, base_dir)
     raw_stems_dir = pdir / "raw_stems"
@@ -157,30 +437,51 @@ def run_full_pipeline(
         shutil.copy2(source_audio_path, stored_source)
 
     full_audio, sr = load_audio_stereo(stored_source, sr=sr)
+    source_num_samples = int(full_audio.shape[1])
 
-    # Step 2: Separate stems
-    emit(12.0, "Separando stems por instrumento", f"Motor selecionado: {config.separation_engine.value}")
+    # Normalize retired/unsupported edge-tts voices automatically
+    if config.regencia.voice in UNSUPPORTED_EDGE_VOICES:
+        config.regencia.voice = "pt-BR-AntonioNeural"
 
-    def sep_cb(frac: float, msg: str) -> None:
-        emit(12.0 + frac * 33.0, "Separando stems por instrumento", msg)
+    # Step 2: Conservative auto-trim detection + dB overview peaks on canonical decoded source
+    t_trim = time.monotonic()
+    trim_analysis = detect_conservative_trim_bounds(full_audio, sr=sr)
+    source_peaks_db = compute_source_peaks_db(full_audio, num_bins=800, floor_db=-72.0)
+    trim_sec = round(time.monotonic() - t_trim, 3)
 
-    raw_stems, actual_engine = separate_stems(
-        source_path=stored_source,
-        audio=full_audio,
-        sr=sr,
-        engine=config.separation_engine,
-        progress_cb=sep_cb,
+    init_trim_start, init_trim_end = resolve_effective_trim(
+        analysis=trim_analysis,
+        settings=config.trim,
+        source_num_samples=source_num_samples,
     )
 
-    # Persist unquantized raw stems so later tempo-region edits re-quantize cleanly from original audio!
-    for key, arr in raw_stems.items():
-        save_audio_wav(raw_stems_dir / f"{key}.wav", arr, sr=sr, bit_depth=24)
+    # Step 3: Separate stems from canonical float32 WAV (non-destructive: full source untouched)
+    emit(10.0, "Separando stems por instrumento", f"Motor selecionado: {config.separation_engine.value}")
 
-    # Step 3: Tempo region analysis
-    emit(48.0, "Mapeando regiões e variações de andamento", "Detectando batidas, compassos e mudanças de BPM...")
+    def sep_cb(frac: float, _sub: str, msg: str) -> None:
+        emit(10.0 + frac * 45.0, "Separando stems por instrumento", msg)
+
+    with tempfile.TemporaryDirectory(prefix="maestro_canon_") as td:
+        canon_wav = Path(td) / "canonical_44k1_f32.wav"
+        save_audio_wav(canon_wav, full_audio, sr=sr, bit_depth=32, peak_limit=False)
+        sep_res = separate_stems_with_result(
+            canonical_wav_path=canon_wav,
+            target_samples=source_num_samples,
+            sr=sr,
+            engine=config.separation_engine,
+            progress_cb=sep_cb,
+            cancel_event=cancel_event,
+        )
+
+    raw_stems = sep_res.stems
+    for key, arr in raw_stems.items():
+        save_audio_wav(raw_stems_dir / f"{key}.wav", arr, sr=sr, bit_depth=32, peak_limit=False)
+
+    # Step 4: Tempo region analysis inside active trim window, mapped back to full source coordinates
+    emit(58.0, "Mapeando regiões e variações de andamento", "Detectando batidas, compassos e estabilidade de BPM...")
 
     def tempo_cb(frac: float, msg: str) -> None:
-        emit(48.0 + frac * 14.0, "Mapeando regiões e variações de andamento", msg)
+        emit(58.0 + frac * 12.0, "Mapeando regiões e variações de andamento", msg)
 
     tempo_res = analyze_tempo_regions(
         stems=raw_stems,
@@ -190,75 +491,270 @@ def run_full_pipeline(
         tempo_change_sensitivity=config.tempo_change_sensitivity,
         force_single_bpm=config.force_single_bpm,
         progress_cb=tempo_cb,
+        analysis_window_samples=(init_trim_start, init_trim_end),
     )
 
-    # Step 4: Per-region quantization of all 6 stems
-    emit(64.0, "Quantizando stems por região", "Alinhando cada região ao andamento fixo (RubberBand R3)...")
+    first_beat_sample = int(round(tempo_res.first_beat_orig_sec * sr))
+    eff_trim_start, eff_trim_end = resolve_effective_trim(
+        analysis=trim_analysis,
+        settings=config.trim,
+        source_num_samples=source_num_samples,
+        first_beat_orig_sample=first_beat_sample,
+    )
 
-    def quant_cb(frac: float, msg: str) -> None:
-        emit(64.0 + frac * 16.0, "Quantizando stems por região", msg)
+    # Plan lead-in (OQ2 = C) and rebuild grid if extra announcement bars are needed
+    lead_in_plan = plan_lead_in(
+        click_settings=config.click,
+        regencia_settings=config.regencia,
+        first_reg=tempo_res.regions[0] if tempo_res.regions else None,
+        sr=sr,
+        measure_tts_fn=measure_cue_phrase_duration,
+    )
+    if lead_in_plan.total_lead_in_bars != config.click.count_in_bars:
+        existing_raw_bpms = [pt.raw_bpm for pt in tempo_res.bpm_curve]
+        tempo_res = build_quantized_grid_from_regions(
+            regions=tempo_res.regions,
+            beats_orig=tempo_res.beat_times_orig,
+            bar_raw_bpms=existing_raw_bpms,
+            duration_orig=source_num_samples / float(sr),
+            sr=sr,
+            count_in_bars=lead_in_plan.total_lead_in_bars,
+        )
 
-    quantized_stems = quantize_stems(raw_stems, tempo_res, sr=sr, progress_cb=quant_cb)
+    total_preview_samples = _compute_total_target_samples(
+        tempo_res=tempo_res,
+        lead_in_samples=lead_in_plan.lead_in_samples,
+        trim_end_sample=eff_trim_end,
+        source_num_samples=source_num_samples,
+        trim_enabled=config.trim.enabled,
+        sr=sr,
+    )
 
-    # Step 5: Musical structure & regência event detection
-    emit(82.0, "Analisando estrutura e eventos para regência", "Detectando Intro, Partes A/B/C, Refrão, entradas, solos, viradas e pausas...")
+    # Step 5: Quantize (or zero-warp bypass) for structure analysis
+    emit(72.0, "Alinhando stems por região", "Verificando bypass zero-warp / RubberBand R3...")
+    quantized_preview, _ = quantize_stems(
+        raw_stems,
+        tempo_res,
+        sr=sr,
+        return_report=True,
+        lead_in_samples=lead_in_plan.lead_in_samples,
+        trim_start_sample=eff_trim_start,
+        trim_end_sample=eff_trim_end,
+        total_target_samples=total_preview_samples,
+        tail_fade_out_ms=config.trim.tail_fade_out_ms if config.trim.enabled else 0,
+        source_num_samples=source_num_samples,
+    )
+
+    # Step 6: Structure & cue detection
+    emit(82.0, "Analisando estrutura e eventos para regência", "Detectando Intro, Partes, Refrão, entradas, solos e viradas...")
     cues = analyze_structure_and_cues(
-        quantized_stems=quantized_stems,
+        quantized_stems=quantized_preview,
         regions=tempo_res.regions,
         bar_start_times_quant=tempo_res.bar_start_times_quant,
         count_in_duration_sec=tempo_res.count_in_duration_sec,
-        total_duration_quant=tempo_res.total_duration_quant,
+        total_duration_quant=total_preview_samples / float(sr),
         sr=sr,
         regencia_settings=config.regencia,
     )
 
-    # Step 6: Click & Regência audio synthesis
+    # Step 7: Unified track rendering with strict 0-sample parity & linked gain G
     emit(90.0, "Gerando Click e Voz da Regência", "Sintetizando metrônomo e guia falada em Português...")
-    click_audio = generate_click_track(
-        regions=tempo_res.regions,
-        total_duration_sec=tempo_res.total_duration_quant,
-        count_in_bars=config.click.count_in_bars,
-        sr=sr,
-        settings=config.click,
-    )
-    regencia_audio = generate_regencia_track(
+    rendered = _render_tracks_to_dir(
+        tracks_dir=tracks_dir,
+        raw_stems=raw_stems,
+        tempo_res=tempo_res,
         cues=cues,
-        regions=tempo_res.regions,
-        total_duration_sec=tempo_res.total_duration_quant,
-        count_in_bars=config.click.count_in_bars,
+        click_settings=config.click,
+        regencia_settings=config.regencia,
         sr=sr,
-        settings=config.regencia,
+        lead_in_plan=lead_in_plan,
+        trim_start_sample=eff_trim_start,
+        trim_end_sample=eff_trim_end,
+        source_num_samples=source_num_samples,
+        trim_settings=config.trim,
+        atomic_swap=True,
     )
 
-    # Step 7: Save all tracks + peaks + ProjectMap
-    emit(96.0, "Finalizando projeto VS", "Salvando faixas WAV e gerando formas de onda...")
-    all_tracks = {"click": click_audio, "regencia": regencia_audio, **quantized_stems}
-    track_infos = _build_track_infos(tracks_dir, all_tracks, sr=sr)
+    warnings: List[str] = list(lead_in_plan.warnings)
+    if trim_analysis.bailout_reason:
+        warnings.append(f"Auto-trim ignorado com segurança ({trim_analysis.bailout_reason}).")
+
+    total_samples = int(rendered["total_target_samples"])
+    click_stop_sample = rendered["click_stop_sample"]
+    telemetry = ProcessingTelemetry(
+        backend_id=sep_res.backend_id,
+        models_used=sep_res.models_used,
+        device=sep_res.device,
+        residual_policy=sep_res.residual_policy,
+        harmonic_bed_snr_db=sep_res.harmonic_bed_snr_db,
+        alignment_lag_samples=sep_res.alignment_lag_samples,
+        linked_gain_scale=round(float(rendered["linked_gain"]), 6),
+        linked_gain_db=float(rendered["linked_gain_db"]),
+        quantization_mode=str(rendered["quant_mode"]),
+        max_timemap_drift_ms=float(rendered["max_drift_ms"]),
+        trim_mode=config.trim.mode if config.trim.enabled else "disabled",
+        head_trim_sec=round(eff_trim_start / float(sr), 4),
+        tail_trim_sec=round(eff_trim_end / float(sr), 4),
+        auto_head_trim_sec=round(trim_analysis.auto_start_sample / float(sr), 4),
+        auto_tail_trim_sec=(
+            round(trim_analysis.auto_end_sample / float(sr), 4)
+            if trim_analysis.auto_end_sample is not None
+            else None
+        ),
+        head_floor_db=trim_analysis.head_floor_db,
+        tail_floor_db=trim_analysis.tail_floor_db,
+        tail_fade_out_ms=config.trim.tail_fade_out_ms if config.trim.enabled else 0,
+        click_stop_sec=(round(click_stop_sample / float(sr), 4) if click_stop_sample is not None else None),
+        announcement_engine=lead_in_plan.announcement_engine,
+        announcement_duration_sec=lead_in_plan.announcement_sec,
+        announcement_bars=lead_in_plan.announcement_bars,
+        lead_in_bars=lead_in_plan.total_lead_in_bars,
+        total_num_samples=total_samples,
+        stage_timings_sec={
+            "trim_sec": trim_sec,
+            "separate_sec": sep_res.separate_sec,
+            "quantize_sec": float(rendered["quant_sec"]),
+            "total_sec": round(time.monotonic() - t_total, 2),
+        },
+        warnings=warnings,
+    )
 
     project = ProjectMap(
+        schema_version=3,
         project_id=pid,
         title=title,
         source_filename=source_audio_path.name,
+        source_relpath=stored_source.name,
+        source_num_samples=source_num_samples,
         created_at=datetime.now(timezone.utc).isoformat(),
         sample_rate=sr,
-        count_in_bars=config.click.count_in_bars,
-        count_in_duration_sec=tempo_res.count_in_duration_sec,
+        count_in_bars=lead_in_plan.total_lead_in_bars,
+        count_in_duration_sec=round(lead_in_plan.lead_in_samples / float(sr), 4),
+        announcement_bars=lead_in_plan.announcement_bars,
+        reused_announcement_bars=lead_in_plan.reused_bars,
+        extra_announcement_bars=lead_in_plan.extra_announcement_bars,
+        lead_in_bars=lead_in_plan.total_lead_in_bars,
+        announcement_duration_sec=lead_in_plan.announcement_sec,
         total_bars=tempo_res.total_bars,
-        total_duration_sec=tempo_res.total_duration_quant,
+        total_duration_sec=round(total_samples / float(sr), 4),
+        total_num_samples=total_samples,
+        click_stop_sample=click_stop_sample,
         average_bpm=tempo_res.average_bpm,
-        separation_engine_used=actual_engine,
+        separation_engine_used=sep_res.engine_used,
+        processing_telemetry=telemetry,
+        trim_analysis=trim_analysis,
+        source_peaks_db=source_peaks_db,
         config=config,
         regions=tempo_res.regions,
         cues=cues,
-        tracks=track_infos,
+        tracks=rendered["track_infos"],
         bpm_curve=tempo_res.bpm_curve,
         beat_times_orig=tempo_res.beat_times_orig,
         beat_times_quant=tempo_res.beat_times_quant,
         bar_start_times_quant=tempo_res.bar_start_times_quant,
     )
     save_project_map(project, base_dir=base_dir)
+    logger.info(
+        "Pipeline completed: project=%s engine=%s quant=%s drift=%.2fms trim=[%.2fs..%.2fs] lead_in=%db samples=%d total=%.1fs",
+        pid,
+        sep_res.engine_used,
+        rendered["quant_mode"],
+        float(rendered["max_drift_ms"]),
+        eff_trim_start / float(sr),
+        eff_trim_end / float(sr),
+        lead_in_plan.total_lead_in_bars,
+        total_samples,
+        telemetry.stage_timings_sec["total_sec"],
+    )
     emit(100.0, "Concluído", "Versão VS multipista pronta no estúdio!")
     return project
+
+
+def _ensure_source_metadata(project: ProjectMap, pdir: Path, raw_stems: Dict[str, np.ndarray], sr: int) -> int:
+    """Lazily backfill source_num_samples (and trim_analysis/peaks when source exists) for migrated v1/v2 projects."""
+    if project.source_num_samples and project.source_num_samples > 0:
+        return int(project.source_num_samples)
+    inferred = max((arr.shape[1] for arr in raw_stems.values()), default=0)
+    try:
+        src_path = _find_source_file(pdir, project)
+        full_audio, _ = load_audio_stereo(src_path, sr=sr)
+        inferred = int(full_audio.shape[1])
+        project.source_relpath = src_path.name
+        if project.trim_analysis is None:
+            project.trim_analysis = detect_conservative_trim_bounds(full_audio, sr=sr)
+        if not project.source_peaks_db:
+            project.source_peaks_db = compute_source_peaks_db(full_audio, num_bins=800, floor_db=-72.0)
+    except Exception as exc:
+        logger.warning("Could not backfill source metadata for %s: %s", project.project_id, exc)
+    project.source_num_samples = inferred
+    return inferred
+
+
+def _apply_render_metadata(
+    project: ProjectMap,
+    tempo_res: TempoAnalysisResult,
+    updated_cues: List[CueEvent],
+    rendered: Dict[str, object],
+    eff_trim_start: int,
+    eff_trim_end: int,
+    sr: int,
+) -> None:
+    lead_in_plan: LeadInPlan = rendered["lead_in_plan"]
+    total_samples = int(rendered["total_target_samples"])
+    click_stop_sample = rendered["click_stop_sample"]
+
+    tel = project.processing_telemetry or ProcessingTelemetry(
+        backend_id="local",
+        models_used=[project.separation_engine_used],
+    )
+    tel.linked_gain_scale = round(float(rendered["linked_gain"]), 6)
+    tel.linked_gain_db = float(rendered["linked_gain_db"])
+    tel.quantization_mode = str(rendered["quant_mode"])
+    tel.max_timemap_drift_ms = float(rendered["max_drift_ms"])
+    tel.trim_mode = project.config.trim.mode if project.config.trim.enabled else "disabled"
+    tel.head_trim_sec = round(eff_trim_start / float(sr), 4)
+    tel.tail_trim_sec = round(eff_trim_end / float(sr), 4)
+    if project.trim_analysis is not None:
+        tel.auto_head_trim_sec = round(project.trim_analysis.auto_start_sample / float(sr), 4)
+        tel.auto_tail_trim_sec = (
+            round(project.trim_analysis.auto_end_sample / float(sr), 4)
+            if project.trim_analysis.auto_end_sample is not None
+            else None
+        )
+        tel.head_floor_db = project.trim_analysis.head_floor_db
+        tel.tail_floor_db = project.trim_analysis.tail_floor_db
+    tel.tail_fade_out_ms = project.config.trim.tail_fade_out_ms if project.config.trim.enabled else 0
+    tel.click_stop_sec = round(click_stop_sample / float(sr), 4) if click_stop_sample is not None else None
+    tel.announcement_engine = lead_in_plan.announcement_engine
+    tel.announcement_duration_sec = lead_in_plan.announcement_sec
+    tel.announcement_bars = lead_in_plan.announcement_bars
+    tel.lead_in_bars = lead_in_plan.total_lead_in_bars
+    tel.total_num_samples = total_samples
+    tel.stage_timings_sec["quantize_sec"] = float(rendered["quant_sec"])
+    for w in lead_in_plan.warnings:
+        if w not in tel.warnings:
+            tel.warnings.append(w)
+    project.processing_telemetry = tel
+
+    project.schema_version = 3
+    project.tracks = rendered["track_infos"]
+    project.regions = tempo_res.regions
+    project.cues = updated_cues
+    project.bpm_curve = tempo_res.bpm_curve
+    project.count_in_bars = lead_in_plan.total_lead_in_bars
+    project.count_in_duration_sec = round(lead_in_plan.lead_in_samples / float(sr), 4)
+    project.announcement_bars = lead_in_plan.announcement_bars
+    project.reused_announcement_bars = lead_in_plan.reused_bars
+    project.extra_announcement_bars = lead_in_plan.extra_announcement_bars
+    project.lead_in_bars = lead_in_plan.total_lead_in_bars
+    project.announcement_duration_sec = lead_in_plan.announcement_sec
+    project.total_bars = tempo_res.total_bars
+    project.total_duration_sec = round(total_samples / float(sr), 4)
+    project.total_num_samples = total_samples
+    project.click_stop_sample = click_stop_sample
+    project.average_bpm = tempo_res.average_bpm
+    project.beat_times_quant = tempo_res.beat_times_quant
+    project.bar_start_times_quant = tempo_res.bar_start_times_quant
 
 
 def rerender_regions_and_quantization(
@@ -266,11 +762,13 @@ def rerender_regions_and_quantization(
     new_regions: List[TempoRegion],
     click_settings: Optional[ClickSettings] = None,
     regencia_settings: Optional[RegenciaSettings] = None,
+    trim_settings: Optional[TrimSettings] = None,
     base_dir: Path = WORKSPACE_PROJECTS_DIR,
 ) -> ProjectMap:
     """
-    Re-quantize all stems from raw_stems whenever the user edits tempo regions, BPM,
-    time signatures, or count-in bars — keeping all user cue edits aligned to bars/beats!
+    Re-quantize all stems from immutable raw_stems whenever tempo regions, BPM, meter,
+    count-in, Track Name announcement, or TrimSettings change — preserving all user cue edits
+    and committing via atomic staging swap.
     """
     project = load_project_map(project_id, base_dir=base_dir)
     pdir = get_project_dir(project_id, base_dir)
@@ -280,9 +778,10 @@ def rerender_regions_and_quantization(
 
     if click_settings is not None:
         project.config.click = click_settings
-        project.count_in_bars = click_settings.count_in_bars
     if regencia_settings is not None:
         project.config.regencia = regencia_settings
+    if trim_settings is not None:
+        project.config.trim = trim_settings
 
     raw_stems: Dict[str, np.ndarray] = {}
     duration_orig = 0.0
@@ -293,48 +792,372 @@ def rerender_regions_and_quantization(
             raw_stems[key] = arr
             duration_orig = max(duration_orig, arr.shape[1] / float(sr))
 
+    source_num_samples = _ensure_source_metadata(project, pdir, raw_stems, sr)
     existing_raw_bpms = [pt.raw_bpm for pt in project.bpm_curve]
+    sorted_regs = sorted(new_regions, key=lambda r: r.start_bar)
+
+    lead_in_plan = plan_lead_in(
+        click_settings=project.config.click,
+        regencia_settings=project.config.regencia,
+        first_reg=sorted_regs[0] if sorted_regs else None,
+        sr=sr,
+        measure_tts_fn=measure_cue_phrase_duration,
+    )
     tempo_res = build_quantized_grid_from_regions(
-        regions=new_regions,
+        regions=sorted_regs,
         beats_orig=project.beat_times_orig,
         bar_raw_bpms=existing_raw_bpms,
-        duration_orig=duration_orig,
+        duration_orig=duration_orig or (source_num_samples / float(sr)),
         sr=sr,
-        count_in_bars=project.count_in_bars,
+        count_in_bars=lead_in_plan.total_lead_in_bars,
     )
 
-    quantized_stems = quantize_stems(raw_stems, tempo_res, sr=sr)
-    updated_cues = recompute_all_cue_times(project.cues, tempo_res.regions, tempo_res.count_in_duration_sec)
-
-    click_audio = generate_click_track(
-        regions=tempo_res.regions,
-        total_duration_sec=tempo_res.total_duration_quant,
-        count_in_bars=project.count_in_bars,
-        sr=sr,
-        settings=project.config.click,
+    first_beat_sample = int(round(tempo_res.first_beat_orig_sec * sr))
+    eff_trim_start, eff_trim_end = resolve_effective_trim(
+        analysis=project.trim_analysis,
+        settings=project.config.trim,
+        source_num_samples=source_num_samples,
+        first_beat_orig_sample=first_beat_sample,
     )
-    regencia_audio = generate_regencia_track(
+
+    updated_cues = recompute_all_cue_times(project.cues, tempo_res.regions, lead_in_plan.lead_in_samples / float(sr))
+    rendered = _render_tracks_to_dir(
+        tracks_dir=tracks_dir,
+        raw_stems=raw_stems,
+        tempo_res=tempo_res,
         cues=updated_cues,
-        regions=tempo_res.regions,
-        total_duration_sec=tempo_res.total_duration_quant,
-        count_in_bars=project.count_in_bars,
+        click_settings=project.config.click,
+        regencia_settings=project.config.regencia,
         sr=sr,
-        settings=project.config.regencia,
+        preserve_from=project.tracks,
+        lead_in_plan=lead_in_plan,
+        trim_start_sample=eff_trim_start,
+        trim_end_sample=eff_trim_end,
+        source_num_samples=source_num_samples,
+        trim_settings=project.config.trim,
+        atomic_swap=True,
     )
 
-    all_tracks = {"click": click_audio, "regencia": regencia_audio, **quantized_stems}
-    project.tracks = _build_track_infos(tracks_dir, all_tracks, sr=sr)
-    project.regions = tempo_res.regions
-    project.cues = updated_cues
-    project.bpm_curve = tempo_res.bpm_curve
-    project.count_in_duration_sec = tempo_res.count_in_duration_sec
-    project.total_bars = tempo_res.total_bars
-    project.total_duration_sec = tempo_res.total_duration_quant
-    project.average_bpm = tempo_res.average_bpm
-    project.beat_times_quant = tempo_res.beat_times_quant
-    project.bar_start_times_quant = tempo_res.bar_start_times_quant
+    _apply_render_metadata(project, tempo_res, updated_cues, rendered, eff_trim_start, eff_trim_end, sr)
+    save_project_map(project, base_dir=base_dir)
+    logger.info(
+        "Re-rendered project=%s trim=[%.2fs..%.2fs] lead_in=%db samples=%d click_stop=%s quant=%s",
+        project_id,
+        eff_trim_start / float(sr),
+        eff_trim_end / float(sr),
+        lead_in_plan.total_lead_in_bars,
+        int(rendered["total_target_samples"]),
+        rendered["click_stop_sample"],
+        rendered["quant_mode"],
+    )
+    return project
+
+
+def rerender_trim_and_lead_in(
+    project_id: str,
+    trim_settings: TrimSettings,
+    click_settings: Optional[ClickSettings] = None,
+    base_dir: Path = WORKSPACE_PROJECTS_DIR,
+) -> ProjectMap:
+    """
+    Lightweight recalculation of head/tail trim, fade-out, lead-in, and click stop
+    directly from immutable raw_stems/ (never invokes neural stem separation).
+    Preserves user-edited TempoRegions, CueEvents, and mixer states.
+    """
+    project = load_project_map(project_id, base_dir=base_dir)
+    return rerender_regions_and_quantization(
+        project_id=project_id,
+        new_regions=project.regions,
+        click_settings=click_settings,
+        trim_settings=trim_settings,
+        base_dir=base_dir,
+    )
+
+
+def reseparate_project(
+    project_id: str,
+    engine: SeparationEngine,
+    base_dir: Path = WORKSPACE_PROJECTS_DIR,
+    progress_cb: Optional[ProgressCb] = None,
+    cancel_event: Optional[threading.Event] = None,
+) -> ProjectMap:
+    """
+    Atomically re-separate an existing project from its immutable source.* file while preserving
+    user-edited TempoRegions, CueEvents, Click/Regência settings, and mixer states.
+    On error or cancellation, cleans up staging and leaves the existing project untouched.
+    """
+    t_total = time.monotonic()
+    project = load_project_map(project_id, base_dir=base_dir)
+    pdir = get_project_dir(project_id, base_dir)
+    sr = project.sample_rate
+    source_path = _find_source_file(pdir, project)
+
+    # Disk safety check before creating staging copies
+    free_bytes = shutil.disk_usage(pdir).free
+    if free_bytes < MIN_FREE_DISK_BYTES:
+        raise RuntimeError(
+            f"Espaço livre insuficiente para re-separação segura ({free_bytes / (1024**3):.2f} GiB livres; mínimo 1,5 GiB)."
+        )
+
+    def emit(pct: float, stage: str, detail: str = "") -> None:
+        if progress_cb:
+            progress_cb(pct, stage, detail)
+
+    staging_root = pdir / "staging" / f"resep_{uuid.uuid4().hex[:8]}"
+    staging_raw = staging_root / "raw_stems"
+    staging_tracks = staging_root / "tracks"
+    staging_raw.mkdir(parents=True, exist_ok=True)
+    staging_tracks.mkdir(parents=True, exist_ok=True)
+
+    try:
+        emit(5.0, "Preparando re-separação", f"Decodificando {source_path.name} em {sr} Hz...")
+        full_audio, sr = load_audio_stereo(source_path, sr=sr)
+        target_len = int(full_audio.shape[1])
+
+        canon_wav = staging_root / "canonical_44k1_f32.wav"
+        save_audio_wav(canon_wav, full_audio, sr=sr, bit_depth=32, peak_limit=False)
+
+        def sep_cb(frac: float, _sub: str, msg: str) -> None:
+            emit(8.0 + frac * 68.0, f"Re-separando stems ({engine.value})", msg)
+
+        sep_res = separate_stems_with_result(
+            canonical_wav_path=canon_wav,
+            target_samples=target_len,
+            sr=sr,
+            engine=engine,
+            progress_cb=sep_cb,
+            cancel_event=cancel_event,
+        )
+
+        if cancel_event is not None and cancel_event.is_set():
+            raise SeparationCancelledError("Re-separação cancelada pelo usuário.")
+
+        emit(80.0, "Salvando novos stems intermediários", "Gravando float 32-bit sem clipping...")
+        for key, arr in sep_res.stems.items():
+            save_audio_wav(staging_raw / f"{key}.wav", arr, sr=sr, bit_depth=32, peak_limit=False)
+
+        emit(88.0, "Aplicando mapa de regiões preservado", "Re-alinhando stems e mantendo cues editados...")
+        duration_orig = target_len / float(sr)
+        existing_raw_bpms = [pt.raw_bpm for pt in project.bpm_curve]
+        sorted_regs = sorted(project.regions, key=lambda r: r.start_bar)
+        lead_in_plan = plan_lead_in(
+            click_settings=project.config.click,
+            regencia_settings=project.config.regencia,
+            first_reg=sorted_regs[0] if sorted_regs else None,
+            sr=sr,
+            measure_tts_fn=measure_cue_phrase_duration,
+        )
+        tempo_res = build_quantized_grid_from_regions(
+            regions=sorted_regs,
+            beats_orig=project.beat_times_orig,
+            bar_raw_bpms=existing_raw_bpms,
+            duration_orig=duration_orig,
+            sr=sr,
+            count_in_bars=lead_in_plan.total_lead_in_bars,
+        )
+        first_beat_sample = int(round(tempo_res.first_beat_orig_sec * sr))
+        eff_trim_start, eff_trim_end = resolve_effective_trim(
+            analysis=project.trim_analysis,
+            settings=project.config.trim,
+            source_num_samples=target_len,
+            first_beat_orig_sample=first_beat_sample,
+        )
+        updated_cues = recompute_all_cue_times(project.cues, tempo_res.regions, lead_in_plan.lead_in_samples / float(sr))
+        rendered = _render_tracks_to_dir(
+            tracks_dir=staging_tracks,
+            raw_stems=sep_res.stems,
+            tempo_res=tempo_res,
+            cues=updated_cues,
+            click_settings=project.config.click,
+            regencia_settings=project.config.regencia,
+            sr=sr,
+            preserve_from=project.tracks,
+            lead_in_plan=lead_in_plan,
+            trim_start_sample=eff_trim_start,
+            trim_end_sample=eff_trim_end,
+            source_num_samples=target_len,
+            trim_settings=project.config.trim,
+            atomic_swap=False,
+        )
+
+        if cancel_event is not None and cancel_event.is_set():
+            raise SeparationCancelledError("Re-separação cancelada pelo usuário.")
+
+        emit(96.0, "Confirmando troca atômica", "Atualizando faixas do projeto...")
+        _swap_dir_atomic(staging_raw, pdir / "raw_stems")
+        _swap_dir_atomic(staging_tracks, pdir / "tracks")
+
+        project.source_relpath = source_path.name
+        project.source_num_samples = target_len
+        project.config.separation_engine = engine
+        project.separation_engine_used = sep_res.engine_used
+        project.processing_telemetry = ProcessingTelemetry(
+            backend_id=sep_res.backend_id,
+            models_used=sep_res.models_used,
+            device=sep_res.device,
+            residual_policy=sep_res.residual_policy,
+            harmonic_bed_snr_db=sep_res.harmonic_bed_snr_db,
+            alignment_lag_samples=sep_res.alignment_lag_samples,
+            stage_timings_sec={
+                "separate_sec": sep_res.separate_sec,
+                "total_sec": round(time.monotonic() - t_total, 2),
+            },
+            warnings=[],
+        )
+        _apply_render_metadata(project, tempo_res, updated_cues, rendered, eff_trim_start, eff_trim_end, sr)
+        save_project_map(project, base_dir=base_dir)
+        emit(100.0, "Concluído", f"Stems atualizados com {sep_res.engine_used} (regiões e cues preservados).")
+        return project
+    finally:
+        if staging_root.exists():
+            shutil.rmtree(staging_root, ignore_errors=True)
+        staging_parent = pdir / "staging"
+        if staging_parent.exists() and not any(staging_parent.iterdir()):
+            staging_parent.rmdir()
+
+
+def reanalyze_project_from_raw_stems(
+    project_id: str,
+    base_dir: Path = WORKSPACE_PROJECTS_DIR,
+    progress_cb: Optional[ProgressCb] = None,
+) -> ProjectMap:
+    """
+    Fast re-analysis of tempo regions, quantization/bypass, structure/cues, Click, and Regência
+    reusing already-separated raw_stems/ (skips neural separation).
+    """
+    project = load_project_map(project_id, base_dir=base_dir)
+    pdir = get_project_dir(project_id, base_dir)
+    raw_stems_dir = pdir / "raw_stems"
+    tracks_dir = pdir / "tracks"
+    sr = project.sample_rate
+
+    def emit(pct: float, stage: str, detail: str = "") -> None:
+        if progress_cb:
+            progress_cb(pct, stage, detail)
+
+    source_path = _find_source_file(pdir, project)
+    full_audio, sr = load_audio_stereo(source_path, sr=sr)
+
+    raw_stems: Dict[str, np.ndarray] = {}
+    for key in STEM_ORDER:
+        p = raw_stems_dir / f"{key}.wav"
+        if p.exists():
+            arr, _ = load_audio_stereo(p, sr=sr)
+            raw_stems[key] = arr
+
+    if not raw_stems:
+        raise FileNotFoundError(f"Stems originais não encontrados em '{raw_stems_dir}'.")
+
+    if project.config.regencia.voice in UNSUPPORTED_EDGE_VOICES:
+        project.config.regencia.voice = "pt-BR-AntonioNeural"
+
+    source_num_samples = int(full_audio.shape[1])
+    if project.config.trim.mode == "auto" or project.trim_analysis is None:
+        project.trim_analysis = detect_conservative_trim_bounds(full_audio, sr=sr)
+    if not project.source_peaks_db:
+        project.source_peaks_db = compute_source_peaks_db(full_audio, num_bins=800, floor_db=-72.0)
+
+    init_trim_start, init_trim_end = resolve_effective_trim(
+        analysis=project.trim_analysis,
+        settings=project.config.trim,
+        source_num_samples=source_num_samples,
+    )
+
+    emit(15.0, "Reanalisando regiões e andamento", "Executando detector multi-lag harmônico...")
+    tempo_res = analyze_tempo_regions(
+        stems=raw_stems,
+        full_audio=full_audio,
+        sr=sr,
+        count_in_bars=project.config.click.count_in_bars,
+        tempo_change_sensitivity=project.config.tempo_change_sensitivity,
+        force_single_bpm=project.config.force_single_bpm,
+        analysis_window_samples=(init_trim_start, init_trim_end),
+    )
+
+    first_beat_sample = int(round(tempo_res.first_beat_orig_sec * sr))
+    eff_trim_start, eff_trim_end = resolve_effective_trim(
+        analysis=project.trim_analysis,
+        settings=project.config.trim,
+        source_num_samples=source_num_samples,
+        first_beat_orig_sample=first_beat_sample,
+    )
+    lead_in_plan = plan_lead_in(
+        click_settings=project.config.click,
+        regencia_settings=project.config.regencia,
+        first_reg=tempo_res.regions[0] if tempo_res.regions else None,
+        sr=sr,
+        measure_tts_fn=measure_cue_phrase_duration,
+    )
+    if lead_in_plan.total_lead_in_bars != project.config.click.count_in_bars:
+        existing_raw_bpms = [pt.raw_bpm for pt in tempo_res.bpm_curve]
+        tempo_res = build_quantized_grid_from_regions(
+            regions=tempo_res.regions,
+            beats_orig=tempo_res.beat_times_orig,
+            bar_raw_bpms=existing_raw_bpms,
+            duration_orig=source_num_samples / float(sr),
+            sr=sr,
+            count_in_bars=lead_in_plan.total_lead_in_bars,
+        )
+
+    total_preview_samples = _compute_total_target_samples(
+        tempo_res=tempo_res,
+        lead_in_samples=lead_in_plan.lead_in_samples,
+        trim_end_sample=eff_trim_end,
+        source_num_samples=source_num_samples,
+        trim_enabled=project.config.trim.enabled,
+        sr=sr,
+    )
+
+    emit(50.0, "Alinhando stems", "Verificando bypass zero-warp / RubberBand R3...")
+    quantized_preview, _ = quantize_stems(
+        raw_stems,
+        tempo_res,
+        sr=sr,
+        return_report=True,
+        lead_in_samples=lead_in_plan.lead_in_samples,
+        trim_start_sample=eff_trim_start,
+        trim_end_sample=eff_trim_end,
+        total_target_samples=total_preview_samples,
+        tail_fade_out_ms=project.config.trim.tail_fade_out_ms if project.config.trim.enabled else 0,
+        source_num_samples=source_num_samples,
+    )
+
+    emit(72.0, "Reanalisando estrutura e cues", "Detectando seções, entradas, solos, viradas e pausas...")
+    cues = analyze_structure_and_cues(
+        quantized_stems=quantized_preview,
+        regions=tempo_res.regions,
+        bar_start_times_quant=tempo_res.bar_start_times_quant,
+        count_in_duration_sec=lead_in_plan.lead_in_samples / float(sr),
+        total_duration_quant=total_preview_samples / float(sr),
+        sr=sr,
+        regencia_settings=project.config.regencia,
+    )
+
+    emit(85.0, "Gerando Click e Regência PT-BR", "Sintetizando metrônomo e guia falada neural...")
+    rendered = _render_tracks_to_dir(
+        tracks_dir=tracks_dir,
+        raw_stems=raw_stems,
+        tempo_res=tempo_res,
+        cues=cues,
+        click_settings=project.config.click,
+        regencia_settings=project.config.regencia,
+        sr=sr,
+        preserve_from=project.tracks,
+        lead_in_plan=lead_in_plan,
+        trim_start_sample=eff_trim_start,
+        trim_end_sample=eff_trim_end,
+        source_num_samples=source_num_samples,
+        trim_settings=project.config.trim,
+        atomic_swap=True,
+    )
+
+    project.source_relpath = source_path.name
+    project.source_num_samples = source_num_samples
+    project.beat_times_orig = tempo_res.beat_times_orig
+    _apply_render_metadata(project, tempo_res, cues, rendered, eff_trim_start, eff_trim_end, sr)
 
     save_project_map(project, base_dir=base_dir)
+    emit(100.0, "Concluído", "Projeto reanalisado com sucesso!")
     return project
 
 
@@ -345,14 +1168,36 @@ def rerender_guides_only(
     regencia_settings: Optional[RegenciaSettings] = None,
     base_dir: Path = WORKSPACE_PROJECTS_DIR,
 ) -> ProjectMap:
-    """Fast re-render of Click and/or Regência tracks (takes < 1s when cues are cached)."""
+    """
+    Fast re-render of Click and/or Regência tracks. Automatically escalates to full atomic
+    8-track re-alignment whenever lead_in_bars/samples or Track Name announcement geometry changes.
+    """
     project = load_project_map(project_id, base_dir=base_dir)
     pdir = get_project_dir(project_id, base_dir)
     tracks_dir = pdir / "tracks"
     sr = project.sample_rate
 
-    # If count_in_bars changed, we must re-align stems too!
-    if click_settings is not None and click_settings.count_in_bars != project.count_in_bars:
+    eff_click = click_settings if click_settings is not None else project.config.click
+    eff_reg = regencia_settings if regencia_settings is not None else project.config.regencia
+
+    new_plan = plan_lead_in(
+        click_settings=eff_click,
+        regencia_settings=eff_reg,
+        first_reg=project.regions[0] if project.regions else None,
+        sr=sr,
+        measure_tts_fn=measure_cue_phrase_duration,
+    )
+    prev_lead_in_bars = project.lead_in_bars if project.lead_in_bars > 0 else project.count_in_bars
+    prev_lead_in_samples = int(round(project.count_in_duration_sec * sr))
+    needs_full_realign = (
+        new_plan.total_lead_in_bars != prev_lead_in_bars
+        or abs(new_plan.lead_in_samples - prev_lead_in_samples) > 1
+        or (click_settings is not None and click_settings.stop_before_tail != project.config.click.stop_before_tail)
+        or (click_settings is not None and click_settings.manual_stop_bar != project.config.click.manual_stop_bar)
+        or (click_settings is not None and click_settings.manual_stop_beat != project.config.click.manual_stop_beat)
+    )
+
+    if needs_full_realign:
         if cues is not None:
             project.cues = cues
             save_project_map(project, base_dir=base_dir)
@@ -364,31 +1209,54 @@ def rerender_guides_only(
             base_dir=base_dir,
         )
 
-    if click_settings is not None:
-        project.config.click = click_settings
-    if regencia_settings is not None:
-        project.config.regencia = regencia_settings
+    project.config.click = eff_click
+    project.config.regencia = eff_reg
     if cues is not None:
-        project.cues = recompute_all_cue_times(cues, project.regions, project.count_in_duration_sec)
+        project.cues = recompute_all_cue_times(cues, project.regions, new_plan.lead_in_samples / float(sr))
+
+    total_target_samples = (
+        int(project.total_num_samples)
+        if project.total_num_samples > 0
+        else max(1, int(round(project.total_duration_sec * sr)))
+    )
+    click_stop_sample = project.click_stop_sample
 
     click_audio = generate_click_track(
         regions=project.regions,
-        total_duration_sec=project.total_duration_sec,
-        count_in_bars=project.count_in_bars,
+        total_duration_sec=total_target_samples / float(sr),
+        count_in_bars=new_plan.total_lead_in_bars,
         sr=sr,
         settings=project.config.click,
+        total_target_samples=total_target_samples,
+        click_stop_sample=click_stop_sample,
     )
     regencia_audio = generate_regencia_track(
         cues=project.cues,
         regions=project.regions,
-        total_duration_sec=project.total_duration_sec,
-        count_in_bars=project.count_in_bars,
+        total_duration_sec=total_target_samples / float(sr),
+        count_in_bars=new_plan.total_lead_in_bars,
         sr=sr,
         settings=project.config.regencia,
+        total_target_samples=total_target_samples,
+        lead_in_plan=new_plan,
     )
 
-    save_audio_wav(tracks_dir / "click.wav", click_audio, sr=sr, bit_depth=24)
-    save_audio_wav(tracks_dir / "regencia.wav", regencia_audio, sr=sr, bit_depth=24)
+    click_audio = pad_or_trim(click_audio, total_target_samples)
+    regencia_audio = pad_or_trim(regencia_audio, total_target_samples)
+    _assert_sample_parity({"click": click_audio, "regencia": regencia_audio}, total_target_samples)
+
+    # Atomic replacement of click.wav and regencia.wav via sibling temp files
+    tmp_click = tracks_dir / f".click_{uuid.uuid4().hex[:6]}.wav"
+    tmp_reg = tracks_dir / f".regencia_{uuid.uuid4().hex[:6]}.wav"
+    try:
+        save_audio_wav(tmp_click, click_audio, sr=sr, bit_depth=24, peak_limit=True)
+        save_audio_wav(tmp_reg, regencia_audio, sr=sr, bit_depth=24, peak_limit=True)
+        os.replace(tmp_click, tracks_dir / "click.wav")
+        os.replace(tmp_reg, tracks_dir / "regencia.wav")
+    finally:
+        for p in (tmp_click, tmp_reg):
+            if p.exists():
+                p.unlink(missing_ok=True)
 
     for tr in project.tracks:
         if tr.id == "click":
@@ -396,5 +1264,24 @@ def rerender_guides_only(
         elif tr.id == "regencia":
             tr.peaks = compute_waveform_peaks(regencia_audio, num_points=900)
 
+    project.announcement_bars = new_plan.announcement_bars
+    project.reused_announcement_bars = new_plan.reused_bars
+    project.extra_announcement_bars = new_plan.extra_announcement_bars
+    project.lead_in_bars = new_plan.total_lead_in_bars
+    project.announcement_duration_sec = new_plan.announcement_sec
+    if project.processing_telemetry is not None:
+        project.processing_telemetry.announcement_engine = new_plan.announcement_engine
+        project.processing_telemetry.announcement_duration_sec = new_plan.announcement_sec
+        project.processing_telemetry.announcement_bars = new_plan.announcement_bars
+        for w in new_plan.warnings:
+            if w not in project.processing_telemetry.warnings:
+                project.processing_telemetry.warnings.append(w)
+
     save_project_map(project, base_dir=base_dir)
+    logger.info(
+        "Updated guides only: project=%s samples=%d announce_active=%s",
+        project_id,
+        total_target_samples,
+        new_plan.announcement_active,
+    )
     return project

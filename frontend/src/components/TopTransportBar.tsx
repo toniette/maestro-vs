@@ -5,6 +5,7 @@ import {
   Pause,
   Play,
   Radio,
+  RefreshCw,
   Repeat,
   Square,
   Volume2,
@@ -17,6 +18,7 @@ interface TopTransportBarProps {
   activeProject: ProjectMap | null;
   onSelectProject: (id: string) => void;
   onOpenImport: () => void;
+  onOpenReseparate: () => void;
   onOpenExportTab: () => void;
   isPlaying: boolean;
   isLoadingAudio: boolean;
@@ -44,6 +46,7 @@ export const TopTransportBar: React.FC<TopTransportBarProps> = ({
   activeProject,
   onSelectProject,
   onOpenImport,
+  onOpenReseparate,
   onOpenExportTab,
   isPlaying,
   isLoadingAudio,
@@ -59,7 +62,7 @@ export const TopTransportBar: React.FC<TopTransportBarProps> = ({
   onMasterVolumeChange,
 }) => {
   const barStr = currentBarBeat.isCountIn
-    ? `PRE`
+    ? String(currentBarBeat.bar) // e.g., -2, -1
     : String(currentBarBeat.bar).padStart(3, "0");
 
   return (
@@ -151,7 +154,11 @@ export const TopTransportBar: React.FC<TopTransportBarProps> = ({
             <div className="lcd-cell">
               <span className="lcd-label">Região BPM</span>
               <span className="lcd-value emerald">
-                {activeRegion ? activeRegion.target_bpm.toFixed(0) : activeProject.average_bpm.toFixed(0)}
+                {activeRegion
+                  ? Number.isInteger(activeRegion.target_bpm)
+                    ? activeRegion.target_bpm.toFixed(0)
+                    : activeRegion.target_bpm.toFixed(2).replace(/\.?0+$/, "")
+                  : activeProject.average_bpm.toFixed(1)}
               </span>
             </div>
             <div className="lcd-divider" />
@@ -190,6 +197,15 @@ export const TopTransportBar: React.FC<TopTransportBarProps> = ({
                 onChange={(e) => onMasterVolumeChange(parseFloat(e.target.value))}
               />
             </div>
+            <button
+              id="btn-reseparate-header"
+              className="btn btn-secondary btn-sm"
+              onClick={onOpenReseparate}
+              title={`Stems atuais: ${activeProject.separation_engine_used}. Re-separar preservando regiões e cues.`}
+            >
+              <RefreshCw size={13} />
+              Re-separar ({activeProject.separation_engine_used})
+            </button>
             <button
               id="btn-export-header"
               className="btn btn-primary btn-sm"

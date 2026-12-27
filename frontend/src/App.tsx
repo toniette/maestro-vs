@@ -1,17 +1,21 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Download, Layers, Mic } from "lucide-react";
 import {
+  cancelJob,
   createDemoProject,
   exportMultitrack,
+  fetchActiveJobs,
   fetchHealth,
   fetchJob,
   fetchProject,
   fetchProjects,
   initApiBase,
   previewVoiceCue,
+  reseparateProject,
   updateClick,
   updateCues,
   updateRegions,
+  updateTrim,
   uploadSongProject,
 } from "./api";
 import { MultitrackAudioEngine } from "./audio/MultitrackAudioEngine";
@@ -32,9 +36,19 @@ import type {
   ProcessingConfig,
   ProjectMap,
   RegenciaSettings,
+  SeparationEngine,
   TempoRegion,
   TrackMixState,
+  TrimSettings,
 } from "./types";
+
+const DEFAULT_TRIM_OFF: TrimSettings = {
+  enabled: false,
+  mode: "auto",
+  start_sample: 0,
+  end_sample: null,
+  tail_fade_out_ms: 0,
+};
 
 type InspectorTab = "regions" | "cues" | "export";
 
@@ -59,6 +73,10 @@ export const App: React.FC = () => {
 
   // Active processing job
   const [activeJob, setActiveJob] = useState<JobProgress | null>(null);
+  const [activeJobIsReseparation, setActiveJobIsReseparation] = useState(false);
+  const [showReseparateModal, setShowReseparateModal] = useState(false);
+  const [resepEngine, setResepEngine] = useState<SeparationEngine>("bs_roformer_cascade");
+  const pollFailuresRef = useRef(0);
 
   // Playback & Mixer state
   const engineRef = useRef<MultitrackAudioEngine | null>(null);
@@ -81,10 +99,14 @@ export const App: React.FC = () => {
   const [draftRegencia, setDraftRegencia] = useState<RegenciaSettings | null>(null);
   const [cuesDirty, setCuesDirty] = useState(false);
   const [draftClick, setDraftClick] = useState<ClickSettings | null>(null);
+  const [clickDirty, setClickDirty] = useState(false);
+  const [draftTrim, setDraftTrim] = useState<TrimSettings>(DEFAULT_TRIM_OFF);
+  const [trimDirty, setTrimDirty] = useState(false);
 
   const [isSavingRegions, setIsSavingRegions] = useState(false);
   const [isSavingCues, setIsSavingCues] = useState(false);
   const [isSavingClick, setIsSavingClick] = useState(false);
+  const [isSavingTrim, setIsSavingTrim] = useState(false);
   const [isExporting, setIsExporting] = useState(false);
   const [lastExport, setLastExport] = useState<ExportResponse | null>(null);
   const [toast, setToast] = useState<{ msg: string; error?: boolean } | null>(null);
@@ -108,43 +130,76 @@ export const App: React.FC = () => {
     };
   }, []);
 
-  const openProjectIntoStudio = useCallback(async (proj: ProjectMap, cacheBust = Date.now()) => {
-    setActiveProject(proj);
-    setDraftRegions(proj.regions);
-    setRegionsDirty(false);
-    setDraftCues(proj.cues);
-    setDraftRegencia(proj.config.regencia);
-    setCuesDirty(false);
-    setDraftClick(proj.config.click);
-    setSelectedRegionId(proj.regions[0]?.id ?? null);
-    setSelectedCueId(proj.cues[0]?.id ?? null);
-    setLastExport(null);
+  const openProjectIntoStudio = useCallback(
+    async (proj: ProjectMap, cacheBust = Date.now(), preserveMix = false) => {
+      setActiveProject(proj);
+      setDraftRegions(proj.regions);
+      setRegionsDirty(false);
+      setDraftCues(proj.cues);
+      setDraftRegencia(proj.config.regencia);
+      setCuesDirty(false);
+      setDraftClick(proj.config.click);
+      setClickDirty(false);
+      setDraftTrim(proj.config.trim ?? DEFAULT_TRIM_OFF);
+      setTrimDirty(false);
+      setSelectedRegionId(proj.regions[0]?.id ?? null);
+      setSelectedCueId(proj.cues[0]?.id ?? null);
+      setLastExport(null);
 
-    const initialMix = defaultMixStates(proj);
-    setMixStates(initialMix);
-
-    if (engineRef.current) {
-      setIsLoadingAudio(true);
-      try {
-        await engineRef.current.loadProjectTracks(proj.project_id, proj.tracks, initialMix, cacheBust);
-      } catch (err) {
-        console.error(err);
-      } finally {
-        setIsLoadingAudio(false);
+      let targetMix = defaultMixStates(proj);
+      if (preserveMix) {
+        setMixStates((prev) => {
+          const merged = { ...defaultMixStates(proj) };
+          for (const tr of proj.tracks) {
+            if (prev[tr.id]) merged[tr.id] = prev[tr.id];
+          }
+          targetMix = merged;
+          return merged;
+        });
+      } else {
+        setMixStates(targetMix);
       }
-    }
-  }, []);
 
-  // Boot: discover API base, health, and saved projects
+      if (engineRef.current) {
+        setIsLoadingAudio(true);
+        try {
+          await engineRef.current.loadProjectTracks(proj.project_id, proj.tracks, targetMix, cacheBust);
+        } catch (err) {
+          console.error(err);
+        } finally {
+          setIsLoadingAudio(false);
+        }
+      }
+    },
+    []
+  );
+
+  // Boot: discover API base, health, saved projects, and resume any active job after reload
   useEffect(() => {
     let alive = true;
     (async () => {
       await initApiBase();
       try {
-        const [h, projs] = await Promise.all([fetchHealth(), fetchProjects()]);
+        const [h, projs, jobs] = await Promise.all([
+          fetchHealth(),
+          fetchProjects(),
+          fetchActiveJobs().catch(() => [] as JobProgress[]),
+        ]);
         if (!alive) return;
         setHealth(h);
         setProjects(projs);
+        if (h.audio_separator_available) {
+          setResepEngine("bs_roformer_cascade");
+        } else if (h.demucs_available) {
+          setResepEngine("htdemucs_6s");
+        } else {
+          setResepEngine("fast_dsp");
+        }
+        const runningJob = jobs.find((j) => j.status === "queued" || j.status === "running");
+        if (runningJob) {
+          setActiveJob(runningJob);
+          setActiveJobIsReseparation(projs.some((p) => p.project_id === runningJob.project_id));
+        }
         if (projs.length > 0) {
           await openProjectIntoStudio(projs[0]);
         }
@@ -157,12 +212,21 @@ export const App: React.FC = () => {
     };
   }, [openProjectIntoStudio]);
 
-  // Poll active background processing job
+  // Poll active background processing job (with consecutive failure cap)
   useEffect(() => {
-    if (!activeJob || activeJob.status === "completed" || activeJob.status === "failed") return;
+    if (
+      !activeJob ||
+      activeJob.status === "completed" ||
+      activeJob.status === "failed" ||
+      activeJob.status === "cancelled"
+    ) {
+      return;
+    }
+    pollFailuresRef.current = 0;
     const timer = window.setInterval(async () => {
       try {
         const updated = await fetchJob(activeJob.job_id);
+        pollFailuresRef.current = 0;
         setActiveJob(updated);
         if (updated.status === "completed") {
           window.clearInterval(timer);
@@ -173,26 +237,54 @@ export const App: React.FC = () => {
           setProjects(allProjs);
           setActiveJob(null);
           setShowImportModal(false);
-          await openProjectIntoStudio(proj, Date.now());
-          showToast(`VS "${proj.title}" gerado com sucesso!`);
-        } else if (updated.status === "failed") {
+          const wasResep = activeJobIsReseparation;
+          setActiveJobIsReseparation(false);
+          await openProjectIntoStudio(proj, Date.now(), wasResep);
+          showToast(
+            wasResep
+              ? `Stems re-separados com ${proj.separation_engine_used} (regiões e cues preservados)!`
+              : `VS "${proj.title}" gerado com sucesso!`
+          );
+        } else if (updated.status === "failed" || updated.status === "cancelled") {
           window.clearInterval(timer);
         }
-      } catch {
-        // ignore transient poll hiccup
+      } catch (err) {
+        pollFailuresRef.current += 1;
+        if (pollFailuresRef.current >= 5) {
+          window.clearInterval(timer);
+          setActiveJob((cur) =>
+            cur
+              ? {
+                  ...cur,
+                  status: "failed",
+                  stage: "Conexão perdida com o motor Python",
+                  error:
+                    err instanceof Error
+                      ? err.message
+                      : "O servidor pode ter sido reiniciado durante o processamento.",
+                  cancellable: false,
+                }
+              : null
+          );
+        }
       }
     }, 650);
     return () => window.clearInterval(timer);
-  }, [activeJob, openProjectIntoStudio, showToast]);
+  }, [activeJob, activeJobIsReseparation, openProjectIntoStudio, showToast]);
 
   // Compute current bar, beat, and active region from currentTime
   const currentBarBeat = useMemo(() => {
     if (!activeProject) return { bar: 1, beat: 1, isCountIn: false };
     if (currentTime < activeProject.count_in_duration_sec - 0.01) {
       const firstReg = activeProject.regions[0];
-      const beatDur = 60 / (firstReg?.target_bpm ?? 120);
-      const beat = Math.floor(currentTime / beatDur) + 1;
-      return { bar: 0, beat: Math.max(1, beat), isCountIn: true };
+      const beatsPerBar = firstReg?.time_signature_num ?? 4;
+      const leadInBars = Math.max(1, activeProject.lead_in_bars ?? activeProject.count_in_bars);
+      const barDur = activeProject.count_in_duration_sec / leadInBars;
+      const beatDur = barDur / beatsPerBar;
+      const absBeat = Math.max(0, Math.floor(currentTime / Math.max(1e-4, beatDur)));
+      const barOffset = Math.min(leadInBars - 1, Math.floor(absBeat / beatsPerBar));
+      const beat = (absBeat % beatsPerBar) + 1;
+      return { bar: barOffset - leadInBars, beat, isCountIn: true };
     }
     for (const reg of activeProject.regions) {
       if (currentTime >= reg.start_time_quant - 0.01 && currentTime < reg.end_time_quant) {
@@ -301,13 +393,18 @@ export const App: React.FC = () => {
   const handleUploadFile = async (file: File, title: string, config: ProcessingConfig) => {
     try {
       const { job_id, project_id } = await uploadSongProject(file, title, config);
+      setActiveJobIsReseparation(false);
       setActiveJob({
         job_id,
         project_id,
         status: "running",
         stage: "Enviando música...",
+        sub_stage: "starting",
         progress: 4,
         detail: file.name,
+        device: config.separation_engine === "fast_dsp" ? "cpu" : health?.device ?? "cpu",
+        cancellable: true,
+        started_at: new Date().toISOString(),
       });
     } catch (err) {
       showToast(err instanceof Error ? err.message : "Erro ao enviar música", true);
@@ -317,16 +414,58 @@ export const App: React.FC = () => {
   const handleCreateDemo = async (title: string, config: ProcessingConfig) => {
     try {
       const { job_id, project_id } = await createDemoProject(title, config);
+      setActiveJobIsReseparation(false);
       setActiveJob({
         job_id,
         project_id,
         status: "running",
         stage: "Sintetizando música demo Multi-BPM...",
+        sub_stage: "starting",
         progress: 6,
         detail: title,
+        device: "cpu",
+        cancellable: true,
+        started_at: new Date().toISOString(),
       });
     } catch (err) {
       showToast(err instanceof Error ? err.message : "Erro ao gerar demo", true);
+    }
+  };
+
+  const handleStartReseparate = async () => {
+    if (!activeProject) return;
+    if (regionsDirty || cuesDirty || trimDirty || clickDirty) {
+      showToast("Salve suas alterações pendentes antes de re-separar os stems.", true);
+      return;
+    }
+    try {
+      const { job_id, project_id } = await reseparateProject(activeProject.project_id, resepEngine);
+      setShowReseparateModal(false);
+      setActiveJobIsReseparation(true);
+      setActiveJob({
+        job_id,
+        project_id,
+        status: "queued",
+        stage: `Re-separação (${resepEngine}) na fila...`,
+        sub_stage: "queued",
+        progress: 3,
+        detail: activeProject.title,
+        device: resepEngine === "fast_dsp" ? "cpu" : health?.device ?? "cpu",
+        cancellable: true,
+        started_at: new Date().toISOString(),
+      });
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "Erro ao iniciar re-separação", true);
+    }
+  };
+
+  const handleCancelActiveJob = async () => {
+    if (!activeJob) return;
+    try {
+      const updated = await cancelJob(activeJob.job_id);
+      setActiveJob(updated);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "Erro ao cancelar job", true);
     }
   };
 
@@ -340,7 +479,7 @@ export const App: React.FC = () => {
         draftClick ?? undefined,
         draftRegencia ?? undefined
       );
-      await openProjectIntoStudio(updated, Date.now());
+      await openProjectIntoStudio(updated, Date.now(), true);
       showToast("Stems re-quantizados e sincronizados ao novo mapa de regiões!");
     } catch (err) {
       showToast(err instanceof Error ? err.message : "Erro ao re-quantizar regiões", true);
@@ -353,16 +492,29 @@ export const App: React.FC = () => {
     if (!activeProject) return;
     setIsSavingCues(true);
     try {
+      const prevDur = activeProject.total_duration_sec;
+      const prevLead = activeProject.count_in_duration_sec;
       const updated = await updateCues(
         activeProject.project_id,
         draftCues,
         draftRegencia ?? undefined
       );
-      setActiveProject(updated);
-      setDraftCues(updated.cues);
-      setCuesDirty(false);
-      await engineRef.current?.reloadSingleTrack(updated.project_id, "regencia", Date.now());
-      showToast("Faixa de Regência atualizada em PT-BR!");
+      const geometryChanged =
+        Math.abs(updated.total_duration_sec - prevDur) > 0.001 ||
+        Math.abs(updated.count_in_duration_sec - prevLead) > 0.001 ||
+        (updated.lead_in_bars ?? updated.count_in_bars) !==
+          (activeProject.lead_in_bars ?? activeProject.count_in_bars);
+      if (geometryChanged) {
+        await openProjectIntoStudio(updated, Date.now(), true);
+        showToast("Regência e pré-roll atualizados (todas as faixas re-alinhadas)!");
+      } else {
+        setActiveProject(updated);
+        setDraftCues(updated.cues);
+        setDraftRegencia(updated.config.regencia);
+        setCuesDirty(false);
+        await engineRef.current?.reloadSingleTrack(updated.project_id, "regencia", Date.now());
+        showToast("Faixa de Regência atualizada em PT-BR!");
+      }
     } catch (err) {
       showToast(err instanceof Error ? err.message : "Erro ao atualizar regência", true);
     } finally {
@@ -374,12 +526,20 @@ export const App: React.FC = () => {
     if (!activeProject || !draftClick) return;
     setIsSavingClick(true);
     try {
-      const countInChanged = draftClick.count_in_bars !== activeProject.count_in_bars;
+      const prevDur = activeProject.total_duration_sec;
+      const prevLead = activeProject.count_in_duration_sec;
       const updated = await updateClick(activeProject.project_id, draftClick);
-      if (countInChanged) {
-        await openProjectIntoStudio(updated, Date.now());
+      const geometryChanged =
+        Math.abs(updated.total_duration_sec - prevDur) > 0.001 ||
+        Math.abs(updated.count_in_duration_sec - prevLead) > 0.001 ||
+        (updated.lead_in_bars ?? updated.count_in_bars) !==
+          (activeProject.lead_in_bars ?? activeProject.count_in_bars);
+      if (geometryChanged) {
+        await openProjectIntoStudio(updated, Date.now(), true);
       } else {
         setActiveProject(updated);
+        setDraftClick(updated.config.click);
+        setClickDirty(false);
         await engineRef.current?.reloadSingleTrack(updated.project_id, "click", Date.now());
       }
       showToast("Faixa de Click atualizada!");
@@ -387,6 +547,23 @@ export const App: React.FC = () => {
       showToast(err instanceof Error ? err.message : "Erro ao atualizar click", true);
     } finally {
       setIsSavingClick(false);
+    }
+  };
+
+  const handleApplyTrim = async () => {
+    if (!activeProject) return;
+    setIsSavingTrim(true);
+    try {
+      if (clickDirty && draftClick) {
+        await updateClick(activeProject.project_id, draftClick);
+      }
+      const updated = await updateTrim(activeProject.project_id, draftTrim);
+      await openProjectIntoStudio(updated, Date.now(), true);
+      showToast("Corte de silêncio aplicado sem re-separar os stems!");
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "Erro ao aplicar corte de silêncio", true);
+    } finally {
+      setIsSavingTrim(false);
     }
   };
 
@@ -433,6 +610,7 @@ export const App: React.FC = () => {
           await openProjectIntoStudio(proj, Date.now());
         }}
         onOpenImport={() => setShowImportModal(true)}
+        onOpenReseparate={() => setShowReseparateModal(true)}
         onOpenExportTab={() => setInspectorTab("export")}
         isPlaying={isPlaying}
         isLoadingAudio={isLoadingAudio}
@@ -519,6 +697,7 @@ export const App: React.FC = () => {
                   selectedRegionId={selectedRegionId}
                   currentBar={Math.max(1, currentBarBeat.bar)}
                   totalBars={activeProject!.total_bars}
+                  telemetry={activeProject!.processing_telemetry}
                   dirty={regionsDirty}
                   isSaving={isSavingRegions}
                   onSelectRegion={setSelectedRegionId}
@@ -537,6 +716,10 @@ export const App: React.FC = () => {
                   currentBar={Math.max(1, currentBarBeat.bar)}
                   currentBeat={currentBarBeat.beat}
                   totalBars={activeProject!.total_bars}
+                  countInBarsConfig={activeProject!.config.click.count_in_bars}
+                  leadInBarsTotal={activeProject!.lead_in_bars ?? activeProject!.count_in_bars}
+                  reusedAnnouncementBars={activeProject!.reused_announcement_bars ?? 0}
+                  extraAnnouncementBars={activeProject!.extra_announcement_bars ?? 0}
                   regenciaSettings={draftRegencia}
                   voices={health?.voices ?? []}
                   dirty={cuesDirty}
@@ -560,12 +743,23 @@ export const App: React.FC = () => {
                 <ExportInspector
                   project={activeProject!}
                   clickSettings={draftClick}
+                  trimSettings={draftTrim}
+                  trimDirty={trimDirty}
+                  isSavingTrim={isSavingTrim}
                   mixStates={mixStates}
                   isSavingClick={isSavingClick}
                   isExporting={isExporting}
                   lastExport={lastExport}
-                  onChangeClickSettings={setDraftClick}
+                  onChangeClickSettings={(cs) => {
+                    setDraftClick(cs);
+                    setClickDirty(true);
+                  }}
+                  onChangeTrimSettings={(ts) => {
+                    setDraftTrim(ts);
+                    setTrimDirty(true);
+                  }}
                   onApplyClick={() => void handleApplyClick()}
+                  onApplyTrim={() => void handleApplyTrim()}
                   onExport={(req) => void handleExport(req)}
                 />
               )}
@@ -584,8 +778,65 @@ export const App: React.FC = () => {
         />
       )}
 
+      {showReseparateModal && activeProject && (
+        <div className="modal-backdrop">
+          <div className="processing-card">
+            <h2 style={{ fontSize: 16, fontWeight: 700 }}>Re-separar Stems</h2>
+            <p style={{ fontSize: 12.5, color: "var(--text-secondary)", lineHeight: 1.5 }}>
+              Re-separa <strong>{activeProject.title}</strong> a partir do áudio original preservando
+              todas as regiões de andamento, cues de regência, click e controles do mixer.
+            </p>
+            <div className="field">
+              <label>Novo Perfil de Separação</label>
+              <select
+                className="select"
+                value={resepEngine}
+                onChange={(e) => setResepEngine(e.target.value as SeparationEngine)}
+              >
+                <option value="bs_roformer_cascade" disabled={!health?.audio_separator_available}>
+                  Estúdio SOTA — 2 Estágios (BS-RoFormer)
+                </option>
+                <option value="bs_roformer_sw" disabled={!health?.audio_separator_available}>
+                  SOTA 6 Stems Rápido (BS-RoFormer-SW)
+                </option>
+                <option value="htdemucs_6s" disabled={!health?.demucs_available}>
+                  Legado (Demucs 6 Stems)
+                </option>
+                <option value="fast_dsp">Preview Rápido (DSP)</option>
+              </select>
+            </div>
+            {(regionsDirty || cuesDirty || trimDirty || clickDirty) && (
+              <p style={{ fontSize: 11.5, color: "#fbbf24" }}>
+                Atenção: salve alterações pendentes antes de re-separar os stems.
+              </p>
+            )}
+            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+              <button className="btn btn-secondary" onClick={() => setShowReseparateModal(false)}>
+                Cancelar
+              </button>
+              <button
+                id="btn-confirm-reseparate"
+                className="btn btn-primary"
+                onClick={() => void handleStartReseparate()}
+                disabled={regionsDirty || cuesDirty || trimDirty || clickDirty}
+              >
+                Iniciar Re-separação
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {activeJob && (
-        <ProcessingView job={activeJob} onDismissError={() => setActiveJob(null)} />
+        <ProcessingView
+          job={activeJob}
+          isReseparation={activeJobIsReseparation}
+          onCancel={() => void handleCancelActiveJob()}
+          onDismissError={() => {
+            setActiveJob(null);
+            setActiveJobIsReseparation(false);
+          }}
+        />
       )}
 
       {toast && (

@@ -1,12 +1,13 @@
 import React from "react";
 import { GitMerge, RefreshCw, Scissors } from "lucide-react";
-import type { TempoRegion } from "../types";
+import type { ProcessingTelemetry, TempoRegion } from "../types";
 
 interface RegionInspectorProps {
   regions: TempoRegion[];
   selectedRegionId: string | null;
   currentBar: number;
   totalBars: number;
+  telemetry?: ProcessingTelemetry | null;
   dirty: boolean;
   isSaving: boolean;
   onSelectRegion: (id: string) => void;
@@ -16,11 +17,16 @@ interface RegionInspectorProps {
 
 const COLORS = ["#d97706", "#0284c7", "#059669", "#dc2626", "#0d9488", "#ca8a04", "#ea580c"];
 
+function formatBpm(bpm: number): string {
+  return Number.isInteger(bpm) ? bpm.toFixed(0) : bpm.toFixed(2).replace(/\.?0+$/, "");
+}
+
 export const RegionInspector: React.FC<RegionInspectorProps> = ({
   regions,
   selectedRegionId,
   currentBar,
   totalBars,
+  telemetry,
   dirty,
   isSaving,
   onSelectRegion,
@@ -117,7 +123,7 @@ export const RegionInspector: React.FC<RegionInspectorProps> = ({
                   color: "#34d399",
                 }}
               >
-                {reg.target_bpm.toFixed(0)} BPM
+                {formatBpm(reg.target_bpm)} BPM
               </span>
             </div>
           ))}
@@ -200,9 +206,24 @@ export const RegionInspector: React.FC<RegionInspectorProps> = ({
       )}
 
       <div className="inspector-section">
+        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+          <span className={`status-pill ${telemetry?.quantization_mode === "bypass_identity" ? "ok" : "warn"}`}>
+            {telemetry?.quantization_mode === "bypass_identity"
+              ? "Original · Bypass zero-warp"
+              : telemetry?.quantization_mode === "librosa_fallback"
+                ? "Quantizado · Librosa"
+                : "Quantizado · RubberBand R3"}
+          </span>
+          {telemetry && (
+            <span style={{ fontFamily: "var(--font-mono)", fontSize: 10.5, color: "var(--text-muted)" }}>
+              drift {telemetry.max_timemap_drift_ms.toFixed(2)} ms
+            </span>
+          )}
+        </div>
         <p style={{ fontSize: 11.5, color: "var(--text-secondary)", lineHeight: 1.5 }}>
-          Cada região é quantizada com o motor <strong>RubberBand R3</strong> para manter o andamento
-          exato no grid sem alterar o pitch dos instrumentos.
+          Faixas estáveis com drift cumulativo &lt;= 4 ms usam <strong>bypass zero-warp</strong>{" "}
+          (preservando transientes originais). Quando o andamento é alterado ou varia entre regiões,
+          o <strong>RubberBand R3</strong> é aplicado mantendo o pitch original.
         </p>
         <button
           id="btn-apply-quantization"

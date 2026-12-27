@@ -10,5 +10,8 @@ edge-tts>=6.1.12
 pydub>=0.25.1
 pytest>=8.0.0
 httpx>=0.27.0
-# Optional heavy ML stem separation (installed in venv for full Demucs 6-stem quality):
-# torch (CPU or CUDA) + torchaudio + demucs
+# Optional heavy ML stem separation (installed in venv for SOTA BS-RoFormer & Demucs):
+# CPU-safe install (recommended when no NVIDIA CUDA GPU is present):
+#   pip install --extra-index-url https://download.pytorch.org/whl/cpu torch torchaudio demucs "audio-separator[cpu]"
+# GPU (CUDA) install:
+#   pip install torch torchaudio demucs "audio-separator[gpu]"

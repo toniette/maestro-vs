@@ -8,30 +8,42 @@ import type {
   ExportResponse,
   ProjectMap,
   TrackMixState,
+  TrimSettings,
 } from "../types";
 import { apiUrl } from "../api";
+import { TrimPanel } from "./TrimPanel";
 
 interface ExportInspectorProps {
   project: ProjectMap;
   clickSettings: ClickSettings;
+  trimSettings: TrimSettings;
+  trimDirty: boolean;
+  isSavingTrim: boolean;
   mixStates: Record<string, TrackMixState>;
   isSavingClick: boolean;
   isExporting: boolean;
   lastExport: ExportResponse | null;
   onChangeClickSettings: (s: ClickSettings) => void;
+  onChangeTrimSettings: (t: TrimSettings) => void;
   onApplyClick: () => void;
+  onApplyTrim: () => void;
   onExport: (req: ExportRequest) => void;
 }
 
 export const ExportInspector: React.FC<ExportInspectorProps> = ({
   project,
   clickSettings,
+  trimSettings,
+  trimDirty,
+  isSavingTrim,
   mixStates,
   isSavingClick,
   isExporting,
   lastExport,
   onChangeClickSettings,
+  onChangeTrimSettings,
   onApplyClick,
+  onApplyTrim,
   onExport,
 }) => {
   const [sampleRate, setSampleRate] = useState<number>(44100);
@@ -137,6 +149,8 @@ export const ExportInspector: React.FC<ExportInspectorProps> = ({
               <option value={0}>0 compassos</option>
               <option value={1}>1 compasso</option>
               <option value={2}>2 compassos</option>
+              <option value={3}>3 compassos</option>
+              <option value={4}>4 compassos</option>
             </select>
           </div>
           <div className="field" style={{ justifyContent: "flex-end" }}>
@@ -164,10 +178,31 @@ export const ExportInspector: React.FC<ExportInspectorProps> = ({
         </button>
       </div>
 
+      {/* Head/Tail Trim & Tail Click Stop */}
+      <TrimPanel
+        project={project}
+        trimSettings={trimSettings}
+        clickSettings={clickSettings}
+        dirty={trimDirty}
+        isSaving={isSavingTrim}
+        onChangeTrim={onChangeTrimSettings}
+        onChangeClickSettings={onChangeClickSettings}
+        onApplyTrim={onApplyTrim}
+      />
+
       {/* Multitrack WAV Export */}
       <div className="inspector-section">
         <div className="section-heading">
           <span>Exportar WAVs Multipista</span>
+        </div>
+
+        <div style={{ fontSize: 10.5, color: "var(--text-muted)", fontFamily: "var(--font-mono)", lineHeight: 1.45 }}>
+          Pré-roll: {project.lead_in_bars ?? project.count_in_bars}c (
+          {project.announcement_bars ?? 0} anúncio + {project.config.click.count_in_bars} cont.) ·
+          Duração uniforme: {project.total_duration_sec.toFixed(2)}s
+          {project.click_stop_sample != null && (
+            <> · Click até {(project.click_stop_sample / (project.sample_rate || 44100)).toFixed(2)}s</>
+          )}
         </div>
 
         <div className="field-grid">

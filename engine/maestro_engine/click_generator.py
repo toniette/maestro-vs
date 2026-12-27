@@ -62,12 +62,25 @@ def generate_click_track(
     count_in_bars: int,
     sr: int,
     settings: ClickSettings,
+    total_target_samples: Optional[int] = None,
+    click_stop_sample: Optional[int] = None,
 ) -> np.ndarray:
     """
     Generate a zero-drift stereo click track following every tempo region & time signature,
-    including the exact count-in bars at the first region's BPM.
+    running continuously from t=0 across the full pre-roll (count_in_bars = total_lead_in_bars)
+    and optionally stopping cleanly at click_stop_sample before a reverb decay tail while
+    padding digital silence to exact total_target_samples.
     """
-    total_samples = max(1, int(round(total_duration_sec * sr)))
+    total_samples = (
+        max(1, int(total_target_samples))
+        if total_target_samples is not None
+        else max(1, int(round(total_duration_sec * sr)))
+    )
+    stop_limit = (
+        max(0, min(total_samples, int(click_stop_sample)))
+        if click_stop_sample is not None
+        else total_samples
+    )
     mono = np.zeros(total_samples, dtype=np.float32)
 
     hi_hit = _synth_click_sample(sr, settings.preset, accent=settings.accent_downbeat, sub=False)
@@ -81,7 +94,7 @@ def generate_click_track(
         sub_div = 4
 
     def place_hit(sample_idx: int, hit: np.ndarray) -> None:
-        if sample_idx < 0 or sample_idx >= total_samples:
+        if sample_idx < 0 or sample_idx >= stop_limit:
             return
         end = min(total_samples, sample_idx + len(hit))
         mono[sample_idx:end] += hit[: end - sample_idx]
@@ -89,7 +102,7 @@ def generate_click_track(
     if not regions:
         return np.stack([mono, mono], axis=0)
 
-    # 1) Count-in bars at first region's BPM & meter
+    # 1) Full pre-roll lead-in bars at first region's BPM & meter (continuous from t=0)
     first_reg = regions[0]
     first_beat_dur = 60.0 / max(30.0, first_reg.target_bpm)
     t = 0.0
@@ -101,7 +114,7 @@ def generate_click_track(
                 place_hit(int(round(st * sr)), sub_hit)
             t += first_beat_dur
 
-    # 2) All Tempo Regions sequentially (exact quantized beat grid)
+    # 2) All Tempo Regions sequentially (exact quantized beat grid), stopped at click_stop_sample
     for reg in regions:
         beat_dur = 60.0 / max(30.0, reg.target_bpm)
         n_bars = max(1, reg.end_bar - reg.start_bar)

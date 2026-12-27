@@ -7,19 +7,9 @@ from typing import Dict, List, Tuple
 
 import numpy as np
 
-from .audio_io import load_audio_stereo, pad_or_trim, save_audio_wav
+from .audio_io import compute_linked_gain, load_audio_stereo, pad_or_trim, save_audio_wav
 from .models import ExportRequest, ProjectMap
-
-EXPORT_FILE_NAMING = {
-    "click": "01_Click.wav",
-    "regencia": "02_Regencia.wav",
-    "drums": "04_Bateria.wav",
-    "bass": "05_Baixo.wav",
-    "guitar": "06_Guitarra.wav",
-    "piano": "07_Teclado.wav",
-    "vocals": "08_Voz.wav",
-    "other": "09_Outros.wav",
-}
+from .stems_catalog import CANONICAL_STEMS, EXPORT_FILE_NAMING
 
 
 def export_project_multitrack(
@@ -65,11 +55,18 @@ def export_project_multitrack(
 
     exported_files: List[str] = []
 
+    # Compute single linked gain across exported musical stems so relative balance stays intact
+    exported_stem_keys = [sk for sk in CANONICAL_STEMS if sk in loaded and sk in request.include_tracks]
+    linked_gain, _ = compute_linked_gain(loaded, ceiling=0.966, stem_keys=exported_stem_keys)
+
     # 1) Individual selected tracks
     for tid in request.include_tracks:
         if tid in loaded and tid in EXPORT_FILE_NAMING:
             fname = EXPORT_FILE_NAMING[tid]
-            save_audio_wav(out_dir / fname, loaded[tid], sr=sr, bit_depth=bit_depth)
+            if tid in CANONICAL_STEMS:
+                save_audio_wav(out_dir / fname, loaded[tid], sr=sr, bit_depth=bit_depth, peak_limit=False, gain_scale=linked_gain)
+            else:
+                save_audio_wav(out_dir / fname, loaded[tid], sr=sr, bit_depth=bit_depth, peak_limit=True)
             exported_files.append(fname)
 
     # 2) Combined Guide track (03_Click_e_Regencia.wav)
@@ -80,30 +77,40 @@ def export_project_multitrack(
         if "regencia" in loaded:
             guide_mix += loaded["regencia"] * 0.95
         fname = "03_Click_e_Regencia.wav"
-        save_audio_wav(out_dir / fname, guide_mix, sr=sr, bit_depth=bit_depth)
+        save_audio_wav(out_dir / fname, guide_mix, sr=sr, bit_depth=bit_depth, peak_limit=True)
         exported_files.append(fname)
 
     # 3) Combined VS Mix without click/regência (10_VS_Mix_Sem_Click.wav)
     if request.include_vs_mix:
         vs_mix = np.zeros((2, max_len), dtype=np.float32)
-        stem_keys = ["drums", "bass", "guitar", "piano", "vocals", "other"]
-        for sk in stem_keys:
+        for sk in CANONICAL_STEMS:
             if sk == "vocals" and request.exclude_vocals_from_vs_mix:
                 continue
             if sk in loaded and sk in request.include_tracks:
                 vs_mix += loaded[sk]
         fname = "10_VS_Mix_Sem_Click.wav"
-        save_audio_wav(out_dir / fname, vs_mix, sr=sr, bit_depth=bit_depth)
+        save_audio_wav(out_dir / fname, vs_mix, sr=sr, bit_depth=bit_depth, peak_limit=True)
         exported_files.append(fname)
 
     # 4) Export clean JSON Song Map (mapa_vs.json)
     map_payload = project_map.model_dump()
     # Omit bulky peak arrays from exported JSON map so it stays clean & readable
+    map_payload.pop("source_peaks_db", None)
     for tr in map_payload.get("tracks", []):
         tr.pop("peaks", None)
     map_file = out_dir / "mapa_vs.json"
     map_file.write_text(json.dumps(map_payload, ensure_ascii=False, indent=2), encoding="utf-8")
     exported_files.append("mapa_vs.json")
+
+    # Verify exact sample parity across all exported WAVs
+    import soundfile as sf
+    wav_lengths = {
+        fname: sf.info(str(out_dir / fname)).frames
+        for fname in exported_files
+        if fname.endswith(".wav")
+    }
+    if len(set(wav_lengths.values())) > 1:
+        raise RuntimeError(f"Exportação com comprimentos divergentes de WAV: {wav_lengths}")
 
     if request.as_zip and not request.output_dir:
         zip_path = out_dir.parent / f"{out_dir.name}.zip"

@@ -1,11 +1,12 @@
 from __future__ import annotations
 
-import json
+import logging
 import os
 import shutil
 import tempfile
 import threading
 import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, List, Optional
 
@@ -28,14 +29,18 @@ from .models import (
     RegenciaSettings,
     SeparationEngine,
     TempoRegion,
+    TrimSettings,
 )
 from .pipeline import (
     WORKSPACE_PROJECTS_DIR,
     get_project_dir,
     list_projects,
     load_project_map,
+    reanalyze_project_from_raw_stems,
     rerender_guides_only,
     rerender_regions_and_quantization,
+    rerender_trim_and_lead_in,
+    reseparate_project,
     run_full_pipeline,
 )
 from .regencia_generator import (
@@ -44,9 +49,19 @@ from .regencia_generator import (
     is_espeak_available,
     synthesize_cue_phrase,
 )
-from .separator import is_demucs_available
+from .separation_backends import (
+    SeparationCancelledError,
+    detect_compute_device,
+    get_backend_capabilities,
+)
 
-app = FastAPI(title="MaestroVS Audio Engine API", version="1.0.0")
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
+)
+logger = logging.getLogger(__name__)
+
+app = FastAPI(title="MaestroVS Audio Engine API", version="1.1.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -56,9 +71,23 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# In-memory job tracker
+# In-memory job tracker & concurrency guards
 JOBS: Dict[str, JobProgress] = {}
+JOB_CANCEL_EVENTS: Dict[str, threading.Event] = {}
+PROJECT_ACTIVE_JOBS: Dict[str, str] = {}
 JOBS_LOCK = threading.Lock()
+PROJECT_LOCKS: Dict[str, threading.Lock] = {}
+PROJECT_LOCKS_GUARD = threading.Lock()
+NEURAL_JOB_SEMAPHORE = threading.Semaphore(1)
+
+
+def _get_project_lock(project_id: str) -> threading.Lock:
+    with PROJECT_LOCKS_GUARD:
+        lock = PROJECT_LOCKS.get(project_id)
+        if lock is None:
+            lock = threading.Lock()
+            PROJECT_LOCKS[project_id] = lock
+        return lock
 
 PROJECTS_BASE_DIR = Path(os.environ.get("MAESTRO_PROJECTS_DIR", str(WORKSPACE_PROJECTS_DIR)))
 PROJECTS_BASE_DIR.mkdir(parents=True, exist_ok=True)
@@ -86,12 +115,45 @@ class DemoRequestPayload(BaseModel):
     config: ProcessingConfig = ProcessingConfig(separation_engine=SeparationEngine.FAST_DSP)
 
 
+class ReseparatePayload(BaseModel):
+    separation_engine: SeparationEngine = SeparationEngine.BS_ROFORMER_CASCADE
+
+
 def _set_job(job_id: str, **kwargs) -> None:
     with JOBS_LOCK:
         job = JOBS.get(job_id)
         if job:
             for k, v in kwargs.items():
                 setattr(job, k, v)
+
+
+def _ensure_project_not_busy(project_id: str) -> None:
+    with JOBS_LOCK:
+        active_id = PROJECT_ACTIVE_JOBS.get(project_id)
+        if active_id:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Projeto '{project_id}' possui um job em andamento ({active_id}). Aguarde ou cancele antes de editar.",
+            )
+
+
+def _is_neural_engine(engine: SeparationEngine) -> bool:
+    return engine != SeparationEngine.FAST_DSP
+
+
+def _infer_sub_stage(stage: str, detail: str) -> str:
+    txt = f"{stage} {detail}".lower()
+    if "baixando" in txt or "download" in txt:
+        return "downloading_model"
+    if "carregando" in txt:
+        return "loading_model"
+    if "quantiz" in txt or "bypass" in txt or "alinhando" in txt:
+        return "quantizing"
+    if "separando" in txt or "re-separando" in txt or "estágio" in txt:
+        return "separating"
+    if "regência" in txt or "click" in txt:
+        return "rendering_guides"
+    return "processing"
 
 
 def _run_pipeline_bg(
@@ -102,11 +164,37 @@ def _run_pipeline_bg(
     config: ProcessingConfig,
     cleanup_source_parent: bool = False,
 ) -> None:
+    cancel_evt = JOB_CANCEL_EVENTS[job_id]
+    is_neural = _is_neural_engine(config.separation_engine)
+    acquired = False
     try:
-        _set_job(job_id, status="running", progress=2.0, stage="Iniciando pipeline VS...")
+        if is_neural:
+            _set_job(job_id, status="queued", stage="Aguardando vaga na fila neural local...", sub_stage="queued")
+            while not cancel_evt.is_set():
+                if NEURAL_JOB_SEMAPHORE.acquire(timeout=0.3):
+                    acquired = True
+                    break
+            if cancel_evt.is_set():
+                raise SeparationCancelledError("Job cancelado na fila.")
+
+        _set_job(
+            job_id,
+            status="running",
+            progress=2.0,
+            stage="Iniciando pipeline VS...",
+            sub_stage="starting",
+            cancellable=True,
+        )
 
         def cb(pct: float, stage: str, detail: str) -> None:
-            _set_job(job_id, status="running", progress=round(pct, 1), stage=stage, detail=detail)
+            _set_job(
+                job_id,
+                status="running",
+                progress=round(pct, 1),
+                stage=stage,
+                sub_stage=_infer_sub_stage(stage, detail),
+                detail=detail,
+            )
 
         run_full_pipeline(
             source_audio_path=source_path,
@@ -115,27 +203,137 @@ def _run_pipeline_bg(
             project_id=project_id,
             base_dir=PROJECTS_BASE_DIR,
             progress_cb=cb,
+            cancel_event=cancel_evt,
         )
-        _set_job(job_id, status="completed", progress=100.0, stage="Concluído", detail="Projeto VS pronto.")
+        _set_job(job_id, status="completed", progress=100.0, stage="Concluído", sub_stage="completed", detail="Projeto VS pronto.", cancellable=False)
+    except SeparationCancelledError as exc:
+        logger.info("Job cancelled: job_id=%s project_id=%s", job_id, project_id)
+        _set_job(job_id, status="cancelled", stage="Cancelado", sub_stage="cancelled", error=str(exc), detail=str(exc), cancellable=False)
     except Exception as exc:
-        _set_job(job_id, status="failed", stage="Erro no processamento", error=str(exc), detail=str(exc))
+        logger.exception("Pipeline job failed: job_id=%s project_id=%s", job_id, project_id)
+        _set_job(job_id, status="failed", stage="Erro no processamento", sub_stage="failed", error=str(exc), detail=str(exc), cancellable=False)
     finally:
+        if acquired:
+            NEURAL_JOB_SEMAPHORE.release()
+        with JOBS_LOCK:
+            if PROJECT_ACTIVE_JOBS.get(project_id) == job_id:
+                PROJECT_ACTIVE_JOBS.pop(project_id, None)
         if cleanup_source_parent and source_path.parent.exists():
             shutil.rmtree(source_path.parent, ignore_errors=True)
 
 
+def _run_reseparate_bg(
+    job_id: str,
+    project_id: str,
+    engine: SeparationEngine,
+) -> None:
+    cancel_evt = JOB_CANCEL_EVENTS[job_id]
+    is_neural = _is_neural_engine(engine)
+    acquired = False
+    try:
+        if is_neural:
+            _set_job(job_id, status="queued", stage="Aguardando vaga na fila neural local...", sub_stage="queued")
+            while not cancel_evt.is_set():
+                if NEURAL_JOB_SEMAPHORE.acquire(timeout=0.3):
+                    acquired = True
+                    break
+            if cancel_evt.is_set():
+                raise SeparationCancelledError("Re-separação cancelada na fila.")
+
+        _set_job(
+            job_id,
+            status="running",
+            progress=2.0,
+            stage=f"Iniciando re-separação ({engine.value})...",
+            sub_stage="starting",
+            cancellable=True,
+        )
+
+        def cb(pct: float, stage: str, detail: str) -> None:
+            _set_job(
+                job_id,
+                status="running",
+                progress=round(pct, 1),
+                stage=stage,
+                sub_stage=_infer_sub_stage(stage, detail),
+                detail=detail,
+            )
+
+        reseparate_project(
+            project_id=project_id,
+            engine=engine,
+            base_dir=PROJECTS_BASE_DIR,
+            progress_cb=cb,
+            cancel_event=cancel_evt,
+        )
+        _set_job(
+            job_id,
+            status="completed",
+            progress=100.0,
+            stage="Concluído",
+            sub_stage="completed",
+            detail="Stems re-separados com regiões e cues preservados.",
+            cancellable=False,
+        )
+    except SeparationCancelledError as exc:
+        logger.info("Re-separation cancelled: job_id=%s project_id=%s", job_id, project_id)
+        _set_job(job_id, status="cancelled", stage="Cancelado", sub_stage="cancelled", error=str(exc), detail=str(exc), cancellable=False)
+    except Exception as exc:
+        logger.exception("Re-separation job failed: job_id=%s project_id=%s", job_id, project_id)
+        _set_job(job_id, status="failed", stage="Erro na re-separação", sub_stage="failed", error=str(exc), detail=str(exc), cancellable=False)
+    finally:
+        if acquired:
+            NEURAL_JOB_SEMAPHORE.release()
+        with JOBS_LOCK:
+            if PROJECT_ACTIVE_JOBS.get(project_id) == job_id:
+                PROJECT_ACTIVE_JOBS.pop(project_id, None)
+
+
 @app.get("/api/health")
 def health():
+    caps = get_backend_capabilities()
     return {
         "status": "ok",
-        "version": "1.0.0",
-        "demucs_available": is_demucs_available(),
+        "version": "1.1.0",
+        "demucs_available": caps["demucs_available"],
+        "audio_separator_available": caps["audio_separator_available"],
         "rubberband_available": shutil.which("rubberband") is not None,
         "ffmpeg_available": shutil.which("ffmpeg") is not None,
         "edge_tts_available": is_edge_tts_available(),
         "espeak_available": is_espeak_available(),
+        "device": caps["device"],
+        "models_dir": caps["models_dir"],
+        "cached_models": caps["cached_models"],
+        "active_backend": caps["active_backend"],
         "voices": get_available_voices(),
     }
+
+
+@app.get("/api/jobs", response_model=List[JobProgress])
+def api_list_jobs():
+    with JOBS_LOCK:
+        # Return active jobs first, then recent finished ones (newest first)
+        return sorted(
+            list(JOBS.values()),
+            key=lambda j: (0 if j.status in ("queued", "running") else 1, j.started_at or ""),
+            reverse=False,
+        )[:20]
+
+
+@app.post("/api/jobs/{job_id}/cancel", response_model=JobProgress)
+def api_cancel_job(job_id: str):
+    with JOBS_LOCK:
+        job = JOBS.get(job_id)
+        evt = JOB_CANCEL_EVENTS.get(job_id)
+        if not job or not evt:
+            raise HTTPException(status_code=404, detail="Job não encontrado.")
+        if job.status in ("completed", "failed", "cancelled"):
+            return job
+        evt.set()
+        job.stage = "Cancelando processamento..."
+        job.sub_stage = "cancelling"
+        job.cancellable = False
+        return job
 
 
 @app.get("/api/projects", response_model=List[ProjectMap])
@@ -153,11 +351,14 @@ def api_get_project(project_id: str):
 
 @app.delete("/api/projects/{project_id}")
 def api_delete_project(project_id: str):
-    pdir = get_project_dir(project_id, base_dir=PROJECTS_BASE_DIR)
-    if not pdir.exists():
-        raise HTTPException(status_code=404, detail="Projeto não encontrado.")
-    shutil.rmtree(pdir, ignore_errors=True)
-    return {"deleted": True, "project_id": project_id}
+    _ensure_project_not_busy(project_id)
+    with _get_project_lock(project_id):
+        _ensure_project_not_busy(project_id)
+        pdir = get_project_dir(project_id, base_dir=PROJECTS_BASE_DIR)
+        if not pdir.exists():
+            raise HTTPException(status_code=404, detail="Projeto não encontrado.")
+        shutil.rmtree(pdir, ignore_errors=True)
+        return {"deleted": True, "project_id": project_id}
 
 
 @app.post("/api/projects/upload")
@@ -187,7 +388,18 @@ async def api_upload_project(
         shutil.copyfileobj(file.file, out)
 
     with JOBS_LOCK:
-        JOBS[job_id] = JobProgress(job_id=job_id, project_id=project_id, status="queued", stage="Na fila...")
+        JOB_CANCEL_EVENTS[job_id] = threading.Event()
+        PROJECT_ACTIVE_JOBS[project_id] = job_id
+        JOBS[job_id] = JobProgress(
+            job_id=job_id,
+            project_id=project_id,
+            status="queued",
+            stage="Na fila...",
+            sub_stage="queued",
+            device=detect_compute_device() if _is_neural_engine(config.separation_engine) else "cpu",
+            cancellable=True,
+            started_at=datetime.now(timezone.utc).isoformat(),
+        )
 
     t = threading.Thread(
         target=_run_pipeline_bg,
@@ -208,11 +420,55 @@ def api_create_demo(payload: DemoRequestPayload = Body(default_factory=DemoReque
     generate_demo_song(demo_wav, sr=payload.config.sample_rate)
 
     with JOBS_LOCK:
-        JOBS[job_id] = JobProgress(job_id=job_id, project_id=project_id, status="queued", stage="Preparando música demo...")
+        JOB_CANCEL_EVENTS[job_id] = threading.Event()
+        PROJECT_ACTIVE_JOBS[project_id] = job_id
+        JOBS[job_id] = JobProgress(
+            job_id=job_id,
+            project_id=project_id,
+            status="queued",
+            stage="Preparando música demo...",
+            sub_stage="queued",
+            device="cpu",
+            cancellable=True,
+            started_at=datetime.now(timezone.utc).isoformat(),
+        )
 
     t = threading.Thread(
         target=_run_pipeline_bg,
         args=(job_id, project_id, demo_wav, payload.title, payload.config, True),
+        daemon=True,
+    )
+    t.start()
+    return {"job_id": job_id, "project_id": project_id}
+
+
+@app.post("/api/projects/{project_id}/reseparate")
+def api_reseparate_project(project_id: str, payload: ReseparatePayload = Body(default_factory=ReseparatePayload)):
+    try:
+        load_project_map(project_id, base_dir=PROJECTS_BASE_DIR)
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="Projeto não encontrado.")
+
+    _ensure_project_not_busy(project_id)
+    job_id = f"job_{uuid.uuid4().hex[:10]}"
+
+    with JOBS_LOCK:
+        JOB_CANCEL_EVENTS[job_id] = threading.Event()
+        PROJECT_ACTIVE_JOBS[project_id] = job_id
+        JOBS[job_id] = JobProgress(
+            job_id=job_id,
+            project_id=project_id,
+            status="queued",
+            stage=f"Re-separação ({payload.separation_engine.value}) na fila...",
+            sub_stage="queued",
+            device=detect_compute_device() if _is_neural_engine(payload.separation_engine) else "cpu",
+            cancellable=True,
+            started_at=datetime.now(timezone.utc).isoformat(),
+        )
+
+    t = threading.Thread(
+        target=_run_reseparate_bg,
+        args=(job_id, project_id, payload.separation_engine),
         daemon=True,
     )
     t.start()
@@ -244,47 +500,94 @@ def api_get_track_wav(project_id: str, track_id: str):
 
 @app.put("/api/projects/{project_id}/regions", response_model=ProjectMap)
 def api_update_regions(project_id: str, payload: UpdateRegionsPayload):
-    try:
-        return rerender_regions_and_quantization(
-            project_id=project_id,
-            new_regions=payload.regions,
-            click_settings=payload.click,
-            regencia_settings=payload.regencia,
-            base_dir=PROJECTS_BASE_DIR,
-        )
-    except FileNotFoundError:
-        raise HTTPException(status_code=404, detail="Projeto não encontrado.")
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc))
+    _ensure_project_not_busy(project_id)
+    with _get_project_lock(project_id):
+        _ensure_project_not_busy(project_id)
+        try:
+            return rerender_regions_and_quantization(
+                project_id=project_id,
+                new_regions=payload.regions,
+                click_settings=payload.click,
+                regencia_settings=payload.regencia,
+                base_dir=PROJECTS_BASE_DIR,
+            )
+        except FileNotFoundError:
+            raise HTTPException(status_code=404, detail="Projeto não encontrado.")
+        except Exception as exc:
+            logger.exception("Failed to update regions: project_id=%s", project_id)
+            raise HTTPException(status_code=500, detail=str(exc))
 
 
 @app.put("/api/projects/{project_id}/cues", response_model=ProjectMap)
 def api_update_cues(project_id: str, payload: UpdateCuesPayload):
-    try:
-        return rerender_guides_only(
-            project_id=project_id,
-            cues=payload.cues,
-            regencia_settings=payload.regencia,
-            base_dir=PROJECTS_BASE_DIR,
-        )
-    except FileNotFoundError:
-        raise HTTPException(status_code=404, detail="Projeto não encontrado.")
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc))
+    _ensure_project_not_busy(project_id)
+    with _get_project_lock(project_id):
+        _ensure_project_not_busy(project_id)
+        try:
+            return rerender_guides_only(
+                project_id=project_id,
+                cues=payload.cues,
+                regencia_settings=payload.regencia,
+                base_dir=PROJECTS_BASE_DIR,
+            )
+        except FileNotFoundError:
+            raise HTTPException(status_code=404, detail="Projeto não encontrado.")
+        except Exception as exc:
+            logger.exception("Failed to update cues: project_id=%s", project_id)
+            raise HTTPException(status_code=500, detail=str(exc))
 
 
 @app.put("/api/projects/{project_id}/click", response_model=ProjectMap)
 def api_update_click(project_id: str, click_settings: ClickSettings):
-    try:
-        return rerender_guides_only(
-            project_id=project_id,
-            click_settings=click_settings,
-            base_dir=PROJECTS_BASE_DIR,
-        )
-    except FileNotFoundError:
-        raise HTTPException(status_code=404, detail="Projeto não encontrado.")
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc))
+    _ensure_project_not_busy(project_id)
+    with _get_project_lock(project_id):
+        _ensure_project_not_busy(project_id)
+        try:
+            return rerender_guides_only(
+                project_id=project_id,
+                click_settings=click_settings,
+                base_dir=PROJECTS_BASE_DIR,
+            )
+        except FileNotFoundError:
+            raise HTTPException(status_code=404, detail="Projeto não encontrado.")
+        except Exception as exc:
+            logger.exception("Failed to update click: project_id=%s", project_id)
+            raise HTTPException(status_code=500, detail=str(exc))
+
+
+@app.put("/api/projects/{project_id}/trim", response_model=ProjectMap)
+def api_update_trim(project_id: str, trim_settings: TrimSettings):
+    _ensure_project_not_busy(project_id)
+    with _get_project_lock(project_id):
+        _ensure_project_not_busy(project_id)
+        try:
+            return rerender_trim_and_lead_in(
+                project_id=project_id,
+                trim_settings=trim_settings,
+                base_dir=PROJECTS_BASE_DIR,
+            )
+        except FileNotFoundError:
+            raise HTTPException(status_code=404, detail="Projeto não encontrado.")
+        except Exception as exc:
+            logger.exception("Failed to update trim: project_id=%s", project_id)
+            raise HTTPException(status_code=500, detail=str(exc))
+
+
+@app.post("/api/projects/{project_id}/reanalyze", response_model=ProjectMap)
+def api_reanalyze_project(project_id: str):
+    _ensure_project_not_busy(project_id)
+    with _get_project_lock(project_id):
+        _ensure_project_not_busy(project_id)
+        try:
+            return reanalyze_project_from_raw_stems(
+                project_id=project_id,
+                base_dir=PROJECTS_BASE_DIR,
+            )
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        except Exception as exc:
+            logger.exception("Failed to reanalyze project: project_id=%s", project_id)
+            raise HTTPException(status_code=500, detail=str(exc))
 
 
 @app.post("/api/voice/preview")
@@ -301,6 +604,7 @@ def api_preview_voice(payload: VoicePreviewPayload):
 
 @app.post("/api/projects/{project_id}/export")
 def api_export_project(project_id: str, request: ExportRequest):
+    _ensure_project_not_busy(project_id)
     try:
         project = load_project_map(project_id, base_dir=PROJECTS_BASE_DIR)
         pdir = get_project_dir(project_id, base_dir=PROJECTS_BASE_DIR)
@@ -316,6 +620,7 @@ def api_export_project(project_id: str, request: ExportRequest):
     except FileNotFoundError:
         raise HTTPException(status_code=404, detail="Projeto não encontrado.")
     except Exception as exc:
+        logger.exception("Failed to export project: project_id=%s", project_id)
         raise HTTPException(status_code=500, detail=str(exc))
 
 
@@ -336,9 +641,9 @@ if FRONTEND_DIST.exists():
 
 def main() -> None:
     import uvicorn
+
     port = int(os.environ.get("MAESTRO_PORT", "8765"))
-    host = os.environ.get("MAESTRO_HOST", "127.0.0.1")
-    uvicorn.run(app, host=host, port=port, log_level="info")
+    uvicorn.run(app, host="127.0.0.1", port=port, log_level="info")
 
 
 if __name__ == "__main__":

@@ -3,7 +3,7 @@ from __future__ import annotations
 import subprocess
 import tempfile
 from pathlib import Path
-from typing import List, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 import soundfile as sf
@@ -50,8 +50,15 @@ def save_audio_wav(
     audio: np.ndarray,
     sr: int = 44100,
     bit_depth: int = 24,
+    peak_limit: bool = True,
+    gain_scale: float = 1.0,
 ) -> Path:
-    """Save float audio of shape (2, N) or (N,) to stereo WAV (16-bit or 24-bit PCM)."""
+    """
+    Save float audio of shape (2, N) or (N,) to stereo WAV.
+    - bit_depth=32 writes lossless IEEE FLOAT with zero peak limiting.
+    - bit_depth=16 or 24 applies gain_scale first, and only peak-limits independently
+      when peak_limit=True. Use peak_limit=False with compute_linked_gain() for stems.
+    """
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     if audio.ndim == 1:
@@ -63,14 +70,117 @@ def save_audio_wav(
     else:
         stereo = np.stack([audio[0], audio[0]], axis=0)
 
-    # Soft peak safety limit at -0.3 dBFS to avoid digital clipping
-    peak = float(np.max(np.abs(stereo))) if stereo.size else 0.0
-    if peak > 0.966:
-        stereo = stereo * (0.966 / peak)
+    stereo = np.asarray(stereo, dtype=np.float32)
+    if gain_scale != 1.0:
+        stereo = stereo * float(gain_scale)
+
+    if bit_depth == 32:
+        sf.write(str(path), stereo.T, sr, subtype="FLOAT")
+        return path
+
+    # Soft peak safety limit at -0.3 dBFS to avoid digital clipping when requested
+    if peak_limit:
+        peak = float(np.max(np.abs(stereo))) if stereo.size else 0.0
+        if peak > 0.966:
+            stereo = stereo * (0.966 / peak)
 
     subtype = "PCM_24" if bit_depth == 24 else "PCM_16"
-    sf.write(str(path), stereo.T.astype(np.float32), sr, subtype=subtype)
+    sf.write(str(path), np.clip(stereo, -1.0, 1.0).T.astype(np.float32), sr, subtype=subtype)
     return path
+
+
+def compute_linked_gain(
+    stems: Dict[str, np.ndarray],
+    ceiling: float = 0.966,
+    stem_keys: Optional[List[str] | Tuple[str, ...]] = None,
+) -> Tuple[float, float]:
+    """
+    Compute a single shared gain scalar across the musical stems so relative balance
+    and phase-coherent sum reconstruction remain intact without per-stem clipping.
+    Returns (gain_scale, gain_db).
+    """
+    keys = list(stem_keys) if stem_keys is not None else list(stems.keys())
+    max_peak = 0.0
+    for k in keys:
+        arr = stems.get(k)
+        if arr is None or arr.size == 0:
+            continue
+        p = float(np.max(np.abs(arr)))
+        if p > max_peak:
+            max_peak = p
+    if max_peak <= ceiling or max_peak < 1e-9:
+        return 1.0, 0.0
+    gain = float(ceiling / max_peak)
+    gain_db = float(20.0 * np.log10(gain))
+    return gain, round(gain_db, 4)
+
+
+def measure_alignment_lag(
+    ref_stereo: np.ndarray,
+    test_stereo: np.ndarray,
+    max_lag_samples: int = 2048,
+) -> int:
+    """
+    Estimate integer sample lag between test_stereo and ref_stereo using FFT cross-correlation.
+    Positive lag means test_stereo is delayed relative to ref_stereo (shift left by lag to align).
+    """
+    ref_m = to_mono(ref_stereo)
+    test_m = to_mono(test_stereo)
+    n = min(len(ref_m), len(test_m))
+    if n < 1024:
+        return 0
+    # Use a representative active segment (up to 30s) around the middle of the track
+    seg_len = min(n, 44100 * 30)
+    s0 = max(0, (n - seg_len) // 2)
+    r = ref_m[s0 : s0 + seg_len].astype(np.float64)
+    t = test_m[s0 : s0 + seg_len].astype(np.float64)
+    r -= np.mean(r)
+    t -= np.mean(t)
+    if np.linalg.norm(r) < 1e-6 or np.linalg.norm(t) < 1e-6:
+        return 0
+
+    n_fft = 1 << int(np.ceil(np.log2(2 * seg_len)))
+    corr = np.fft.irfft(np.fft.rfft(t, n=n_fft) * np.conj(np.fft.rfft(r, n=n_fft)), n=n_fft)
+    max_lag = min(max_lag_samples, seg_len // 4)
+    pos = corr[: max_lag + 1]
+    neg = corr[n_fft - max_lag :]
+    window = np.concatenate([neg, pos])
+    peak_idx = int(np.argmax(window))
+    lag = peak_idx - max_lag
+    return int(lag)
+
+
+def shift_audio_samples(audio: np.ndarray, lag_samples: int) -> np.ndarray:
+    """Shift stereo audio (2, N) by -lag_samples, preserving exact length N."""
+    if lag_samples == 0:
+        return audio
+    n = audio.shape[1]
+    out = np.zeros_like(audio, dtype=np.float32)
+    if lag_samples > 0:
+        if lag_samples < n:
+            out[:, : n - lag_samples] = audio[:, lag_samples:]
+    else:
+        shift = -lag_samples
+        if shift < n:
+            out[:, shift:] = audio[:, : n - shift]
+    return out
+
+
+def compute_reconstruction_snr_db(reference: np.ndarray, reconstructed: np.ndarray) -> float:
+    """Compute SNR in dB comparing reconstructed sum against reference signal."""
+    n = min(reference.shape[-1], reconstructed.shape[-1])
+    if n == 0:
+        return 0.0
+    ref = reference[..., :n].astype(np.float64)
+    rec = reconstructed[..., :n].astype(np.float64)
+    err = ref - rec
+    ref_norm = float(np.linalg.norm(ref))
+    err_norm = float(np.linalg.norm(err))
+    if ref_norm < 1e-9:
+        return 0.0
+    if err_norm < 1e-12:
+        return 120.0
+    return round(float(20.0 * np.log10(ref_norm / err_norm)), 2)
 
 
 def to_mono(audio: np.ndarray) -> np.ndarray:
@@ -124,3 +234,35 @@ def pad_or_trim(audio: np.ndarray, target_samples: int) -> np.ndarray:
         return audio[:, :target_samples]
     pad = np.zeros((audio.shape[0], target_samples - cur), dtype=np.float32)
     return np.concatenate([audio, pad], axis=1)
+
+
+def apply_fade_in(audio: np.ndarray, fade_samples: int) -> np.ndarray:
+    """Apply a smooth raised-cosine fade-in in-place copy across (2, N) or (N,) audio."""
+    n = audio.shape[-1]
+    f = min(max(0, int(fade_samples)), n)
+    if f < 2:
+        return audio
+    out = audio.copy().astype(np.float32, copy=False)
+    t = np.linspace(0.0, np.pi, f, dtype=np.float32)
+    ramp = 0.5 * (1.0 - np.cos(t))
+    if out.ndim == 1:
+        out[:f] *= ramp
+    else:
+        out[:, :f] *= ramp[None, :]
+    return out
+
+
+def apply_fade_out(audio: np.ndarray, fade_samples: int) -> np.ndarray:
+    """Apply a smooth raised-cosine fade-out in-place copy across (2, N) or (N,) audio."""
+    n = audio.shape[-1]
+    f = min(max(0, int(fade_samples)), n)
+    if f < 2:
+        return audio
+    out = audio.copy().astype(np.float32, copy=False)
+    t = np.linspace(0.0, np.pi, f, dtype=np.float32)
+    ramp = 0.5 * (1.0 + np.cos(t))
+    if out.ndim == 1:
+        out[-f:] *= ramp
+    else:
+        out[:, -f:] *= ramp[None, :]
+    return out

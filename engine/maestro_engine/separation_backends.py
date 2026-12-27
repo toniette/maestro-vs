@@ -1,0 +1,678 @@
+from __future__ import annotations
+
+import importlib.util
+import json
+import logging
+import os
+import re
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Callable, Dict, List, Optional, Protocol
+
+import librosa
+import numpy as np
+from scipy.signal import butter, sosfiltfilt
+
+from .audio_io import (
+    compute_reconstruction_snr_db,
+    load_audio_stereo,
+    measure_alignment_lag,
+    pad_or_trim,
+    save_audio_wav,
+    shift_audio_samples,
+)
+from .models import SeparationEngine
+from .stems_catalog import CANONICAL_STEMS
+
+logger = logging.getLogger(__name__)
+
+BS_ROFORMER_VOCAL_MODEL = "model_bs_roformer_ep_317_sdr_12.9755.ckpt"
+BS_ROFORMER_6S_MODEL = "BS-Roformer-SW.ckpt"
+
+
+class SeparationError(RuntimeError):
+    """Base explicit error for stem separation failures."""
+
+
+class BackendUnavailableError(SeparationError):
+    pass
+
+
+class ModelDownloadError(SeparationError):
+    pass
+
+
+class SeparationCancelledError(SeparationError):
+    pass
+
+
+class SeparationOOMError(SeparationError):
+    pass
+
+
+@dataclass
+class BackendCapabilities:
+    backend_id: str
+    audio_separator_available: bool
+    demucs_available: bool
+    device: str
+    models_dir: str
+    cached_models: List[str] = field(default_factory=list)
+
+
+@dataclass
+class SeparationRequest:
+    canonical_wav_path: Path
+    sample_rate: int
+    engine: SeparationEngine
+    target_samples: int
+    work_dir: Optional[Path] = None
+
+
+@dataclass
+class SeparationResult:
+    stems: Dict[str, np.ndarray]
+    engine_used: str
+    backend_id: str
+    models_used: List[str]
+    device: str
+    residual_policy: str
+    harmonic_bed_snr_db: Optional[float]
+    alignment_lag_samples: int
+    separate_sec: float
+
+
+ProgressCb = Callable[[float, str, str], None]
+
+
+class SeparationBackend(Protocol):
+    backend_id: str
+
+    def separate(
+        self,
+        request: SeparationRequest,
+        progress_cb: Optional[ProgressCb] = None,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> SeparationResult:
+        ...
+
+
+def is_demucs_available() -> bool:
+    return importlib.util.find_spec("demucs") is not None
+
+
+def is_audio_separator_available() -> bool:
+    return importlib.util.find_spec("audio_separator") is not None
+
+
+def detect_compute_device() -> str:
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            return "cuda"
+    except Exception:
+        pass
+    return "cpu"
+
+
+def resolve_models_dir() -> Path:
+    env = os.environ.get("MAESTRO_MODELS_DIR")
+    if env:
+        p = Path(env).expanduser()
+    else:
+        p = Path.home() / ".maestro_vs" / "models"
+    p.mkdir(parents=True, exist_ok=True)
+    return p
+
+
+def get_cached_roformer_models(models_dir: Optional[Path] = None) -> List[str]:
+    mdir = models_dir or resolve_models_dir()
+    cached: List[str] = []
+    for fname in (BS_ROFORMER_VOCAL_MODEL, BS_ROFORMER_6S_MODEL):
+        if (mdir / fname).exists() and (mdir / fname).stat().st_size > 1_000_000:
+            cached.append(fname)
+    return cached
+
+
+def get_backend_capabilities() -> dict:
+    mdir = resolve_models_dir()
+    return {
+        "audio_separator_available": is_audio_separator_available(),
+        "demucs_available": is_demucs_available(),
+        "device": detect_compute_device(),
+        "models_dir": str(mdir),
+        "cached_models": get_cached_roformer_models(mdir),
+        "active_backend": "local",
+    }
+
+
+def _match_stem_key(filepath: Path) -> Optional[str]:
+    """Extract canonical stem label from audio-separator output filenames like 'song_(Vocals)_model.wav'."""
+    name = filepath.stem.lower()
+    m = re.findall(r"\(([^)]+)\)", name)
+    for token in reversed(m):
+        t = token.strip().lower()
+        if t in ("vocals", "vocal"):
+            return "vocals"
+        if t in ("instrumental", "no_vocals", "accompaniment"):
+            return "instrumental"
+        if t in ("drums", "drum"):
+            return "drums"
+        if t == "bass":
+            return "bass"
+        if t in ("guitar", "guitars"):
+            return "guitar"
+        if t in ("piano", "keys"):
+            return "piano"
+        if t in ("other", "others"):
+            return "other"
+    for k in ("vocals", "instrumental", "drums", "bass", "guitar", "piano", "other"):
+        if re.search(rf"(^|[_\-\s]){k}($|[_\-\s])", name):
+            return k
+    return None
+
+
+def _bandpass(audio: np.ndarray, sr: int, low: Optional[float], high: Optional[float], order: int = 4) -> np.ndarray:
+    nyq = 0.5 * sr
+    if low is not None and high is not None:
+        sos = butter(order, [max(10.0, low) / nyq, min(nyq - 50.0, high) / nyq], btype="bandpass", output="sos")
+    elif low is not None:
+        sos = butter(order, max(10.0, low) / nyq, btype="highpass", output="sos")
+    elif high is not None:
+        sos = butter(order, min(nyq - 50.0, high) / nyq, btype="lowpass", output="sos")
+    else:
+        return audio.copy()
+    return sosfiltfilt(sos, audio, axis=-1).astype(np.float32)
+
+
+def _check_cancelled(cancel_event: Optional[threading.Event]) -> None:
+    if cancel_event is not None and cancel_event.is_set():
+        raise SeparationCancelledError("Separação cancelada pelo usuário.")
+
+
+def _terminate_process_group(proc: subprocess.Popen[str]) -> None:
+    if proc.poll() is not None:
+        return
+    try:
+        os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+    except Exception:
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+    try:
+        proc.wait(timeout=4.0)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        proc.wait(timeout=2.0)
+
+
+def _run_audio_separator_stage(
+    input_wav: Path,
+    output_dir: Path,
+    model_name: str,
+    models_dir: Path,
+    sr: int,
+    stage_pct_start: float,
+    stage_pct_end: float,
+    stage_label: str,
+    progress_cb: Optional[ProgressCb] = None,
+    cancel_event: Optional[threading.Event] = None,
+) -> Dict[str, Path]:
+    threads = max(1, min(8, os.cpu_count() or 4))
+    cmd = [
+        sys.executable, "-m", "maestro_engine.separation_worker",
+        "--input", str(input_wav),
+        "--output-dir", str(output_dir),
+        "--model", model_name,
+        "--models-dir", str(models_dir),
+        "--threads", str(threads),
+        "--sample-rate", str(sr),
+    ]
+    engine_dir = str(Path(__file__).resolve().parent.parent)
+    env = {**os.environ, "PYTHONPATH": engine_dir}
+
+    logger.info("Starting audio-separator worker: model=%s threads=%d input=%s", model_name, threads, input_wav)
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        bufsize=1,
+        env=env,
+        start_new_session=True,
+    )
+
+    output_files: List[str] = []
+    worker_error: Optional[tuple[str, str]] = None
+
+    def _cancel_watcher() -> None:
+        if cancel_event is None:
+            return
+        while proc.poll() is None:
+            if cancel_event.is_set():
+                logger.info("Cancel requested; terminating worker pid=%d", proc.pid)
+                _terminate_process_group(proc)
+                return
+            time.sleep(0.25)
+
+    watcher = threading.Thread(target=_cancel_watcher, daemon=True)
+    watcher.start()
+
+    try:
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            _check_cancelled(cancel_event)
+            raw = line.strip()
+            if not raw:
+                continue
+            try:
+                evt = json.loads(raw)
+            except json.JSONDecodeError:
+                logger.debug("[worker] %s", raw)
+                continue
+
+            etype = evt.get("event")
+            if etype == "stage":
+                sub = str(evt.get("sub_stage", "separating"))
+                detail = str(evt.get("detail", stage_label))
+                if progress_cb:
+                    pct = stage_pct_start + (0.15 if sub == "downloading_model" else 0.45) * (stage_pct_end - stage_pct_start)
+                    progress_cb(pct, sub, f"{stage_label}: {detail}")
+            elif etype == "done":
+                output_files = [str(f) for f in (evt.get("files") or [])]
+            elif etype == "error":
+                worker_error = (str(evt.get("code", "runtime_error")), str(evt.get("message", "Erro desconhecido")))
+
+        stderr_tail = proc.stderr.read()[-1200:] if proc.stderr is not None else ""
+        rc = proc.wait()
+    finally:
+        _terminate_process_group(proc)
+
+    _check_cancelled(cancel_event)
+
+    if rc != 0 or worker_error is not None:
+        code, msg = worker_error or ("runtime_error", stderr_tail.strip() or f"Worker retornou código {rc}")
+        logger.error("audio-separator stage failed: model=%s rc=%d code=%s msg=%s stderr=%s", model_name, rc, code, msg, stderr_tail)
+        if code == "backend_unavailable":
+            raise BackendUnavailableError(msg)
+        if code == "download_error":
+            raise ModelDownloadError(
+                f"Falha ao baixar o modelo {model_name}. Verifique sua conexão com a internet para o cache inicial em {models_dir}. Detalhe: {msg}"
+            )
+        if code == "oom" or rc in (-9, 137):
+            raise SeparationOOMError(
+                f"Memória RAM insuficiente ao executar {model_name}. Feche outros programas ou selecione um perfil mais leve (ex.: Demucs ou DSP Rápido)."
+            )
+        raise SeparationError(f"Falha na separação com {model_name}: {msg}")
+
+    mapped: Dict[str, Path] = {}
+    for f in output_files:
+        p = Path(f)
+        if not p.exists():
+            continue
+        k = _match_stem_key(p)
+        if k:
+            mapped[k] = p
+    if not mapped:
+        for p in output_dir.glob("*.wav"):
+            k = _match_stem_key(p)
+            if k:
+                mapped[k] = p
+    return mapped
+
+
+class LocalAudioSeparatorBackend:
+    backend_id = "local"
+
+    def separate(
+        self,
+        request: SeparationRequest,
+        progress_cb: Optional[ProgressCb] = None,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> SeparationResult:
+        if not is_audio_separator_available():
+            raise BackendUnavailableError(
+                "Pacote 'audio-separator' não está instalado no ambiente Python."
+            )
+
+        t0 = time.monotonic()
+        sr = request.sample_rate
+        target_len = request.target_samples
+        models_dir = resolve_models_dir()
+        device = detect_compute_device()
+        full_audio, _ = load_audio_stereo(request.canonical_wav_path, sr=sr)
+        full_audio = pad_or_trim(full_audio, target_len)
+
+        if request.engine == SeparationEngine.BS_ROFORMER_CASCADE:
+            with tempfile.TemporaryDirectory(prefix="maestro_roformer_") as td:
+                stage1_dir = Path(td) / "stage1"
+                stage2_dir = Path(td) / "stage2"
+                stage1_dir.mkdir(parents=True, exist_ok=True)
+                stage2_dir.mkdir(parents=True, exist_ok=True)
+
+                s1_files = _run_audio_separator_stage(
+                    input_wav=request.canonical_wav_path,
+                    output_dir=stage1_dir,
+                    model_name=BS_ROFORMER_VOCAL_MODEL,
+                    models_dir=models_dir,
+                    sr=sr,
+                    stage_pct_start=0.02,
+                    stage_pct_end=0.50,
+                    stage_label="Estágio 1/2 (Voz · BS-RoFormer)",
+                    progress_cb=progress_cb,
+                    cancel_event=cancel_event,
+                )
+                if "vocals" not in s1_files or "instrumental" not in s1_files:
+                    raise SeparationError(f"Estágio 1 não retornou 'vocals' e 'instrumental': {list(s1_files.keys())}")
+
+                vocals_raw, _ = load_audio_stereo(s1_files["vocals"], sr=sr)
+                inst_raw, _ = load_audio_stereo(s1_files["instrumental"], sr=sr)
+                vocals_raw = pad_or_trim(vocals_raw, target_len)
+                inst_raw = pad_or_trim(inst_raw, target_len)
+
+                lag = measure_alignment_lag(full_audio, vocals_raw + inst_raw, max_lag_samples=2048)
+                if lag != 0:
+                    logger.warning("Correcting stage-1 alignment lag of %d samples", lag)
+                    vocals_raw = shift_audio_samples(vocals_raw, lag)
+                    inst_raw = shift_audio_samples(inst_raw, lag)
+
+                # Write canonical float32 instrumental for stage 2
+                inst_canon = stage2_dir / "_canonical_instrumental.wav"
+                save_audio_wav(inst_canon, inst_raw, sr=sr, bit_depth=32, peak_limit=False)
+
+                s2_files = _run_audio_separator_stage(
+                    input_wav=inst_canon,
+                    output_dir=stage2_dir,
+                    model_name=BS_ROFORMER_6S_MODEL,
+                    models_dir=models_dir,
+                    sr=sr,
+                    stage_pct_start=0.50,
+                    stage_pct_end=0.96,
+                    stage_label="Estágio 2/2 (Instrumentos · BS-RoFormer-SW)",
+                    progress_cb=progress_cb,
+                    cancel_event=cancel_event,
+                )
+
+                stems: Dict[str, np.ndarray] = {"vocals": vocals_raw.astype(np.float32)}
+                for k in ("drums", "bass", "guitar", "piano"):
+                    if k in s2_files:
+                        arr, _ = load_audio_stereo(s2_files[k], sr=sr)
+                        arr = pad_or_trim(arr, target_len)
+                        if lag != 0:
+                            arr = shift_audio_samples(arr, lag)
+                        stems[k] = arr.astype(np.float32)
+                    else:
+                        stems[k] = np.zeros((2, target_len), dtype=np.float32)
+
+                # Strict harmonic-bed conservation (OQ3 = A):
+                # other = instrumental - drums - bass - guitar - piano
+                backing_bed = inst_raw - stems["drums"] - stems["bass"]
+                stems["other"] = (backing_bed - stems["guitar"] - stems["piano"]).astype(np.float32)
+                bed_snr = compute_reconstruction_snr_db(backing_bed, stems["guitar"] + stems["piano"] + stems["other"])
+
+                if progress_cb:
+                    progress_cb(1.0, "separating", "Cascata BS-RoFormer (2 estágios) concluída.")
+
+                return SeparationResult(
+                    stems=stems,
+                    engine_used=SeparationEngine.BS_ROFORMER_CASCADE.value,
+                    backend_id=self.backend_id,
+                    models_used=[BS_ROFORMER_VOCAL_MODEL, BS_ROFORMER_6S_MODEL],
+                    device=device,
+                    residual_policy="harmonic_bed_instrumental",
+                    harmonic_bed_snr_db=bed_snr,
+                    alignment_lag_samples=lag,
+                    separate_sec=round(time.monotonic() - t0, 2),
+                )
+
+        # Single-pass BS-RoFormer-SW (6 stems)
+        with tempfile.TemporaryDirectory(prefix="maestro_roformer_sw_") as td:
+            out_dir = Path(td) / "out"
+            out_dir.mkdir(parents=True, exist_ok=True)
+            s_files = _run_audio_separator_stage(
+                input_wav=request.canonical_wav_path,
+                output_dir=out_dir,
+                model_name=BS_ROFORMER_6S_MODEL,
+                models_dir=models_dir,
+                sr=sr,
+                stage_pct_start=0.05,
+                stage_pct_end=0.95,
+                stage_label="Separação 6 Stems (BS-RoFormer-SW)",
+                progress_cb=progress_cb,
+                cancel_event=cancel_event,
+            )
+            stems = {}
+            for k in CANONICAL_STEMS:
+                if k in s_files:
+                    arr, _ = load_audio_stereo(s_files[k], sr=sr)
+                    stems[k] = pad_or_trim(arr, target_len).astype(np.float32)
+                else:
+                    stems[k] = np.zeros((2, target_len), dtype=np.float32)
+
+            recon_sum = sum(stems[k] for k in CANONICAL_STEMS)
+            lag = measure_alignment_lag(full_audio, recon_sum, max_lag_samples=2048)
+            if lag != 0:
+                logger.warning("Correcting BS-RoFormer-SW alignment lag of %d samples", lag)
+                for k in CANONICAL_STEMS:
+                    stems[k] = shift_audio_samples(stems[k], lag)
+
+            bed_ref = stems["guitar"] + stems["piano"] + stems["other"]
+            bed_snr = compute_reconstruction_snr_db(bed_ref, stems["guitar"] + stems["piano"] + stems["other"])
+
+            if progress_cb:
+                progress_cb(1.0, "separating", "Separação BS-RoFormer-SW concluída.")
+
+            return SeparationResult(
+                stems=stems,
+                engine_used=SeparationEngine.BS_ROFORMER_SW.value,
+                backend_id=self.backend_id,
+                models_used=[BS_ROFORMER_6S_MODEL],
+                device=device,
+                residual_policy="direct_sw",
+                harmonic_bed_snr_db=bed_snr,
+                alignment_lag_samples=lag,
+                separate_sec=round(time.monotonic() - t0, 2),
+            )
+
+
+class LocalDemucsBackend:
+    backend_id = "local"
+
+    def separate(
+        self,
+        request: SeparationRequest,
+        progress_cb: Optional[ProgressCb] = None,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> SeparationResult:
+        if not is_demucs_available():
+            raise BackendUnavailableError("Demucs não está instalado no ambiente Python.")
+
+        t0 = time.monotonic()
+        model_name = request.engine.value
+        sr = request.sample_rate
+        target_len = request.target_samples
+        device = detect_compute_device()
+        full_audio, _ = load_audio_stereo(request.canonical_wav_path, sr=sr)
+        full_audio = pad_or_trim(full_audio, target_len)
+
+        if progress_cb:
+            progress_cb(0.10, "separating", f"Executando Demucs ({model_name}, {device.upper()})...")
+
+        with tempfile.TemporaryDirectory(prefix="maestro_demucs_") as tmpdir:
+            tmp_path = Path(tmpdir)
+            cmd = [
+                sys.executable, "-m", "demucs",
+                "-n", model_name,
+                "-o", str(tmp_path),
+                "--float32",
+                str(request.canonical_wav_path),
+            ]
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                start_new_session=True,
+            )
+            try:
+                while proc.poll() is None:
+                    if cancel_event is not None and cancel_event.is_set():
+                        _terminate_process_group(proc)
+                        raise SeparationCancelledError("Separação Demucs cancelada pelo usuário.")
+                    time.sleep(0.25)
+                stderr_tail = proc.stderr.read()[-800:] if proc.stderr is not None else ""
+                rc = proc.wait()
+            finally:
+                _terminate_process_group(proc)
+
+            if rc != 0:
+                raise SeparationError(f"Falha no Demucs ({model_name}): {stderr_tail}")
+
+            if progress_cb:
+                progress_cb(0.85, "separating", "Carregando stems separados pelo Demucs...")
+
+            model_dir = tmp_path / model_name
+            subdirs = [d for d in model_dir.iterdir() if d.is_dir()]
+            if not subdirs:
+                raise SeparationError("Demucs não produziu arquivos de saída.")
+            track_dir = subdirs[0]
+
+            stems: Dict[str, np.ndarray] = {}
+            for stem_file in track_dir.glob("*.wav"):
+                key = stem_file.stem.lower()
+                arr, _ = load_audio_stereo(stem_file, sr=sr)
+                stems[key] = pad_or_trim(arr, target_len).astype(np.float32)
+
+            if model_name != "htdemucs_6s" and "other" in stems:
+                other_full = stems["other"]
+                stems.setdefault("piano", _bandpass(other_full, sr, 180.0, 1400.0, order=4))
+                stems.setdefault("guitar", _bandpass(other_full, sr, 1400.0, 4800.0, order=4))
+                stems["other"] = (other_full - stems["piano"] - stems["guitar"]).astype(np.float32)
+
+            for key in CANONICAL_STEMS:
+                if key not in stems:
+                    stems[key] = np.zeros((2, target_len), dtype=np.float32)
+
+            recon_sum = sum(stems[k] for k in CANONICAL_STEMS)
+            lag = measure_alignment_lag(full_audio, recon_sum, max_lag_samples=2048)
+            if lag != 0:
+                for key in CANONICAL_STEMS:
+                    stems[key] = shift_audio_samples(stems[key], lag)
+            snr = compute_reconstruction_snr_db(full_audio, sum(stems[k] for k in CANONICAL_STEMS))
+
+            if progress_cb:
+                progress_cb(1.0, "separating", f"Separação Demucs ({model_name}) concluída.")
+
+            return SeparationResult(
+                stems=stems,
+                engine_used=model_name,
+                backend_id=self.backend_id,
+                models_used=[model_name],
+                device=device,
+                residual_policy="demucs_direct",
+                harmonic_bed_snr_db=snr,
+                alignment_lag_samples=lag,
+                separate_sec=round(time.monotonic() - t0, 2),
+            )
+
+
+class LocalFastDspBackend:
+    backend_id = "local"
+
+    def separate(
+        self,
+        request: SeparationRequest,
+        progress_cb: Optional[ProgressCb] = None,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> SeparationResult:
+        t0 = time.monotonic()
+        sr = request.sample_rate
+        audio, _ = load_audio_stereo(request.canonical_wav_path, sr=sr)
+        audio = pad_or_trim(audio, request.target_samples)
+        _check_cancelled(cancel_event)
+
+        if progress_cb:
+            progress_cb(0.15, "separating", "Separando transientes percussivos e conteúdo harmônico (HPSS)...")
+
+        left, right = audio[0], audio[1]
+        n_fft = 2048
+        hop = 512
+        D_l = librosa.stft(left, n_fft=n_fft, hop_length=hop)
+        D_r = librosa.stft(right, n_fft=n_fft, hop_length=hop)
+
+        H_l, P_l = librosa.decompose.hpss(D_l, margin=(1.4, 2.2))
+        H_r, P_r = librosa.decompose.hpss(D_r, margin=(1.4, 2.2))
+        _check_cancelled(cancel_event)
+
+        perc_l = librosa.istft(P_l, hop_length=hop, length=len(left))
+        perc_r = librosa.istft(P_r, hop_length=hop, length=len(right))
+        harm_l = librosa.istft(H_l, hop_length=hop, length=len(left))
+        harm_r = librosa.istft(H_r, hop_length=hop, length=len(right))
+
+        drums = np.stack([perc_l, perc_r], axis=0).astype(np.float32)
+        harm = np.stack([harm_l, harm_r], axis=0).astype(np.float32)
+
+        if progress_cb:
+            progress_cb(0.55, "separating", "Isolando graves (baixo), centro vocal e camadas instrumentais...")
+
+        bass = _bandpass(harm, sr, 24.0, 195.0, order=4)
+        harm_above_bass = harm - bass
+        h_mid = 0.5 * (harm_above_bass[0] + harm_above_bass[1])
+        h_side = 0.5 * (harm_above_bass[0] - harm_above_bass[1])
+
+        vocals_mid = _bandpass(h_mid, sr, 240.0, 3800.0, order=4) * 0.78
+        vocals = np.stack([vocals_mid, vocals_mid], axis=0).astype(np.float32)
+
+        rem_mid = h_mid - vocals_mid
+        rem_harm = np.stack([rem_mid + h_side, rem_mid - h_side], axis=0).astype(np.float32)
+
+        piano = _bandpass(rem_harm, sr, 190.0, 1350.0, order=4)
+        guitar = _bandpass(rem_harm, sr, 1350.0, 4800.0, order=4)
+        other = (rem_harm - piano - guitar).astype(np.float32)
+
+        stems = {
+            "drums": drums,
+            "bass": bass.astype(np.float32),
+            "guitar": guitar.astype(np.float32),
+            "piano": piano.astype(np.float32),
+            "vocals": vocals,
+            "other": other,
+        }
+        snr = compute_reconstruction_snr_db(rem_harm, piano + guitar + other)
+
+        if progress_cb:
+            progress_cb(1.0, "separating", "Separação DSP de 6 stems concluída.")
+
+        return SeparationResult(
+            stems=stems,
+            engine_used=SeparationEngine.FAST_DSP.value,
+            backend_id=self.backend_id,
+            models_used=["fast_dsp_hpss"],
+            device="cpu",
+            residual_policy="harmonic_bed_dsp",
+            harmonic_bed_snr_db=snr,
+            alignment_lag_samples=0,
+            separate_sec=round(time.monotonic() - t0, 2),
+        )
+
+
+def select_backend(engine: SeparationEngine) -> SeparationBackend:
+    if engine in (SeparationEngine.BS_ROFORMER_CASCADE, SeparationEngine.BS_ROFORMER_SW):
+        return LocalAudioSeparatorBackend()
+    if engine in (SeparationEngine.HTDEMUCS_6S, SeparationEngine.HTDEMUCS):
+        return LocalDemucsBackend()
+    return LocalFastDspBackend()

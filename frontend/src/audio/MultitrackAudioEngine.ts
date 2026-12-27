@@ -58,11 +58,15 @@ export class MultitrackAudioEngine {
     const ctx = this.ensureContext();
     this.mixStates = { ...mixStates };
 
-    // Disconnect old tracks
+    // Disconnect & drop old AudioBuffer references before decoding new ones
     for (const tr of this.tracks.values()) {
       try {
         tr.gainNode.disconnect();
         tr.panNode.disconnect();
+        if (tr.source) {
+          tr.source.buffer = null;
+          tr.source.disconnect();
+        }
       } catch {
         // ignore
       }
@@ -116,9 +120,13 @@ export class MultitrackAudioEngine {
       panNode.connect(this.masterGain!);
       this.tracks.set(trackId, { buffer: audioBuf, gainNode, panNode });
     }
-    this.durationSec = Math.max(this.durationSec, audioBuf.duration);
+    let maxDur = 0;
+    for (const tr of this.tracks.values()) {
+      maxDur = Math.max(maxDur, tr.buffer.duration);
+    }
+    this.durationSec = maxDur || audioBuf.duration;
     this.applyAllMixStates();
-    if (wasPlaying) this.play(pos);
+    if (wasPlaying) this.play(Math.min(pos, this.durationSec));
   }
 
   async playVoicePreview(wavBytes: ArrayBuffer): Promise<void> {

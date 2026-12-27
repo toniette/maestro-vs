@@ -45,11 +45,14 @@ def test_end_to_end_demo_pipeline(tmp_path: Path):
     assert project.total_bars >= 20
     assert project.count_in_duration_sec > 1.5
 
-    # Verify all 8 tracks generated with identical duration
+    # Verify all 8 tracks generated with exact 0-sample length parity
     track_ids = [t.id for t in project.tracks]
     assert track_ids == ["click", "regencia", "drums", "bass", "guitar", "piano", "vocals", "other"]
     durations = [t.duration_sec for t in project.tracks]
     assert max(durations) - min(durations) < 0.01, f"Durações desalinhadas: {durations}"
+    studio_tracks_dir = tmp_path / "projects" / project.project_id / "tracks"
+    studio_frames = {t.filename: sf.info(str(studio_tracks_dir / t.filename)).frames for t in project.tracks}
+    assert len(set(studio_frames.values())) == 1, f"Faixas do estúdio com samples divergentes: {studio_frames}"
 
     # Verify rich Portuguese regência cues detected (structure + musical events)
     cue_labels = [c.display_label for c in project.cues]
@@ -112,3 +115,116 @@ def test_health_endpoint_reports_tts_capabilities():
     offline_voices = [v for v in data["voices"] if v["id"] == "offline-espeak-pt-br"]
     assert len(offline_voices) == 1
     assert offline_voices[0]["available"] == data["espeak_available"]
+
+
+def test_rubberband_warp_uses_cli_without_fallback(monkeypatch):
+    import shutil
+    import numpy as np
+    import pytest
+    from maestro_engine import tempo_quantizer
+
+    if shutil.which("rubberband") is None:
+        pytest.skip("rubberband binary not available")
+
+    def _fail_fallback(*args, **kwargs):
+        raise AssertionError("Should not fall back to librosa when rubberband is available")
+
+    monkeypatch.setattr(tempo_quantizer, "_warp_audio_librosa_fallback", _fail_fallback)
+
+    sr = 44100
+    t = np.linspace(0.0, 1.0, sr, endpoint=False, dtype=np.float32)
+    wave = 0.25 * np.sin(2.0 * np.pi * 440.0 * t)
+    stereo = np.stack([wave, wave], axis=0)
+
+    warped = tempo_quantizer._warp_audio_rubberband(
+        stereo,
+        sr=sr,
+        timemap_pairs=[(0, 0), (22050, 20000), (44100, 40000)],
+        is_percussive=True,
+    )
+    assert warped.shape == (2, 40000)
+
+
+def test_regencia_falls_back_from_invalid_voice_to_neural(tmp_path: Path, monkeypatch):
+    import numpy as np
+    from maestro_engine import regencia_generator as rg
+    from maestro_engine.audio_io import save_audio_wav
+
+    called_voices = []
+
+    def _fake_edge_tts(text: str, voice: str, rate: str, out_wav: Path, sr: int) -> bool:
+        called_voices.append(voice)
+        if voice == "pt-BR-AntonioNeural":
+            t = np.linspace(0.0, 0.45, int(sr * 0.45), endpoint=False, dtype=np.float32)
+            # Distinct non-660Hz voice-like waveform
+            wave = (0.35 * np.sin(2.0 * np.pi * 220.0 * t) + 0.15 * np.sin(2.0 * np.pi * 440.0 * t)).astype(np.float32)
+            save_audio_wav(out_wav, np.stack([wave, wave], axis=0), sr=sr, bit_depth=16)
+            return True
+        return False
+
+    monkeypatch.setattr(rg, "_synth_edge_tts_to_wav", _fake_edge_tts)
+
+    clip = rg.synthesize_cue_phrase(
+        text="Refrão",
+        voice="pt-BR-FabioNeural",
+        rate="+12%",
+        sr=44100,
+        cache_dir=tmp_path / "tts_cache",
+    )
+    assert called_voices == ["pt-BR-AntonioNeural"]
+    assert len(clip) > int(44100 * 0.30)  # Longer than 0.16s beep fallback
+    assert any((tmp_path / "tts_cache").glob("cue_*.wav"))
+
+
+def test_constant_87bpm_syncopated_groove_stays_single_region():
+    import numpy as np
+    from maestro_engine.tempo_quantizer import analyze_tempo_regions
+
+    sr = 44100
+    bpm = 87.0
+    beat_dur = 60.0 / bpm
+    duration_sec = 36.0
+    n_samples = int(duration_sec * sr)
+
+    drums = np.zeros((2, n_samples), dtype=np.float32)
+    bass = np.zeros((2, n_samples), dtype=np.float32)
+
+    def add_kick(idx: int, amp: float = 0.8):
+        dur = int(0.14 * sr)
+        if idx < 0 or idx >= n_samples:
+            return
+        t = np.arange(min(dur, n_samples - idx)) / sr
+        f = 135.0 * np.exp(-t * 28.0) + 48.0
+        w = (np.sin(2.0 * np.pi * np.cumsum(f) / sr) * np.exp(-t * 15.0) * amp).astype(np.float32)
+        drums[:, idx : idx + len(w)] += w
+
+    def add_click(idx: int, amp: float = 0.45):
+        dur = int(0.05 * sr)
+        if idx < 0 or idx >= n_samples:
+            return
+        t = np.arange(min(dur, n_samples - idx)) / sr
+        w = (np.sin(2.0 * np.pi * 1200.0 * t) * np.exp(-t * 60.0) * amp).astype(np.float32)
+        drums[:, idx : idx + len(w)] += w
+
+    # 87 BPM 4/4 groove with dotted-eighth (0.75 beat => 116 BPM alias!) syncopated hits
+    total_beats = int(duration_sec / beat_dur)
+    for b in range(total_beats):
+        t_b = b * beat_dur
+        beat_in_bar = b % 4
+        add_kick(int(t_b * sr), amp=0.95 if beat_in_bar == 0 else 0.72)
+        # Strong dotted-eighth syncopation on every 0.75 beat inside the bar
+        if beat_in_bar in (0, 2):
+            add_click(int((t_b + 0.75 * beat_dur) * sr), amp=0.6)
+            add_click(int((t_b + 1.50 * beat_dur) * sr), amp=0.55)
+        if beat_in_bar in (1, 3):
+            add_click(int(t_b * sr), amp=0.4)
+
+    res = analyze_tempo_regions(
+        stems={"drums": drums, "bass": bass},
+        full_audio=drums,
+        sr=sr,
+        count_in_bars=1,
+        tempo_change_sensitivity=0.6,
+    )
+    assert len(res.regions) == 1, f"Expected 1 steady region, got {res.regions}"
+    assert 86.0 <= res.regions[0].target_bpm <= 88.0, f"Expected ~87 BPM, got {res.regions[0].target_bpm}"
