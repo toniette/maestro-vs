@@ -1,0 +1,24 @@
+{
+  "name": "maestro-vs",
+  "version": "1.0.0",
+  "description": "MaestroVS — Criador Desktop de VS Multipista com Mapa de Andamento, Quantização por Região, Click e Regência",
+  "main": "electron/main.js",
+  "author": "MaestroVS",
+  "license": "MIT",
+  "scripts": {
+    "dev:engine": "PYTHONPATH=engine engine/.venv/bin/python -m maestro_engine.server",
+    "dev:frontend": "npm --prefix frontend run dev",
+    "build:frontend": "npm --prefix frontend run build",
+    "electron:dev": "concurrently -k \"npm run dev:engine\" \"npm run dev:frontend\" \"wait-on http://127.0.0.1:5173 http://127.0.0.1:8765/api/health && MAESTRO_DEV_URL=http://127.0.0.1:5173 electron .\"",
+    "electron:start": "npm run build:frontend && electron .",
+    "dist:win": "npm run build:frontend && electron-builder --win",
+    "dist:mac": "npm run build:frontend && electron-builder --mac",
+    "dist:linux": "npm run build:frontend && electron-builder --linux"
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.0",
+    "electron": "^33.2.0",
+    "electron-builder": "^25.1.8",
+    "wait-on": "^8.0.1"
+  }
+}

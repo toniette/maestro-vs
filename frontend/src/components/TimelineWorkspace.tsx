@@ -1,0 +1,446 @@
+import React, { useMemo, useRef } from "react";
+import { Activity, Headphones, Layers, Mic, ZoomIn, ZoomOut } from "lucide-react";
+import type { CueEvent, ProjectMap, TempoRegion, TrackMixState } from "../types";
+import { TrackHeader } from "./TrackHeader";
+
+interface TimelineWorkspaceProps {
+  project: ProjectMap;
+  mixStates: Record<string, TrackMixState>;
+  onChangeMix: (trackId: string, patch: Partial<TrackMixState>) => void;
+  onApplyStageSplit: () => void;
+  onResetStereoPan: () => void;
+  currentTime: number;
+  zoomPps: number; // pixels per second
+  onZoomChange: (pps: number) => void;
+  selectedRegionId: string | null;
+  onSelectRegion: (id: string) => void;
+  selectedCueId: string | null;
+  onSelectCue: (id: string) => void;
+  onSeek: (sec: number) => void;
+  isLoadingAudio: boolean;
+}
+
+const WaveformSvg: React.FC<{
+  peaks: number[];
+  width: number;
+  height: number;
+  color: string;
+}> = React.memo(({ peaks, width, height, color }) => {
+  const pathD = useMemo(() => {
+    if (!peaks.length) return "";
+    const mid = height / 2;
+    const maxAmp = mid - 5;
+    const step = width / peaks.length;
+    let d = "";
+    for (let i = 0; i < peaks.length; i++) {
+      const x = (i * step).toFixed(1);
+      const amp = Math.max(0.8, peaks[i] * maxAmp);
+      const y1 = (mid - amp).toFixed(1);
+      const y2 = (mid + amp).toFixed(1);
+      d += `M${x} ${y1}V${y2}`;
+    }
+    return d;
+  }, [peaks, width, height]);
+
+  return (
+    <svg width={width} height={height} style={{ display: "block" }}>
+      <line x1={0} y1={height / 2} x2={width} y2={height / 2} stroke="rgba(255,255,255,0.06)" />
+      <path d={pathD} stroke={color} strokeWidth={Math.max(1.1, width / Math.max(1, peaks.length) * 0.72)} opacity={0.86} />
+    </svg>
+  );
+});
+
+export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
+  project,
+  mixStates,
+  onChangeMix,
+  onApplyStageSplit,
+  onResetStereoPan,
+  currentTime,
+  zoomPps,
+  onZoomChange,
+  selectedRegionId,
+  onSelectRegion,
+  selectedCueId,
+  onSelectCue,
+  onSeek,
+  isLoadingAudio,
+}) => {
+  const headersRef = useRef<HTMLDivElement | null>(null);
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+
+  const totalWidth = Math.max(920, Math.ceil(project.total_duration_sec * zoomPps) + 40);
+  const px = (sec: number) => sec * zoomPps;
+
+  // Keep vertical scrolling synced between headers and timeline lanes
+  const handleTimelineScroll = () => {
+    if (scrollRef.current && headersRef.current) {
+      headersRef.current.scrollTop = scrollRef.current.scrollTop;
+    }
+  };
+
+  const handleHeaderScroll = () => {
+    if (scrollRef.current && headersRef.current) {
+      scrollRef.current.scrollTop = headersRef.current.scrollTop;
+    }
+  };
+
+  const handleClickSeek = (e: React.MouseEvent<HTMLDivElement>) => {
+    const rect = e.currentTarget.getBoundingClientRect();
+    const x = e.clientX - rect.left;
+    const t = Math.max(0, Math.min(project.total_duration_sec, x / zoomPps));
+    onSeek(t);
+  };
+
+  // BPM curve path (original raw BPM vs quantized flat region BPM)
+  const bpmPlot = useMemo(() => {
+    const pts = project.bpm_curve;
+    if (!pts.length) return { rawPath: "", quantPath: "", minBpm: 60, maxBpm: 160 };
+    const allVals = pts.flatMap((p) => [p.raw_bpm, p.quantized_bpm]);
+    const minBpm = Math.floor(Math.min(...allVals) - 8);
+    const maxBpm = Math.ceil(Math.max(...allVals) + 8);
+    const span = Math.max(10, maxBpm - minBpm);
+    const h = 54;
+    const mapY = (bpm: number) => h - 8 - ((bpm - minBpm) / span) * (h - 16);
+
+    const rawCoords = pts.map((p) => `${(p.time_quant * zoomPps).toFixed(1)},${mapY(p.raw_bpm).toFixed(1)}`);
+    const rawPath = `M${rawCoords.join(" L")}`;
+
+    // Stepped flat quantized line across regions
+    let quantPath = "";
+    project.regions.forEach((reg, idx) => {
+      const x0 = (reg.start_time_quant * zoomPps).toFixed(1);
+      const x1 = (reg.end_time_quant * zoomPps).toFixed(1);
+      const y = mapY(reg.target_bpm).toFixed(1);
+      quantPath += idx === 0 ? `M${x0},${y} L${x1},${y}` : ` L${x0},${y} L${x1},${y}`;
+    });
+
+    return { rawPath, quantPath, minBpm, maxBpm };
+  }, [project.bpm_curve, project.regions, zoomPps]);
+
+  // Arrange cues into 3 clean vertical rows to avoid visual text collision on dense transitions
+  const laidOutCues = useMemo(() => {
+    const sorted = [...project.cues].sort((a, b) => a.time_quant - b.time_quant);
+    const rowLastX = [-999, -999, -999];
+    return sorted.map((cue) => {
+      const x = cue.time_quant * zoomPps;
+      const approxWidth = Math.max(68, cue.display_label.length * 6.8 + 18);
+      let row = 0;
+      const freeRow = rowLastX.findIndex((lastX) => x >= lastX + 6);
+      if (freeRow >= 0) {
+        row = freeRow;
+      } else {
+        // Pick whichever row ends earliest
+        row = rowLastX.indexOf(Math.min(...rowLastX));
+      }
+      rowLastX[row] = x + approxWidth;
+      return { cue, x, speakX: cue.speak_time_quant * zoomPps, row };
+    });
+  }, [project.cues, zoomPps]);
+
+  const anySolo = useMemo(() => Object.values(mixStates).some((m) => m.solo), [mixStates]);
+  const totalCanvasHeight = 30 + 46 + 54 + 76 + project.tracks.length * 68;
+
+  return (
+    <section className="timeline-container">
+      <div className="timeline-toolbar">
+        <div className="toolbar-group">
+          <span className="badge-stat">
+            Regiões: <strong>{project.regions.length}</strong>
+          </span>
+          <span className="badge-stat">
+            Compassos: <strong>{project.total_bars}</strong>
+          </span>
+          <span className="badge-stat">
+            Cues Regência: <strong>{project.cues.filter((c) => c.enabled).length}</strong>
+          </span>
+          <span className="badge-stat">
+            Motor: <strong>{project.separation_engine_used}</strong>
+          </span>
+          {isLoadingAudio && (
+            <span className="status-pill warn">Carregando buffers de áudio...</span>
+          )}
+        </div>
+
+        <div className="toolbar-group">
+          <button
+            className="btn btn-secondary btn-sm"
+            onClick={onApplyStageSplit}
+            title="Joga Click + Regência para L e Stems do VS para R (monitoração de palco)"
+          >
+            <Headphones size={13} />
+            Split Palco L/R
+          </button>
+          <button
+            className="btn btn-secondary btn-sm"
+            onClick={onResetStereoPan}
+            title="Centralizar Pan de todos os stems"
+          >
+            Estéreo C
+          </button>
+          <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
+            <button
+              className="btn btn-secondary btn-icon"
+              onClick={() => onZoomChange(Math.max(10, zoomPps * 0.75))}
+              title="Diminuir zoom da timeline"
+            >
+              <ZoomOut size={14} />
+            </button>
+            <span className="badge-stat" style={{ minWidth: 52, justifyContent: "center" }}>
+              {Math.round(zoomPps)}px
+            </span>
+            <button
+              className="btn btn-secondary btn-icon"
+              onClick={() => onZoomChange(Math.min(120, zoomPps * 1.33))}
+              title="Aumentar zoom da timeline"
+            >
+              <ZoomIn size={14} />
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <div className="timeline-split">
+        {/* Left Fixed Channel Strip Headers */}
+        <div className="track-headers-col" ref={headersRef} onScroll={handleHeaderScroll}>
+          <div className="lane-header ruler-h">
+            <span>Grade / Compassos</span>
+            <span>{project.count_in_bars} pré</span>
+          </div>
+          <div className="lane-header regions-h">
+            <span style={{ display: "flex", alignItems: "center", gap: 6 }}>
+              <Layers size={12} color="#f59e0b" /> Regiões de Andamento
+            </span>
+          </div>
+          <div className="lane-header bpm-h" style={{ flexDirection: "column", alignItems: "flex-start", justifyContent: "center", gap: 3 }}>
+            <span style={{ display: "flex", alignItems: "center", gap: 6 }}>
+              <Activity size={12} color="#10b981" /> Curva BPM
+            </span>
+            <div style={{ display: "flex", gap: 10, fontSize: 9.5, fontFamily: "var(--font-mono)", textTransform: "none", letterSpacing: 0 }}>
+              <span style={{ color: "#94a3b8" }}>--- Original</span>
+              <span style={{ color: "#10b981" }}>━ Quantizado</span>
+            </div>
+          </div>
+          <div className="lane-header cues-h">
+            <span style={{ display: "flex", alignItems: "center", gap: 6 }}>
+              <Mic size={12} color="#38bdf8" /> Mapa de Regência
+            </span>
+          </div>
+
+          {project.tracks.map((tr) => (
+            <TrackHeader
+              key={tr.id}
+              track={tr}
+              mix={
+                mixStates[tr.id] ?? {
+                  volume: tr.default_volume,
+                  pan: tr.default_pan,
+                  muted: false,
+                  solo: false,
+                }
+              }
+              onChangeMix={onChangeMix}
+            />
+          ))}
+        </div>
+
+        {/* Right Scrollable Multi-Lane Canvas */}
+        <div className="timeline-scroll" ref={scrollRef} onScroll={handleTimelineScroll}>
+          <div className="timeline-canvas-inner" style={{ width: totalWidth, height: totalCanvasHeight }}>
+            {/* Count-in shaded zone */}
+            {project.count_in_duration_sec > 0 && (
+              <div
+                className="count-in-shade"
+                style={{ width: px(project.count_in_duration_sec) }}
+              />
+            )}
+
+            {/* Vertical Bar & Beat Grid Overlay */}
+            <svg className="timeline-grid-svg" width={totalWidth} height={totalCanvasHeight}>
+              {project.beat_times_quant.map((bt, idx) => (
+                <line
+                  key={`beat-${idx}`}
+                  x1={px(bt)}
+                  y1={30}
+                  x2={px(bt)}
+                  y2={totalCanvasHeight}
+                  stroke="rgba(255,255,255,0.035)"
+                  strokeWidth={1}
+                />
+              ))}
+              {project.bar_start_times_quant.map((bt, idx) => (
+                <line
+                  key={`bar-${idx}`}
+                  x1={px(bt)}
+                  y1={0}
+                  x2={px(bt)}
+                  y2={totalCanvasHeight}
+                  stroke={idx % 4 === 0 ? "rgba(255,255,255,0.14)" : "rgba(255,255,255,0.07)"}
+                  strokeWidth={1}
+                />
+              ))}
+            </svg>
+
+            {/* 1. Bar Ruler */}
+            <div className="lane-row ruler-row" onClick={handleClickSeek}>
+              {project.count_in_duration_sec > 0 && (
+                <span
+                  style={{
+                    position: "absolute",
+                    left: 6,
+                    top: 7,
+                    fontSize: 10,
+                    fontFamily: "var(--font-mono)",
+                    color: "#f59e0b",
+                    fontWeight: 700,
+                  }}
+                >
+                  PRE ({project.count_in_bars}c)
+                </span>
+              )}
+              {project.bar_start_times_quant.map((bt, idx) => {
+                // Skip dense labels when zoomed out
+                const step = zoomPps < 18 ? 4 : zoomPps < 32 ? 2 : 1;
+                if (idx % step !== 0) return null;
+                return (
+                  <span
+                    key={`lbl-${idx}`}
+                    style={{
+                      position: "absolute",
+                      left: px(bt) + 4,
+                      top: 7,
+                      fontSize: 10.5,
+                      fontFamily: "var(--font-mono)",
+                      color: idx % 4 === 0 ? "#cbd5e1" : "#64748b",
+                      fontWeight: idx % 4 === 0 ? 700 : 500,
+                    }}
+                  >
+                    {idx + 1}
+                  </span>
+                );
+              })}
+            </div>
+
+            {/* 2. Tempo Regions Lane */}
+            <div className="lane-row regions-row">
+              {project.regions.map((reg: TempoRegion) => {
+                const left = px(reg.start_time_quant);
+                const width = Math.max(24, px(reg.end_time_quant - reg.start_time_quant) - 2);
+                const isSel = reg.id === selectedRegionId;
+                return (
+                  <div
+                    key={reg.id}
+                    className={`region-block ${isSel ? "selected" : ""}`}
+                    style={{
+                      left,
+                      width,
+                      background: `linear-gradient(180deg, ${reg.color}dd 0%, ${reg.color}99 100%)`,
+                    }}
+                    onClick={() => onSelectRegion(reg.id)}
+                    title={`${reg.name} · Quantizado: ${reg.target_bpm} BPM (Original: ${reg.original_bpm} BPM) · Compassos ${reg.start_bar}–${reg.end_bar - 1}`}
+                  >
+                    <div className="region-block-title">{reg.name}</div>
+                    <div className="region-block-meta">
+                      {reg.target_bpm.toFixed(0)} BPM · {reg.time_signature_num}/{reg.time_signature_den} · c.{reg.start_bar}–{reg.end_bar - 1}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+
+            {/* 3. BPM Curve Comparison Lane */}
+            <div className="lane-row bpm-row" onClick={handleClickSeek}>
+              <svg width={totalWidth} height={54} style={{ display: "block" }}>
+                <path
+                  d={bpmPlot.rawPath}
+                  fill="none"
+                  stroke="#94a3b8"
+                  strokeWidth={1.4}
+                  strokeDasharray="4 3"
+                  opacity={0.75}
+                />
+                <path
+                  d={bpmPlot.quantPath}
+                  fill="none"
+                  stroke="#10b981"
+                  strokeWidth={2.3}
+                />
+              </svg>
+            </div>
+
+            {/* 4. Regência Cues Lane */}
+            <div className="lane-row cues-row">
+              {laidOutCues.map(({ cue, x, speakX, row }) => {
+                const isSel = cue.id === selectedCueId;
+                const rowTop = row === 0 ? 4 : row === 1 ? 27 : 50;
+                return (
+                  <React.Fragment key={cue.id}>
+                    {/* Lead-in connector from speak_time to musical event */}
+                    {cue.enabled && x > speakX + 4 && (
+                      <div
+                        style={{
+                          position: "absolute",
+                          left: speakX,
+                          width: x - speakX,
+                          top: rowTop + 9,
+                          height: 1,
+                          background: "rgba(56, 189, 248, 0.45)",
+                          pointerEvents: "none",
+                        }}
+                      />
+                    )}
+                    <button
+                      className={`cue-flag cue-cat-${cue.category} ${isSel ? "selected" : ""} ${
+                        !cue.enabled ? "disabled" : ""
+                      }`}
+                      style={{
+                        left: Math.max(2, x - 2),
+                        top: rowTop,
+                      }}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onSelectCue(cue.id);
+                      }}
+                      title={`${cue.text} · Evento em Compasso ${cue.event_bar}:${cue.event_beat} (fala ${cue.lead_beats} tempos antes)`}
+                    >
+                      <span>{cue.display_label}</span>
+                    </button>
+                  </React.Fragment>
+                );
+              })}
+            </div>
+
+            {/* 5. Multitrack Waveforms */}
+            {project.tracks.map((tr) => {
+              const st = mixStates[tr.id];
+              const isAudiblyMuted = st ? st.muted || (anySolo && !st.solo) : false;
+              const trackWidth = px(tr.duration_sec || project.total_duration_sec);
+              return (
+                <div
+                  key={tr.id}
+                  className={`lane-row track-row ${isAudiblyMuted ? "track-muted" : ""}`}
+                  onClick={handleClickSeek}
+                >
+                  <WaveformSvg
+                    peaks={tr.peaks}
+                    width={Math.max(40, trackWidth)}
+                    height={68}
+                    color={tr.color}
+                  />
+                </div>
+              );
+            })}
+
+            {/* Playhead */}
+            <div
+              className="playhead-line"
+              style={{ transform: `translateX(${px(currentTime)}px)` }}
+            >
+              <div className="playhead-cap" />
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  );
+};

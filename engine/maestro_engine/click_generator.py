@@ -1,0 +1,118 @@
+from __future__ import annotations
+
+from typing import List, Tuple
+
+import numpy as np
+
+from .models import ClickPreset, ClickSettings, ClickSubdivision, TempoRegion
+
+
+def _synth_click_sample(sr: int, preset: ClickPreset, accent: bool, sub: bool = False) -> np.ndarray:
+    """Synthesize crisp studio metronome samples (downbeat accent, main beat, or subdivision)."""
+    if preset == ClickPreset.ABLETON_WOOD:
+        freq = 1760.0 if accent else (1175.0 if not sub else 880.0)
+        dur = 0.042 if not sub else 0.025
+        t = np.linspace(0.0, dur, int(sr * dur), endpoint=False)
+        # Warm pitched woodblock / Ableton classic sine + 2nd harmonic + snappy click transient
+        env = np.exp(-t * (95.0 if not sub else 140.0))
+        attack = np.minimum(1.0, t / 0.0012)
+        wave = (
+            0.78 * np.sin(2 * np.pi * freq * t)
+            + 0.18 * np.sin(2 * np.pi * (freq * 2.42) * t) * np.exp(-t * 190.0)
+            + 0.12 * np.sin(2 * np.pi * (freq * 0.5) * t)
+        ) * env * attack
+        gain = 0.95 if accent else (0.68 if not sub else 0.34)
+        return (wave * gain).astype(np.float32)
+
+    if preset == ClickPreset.DIGITAL_BEEP:
+        freq = 2000.0 if accent else (1000.0 if not sub else 750.0)
+        dur = 0.032 if not sub else 0.018
+        t = np.linspace(0.0, dur, int(sr * dur), endpoint=False)
+        env = np.minimum(1.0, t / 0.001) * np.minimum(1.0, (dur - t) / 0.004)
+        wave = np.sin(2 * np.pi * freq * t) * env
+        gain = 0.85 if accent else (0.60 if not sub else 0.30)
+        return (wave * gain).astype(np.float32)
+
+    if preset == ClickPreset.COWBELL:
+        f1 = 800.0 if accent else 560.0
+        f2 = 1200.0 if accent else 845.0
+        dur = 0.065 if not sub else 0.030
+        t = np.linspace(0.0, dur, int(sr * dur), endpoint=False)
+        env = np.exp(-t * (55.0 if not sub else 120.0)) * np.minimum(1.0, t / 0.0008)
+        sq = 0.5 * np.sign(np.sin(2 * np.pi * f1 * t)) + 0.5 * np.sign(np.sin(2 * np.pi * f2 * t))
+        wave = np.tanh(sq * 0.8) * env
+        gain = 0.72 if accent else (0.50 if not sub else 0.25)
+        return (wave * gain).astype(np.float32)
+
+    # RIMSHOT
+    dur = 0.038 if not sub else 0.022
+    t = np.linspace(0.0, dur, int(sr * dur), endpoint=False)
+    rng = np.random.default_rng(42 if accent else 7)
+    noise = rng.standard_normal(len(t))
+    freq = 1650.0 if accent else 1120.0
+    env = np.exp(-t * 110.0) * np.minimum(1.0, t / 0.0006)
+    wave = (0.55 * np.sin(2 * np.pi * freq * t) + 0.45 * noise * np.exp(-t * 210.0)) * env
+    gain = 0.90 if accent else (0.62 if not sub else 0.30)
+    return (wave * gain).astype(np.float32)
+
+
+def generate_click_track(
+    regions: List[TempoRegion],
+    total_duration_sec: float,
+    count_in_bars: int,
+    sr: int,
+    settings: ClickSettings,
+) -> np.ndarray:
+    """
+    Generate a zero-drift stereo click track following every tempo region & time signature,
+    including the exact count-in bars at the first region's BPM.
+    """
+    total_samples = max(1, int(round(total_duration_sec * sr)))
+    mono = np.zeros(total_samples, dtype=np.float32)
+
+    hi_hit = _synth_click_sample(sr, settings.preset, accent=settings.accent_downbeat, sub=False)
+    lo_hit = _synth_click_sample(sr, settings.preset, accent=False, sub=False)
+    sub_hit = _synth_click_sample(sr, settings.preset, accent=False, sub=True)
+
+    sub_div = 1
+    if settings.subdivision == ClickSubdivision.EIGHTH:
+        sub_div = 2
+    elif settings.subdivision == ClickSubdivision.SIXTEENTH:
+        sub_div = 4
+
+    def place_hit(sample_idx: int, hit: np.ndarray) -> None:
+        if sample_idx < 0 or sample_idx >= total_samples:
+            return
+        end = min(total_samples, sample_idx + len(hit))
+        mono[sample_idx:end] += hit[: end - sample_idx]
+
+    if not regions:
+        return np.stack([mono, mono], axis=0)
+
+    # 1) Count-in bars at first region's BPM & meter
+    first_reg = regions[0]
+    first_beat_dur = 60.0 / max(30.0, first_reg.target_bpm)
+    t = 0.0
+    for _bar in range(count_in_bars):
+        for b in range(first_reg.time_signature_num):
+            place_hit(int(round(t * sr)), hi_hit if b == 0 else lo_hit)
+            for s in range(1, sub_div):
+                st = t + (s / sub_div) * first_beat_dur
+                place_hit(int(round(st * sr)), sub_hit)
+            t += first_beat_dur
+
+    # 2) All Tempo Regions sequentially (exact quantized beat grid)
+    for reg in regions:
+        beat_dur = 60.0 / max(30.0, reg.target_bpm)
+        n_bars = max(1, reg.end_bar - reg.start_bar)
+        t_reg = reg.start_time_quant
+        for bar_idx in range(n_bars):
+            for b in range(reg.time_signature_num):
+                t_beat = t_reg + (bar_idx * reg.time_signature_num + b) * beat_dur
+                place_hit(int(round(t_beat * sr)), hi_hit if b == 0 else lo_hit)
+                for s in range(1, sub_div):
+                    st = t_beat + (s / sub_div) * beat_dur
+                    place_hit(int(round(st * sr)), sub_hit)
+
+    mono = np.clip(mono * settings.volume, -0.96, 0.96).astype(np.float32)
+    return np.stack([mono, mono], axis=0)

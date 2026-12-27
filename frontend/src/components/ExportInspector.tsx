@@ -1,0 +1,309 @@
+import React, { useState } from "react";
+import { CheckCircle2, Download, FolderOpen, RefreshCw } from "lucide-react";
+import type {
+  ClickPreset,
+  ClickSettings,
+  ClickSubdivision,
+  ExportRequest,
+  ExportResponse,
+  ProjectMap,
+  TrackMixState,
+} from "../types";
+import { apiUrl } from "../api";
+
+interface ExportInspectorProps {
+  project: ProjectMap;
+  clickSettings: ClickSettings;
+  mixStates: Record<string, TrackMixState>;
+  isSavingClick: boolean;
+  isExporting: boolean;
+  lastExport: ExportResponse | null;
+  onChangeClickSettings: (s: ClickSettings) => void;
+  onApplyClick: () => void;
+  onExport: (req: ExportRequest) => void;
+}
+
+export const ExportInspector: React.FC<ExportInspectorProps> = ({
+  project,
+  clickSettings,
+  mixStates,
+  isSavingClick,
+  isExporting,
+  lastExport,
+  onChangeClickSettings,
+  onApplyClick,
+  onExport,
+}) => {
+  const [sampleRate, setSampleRate] = useState<number>(44100);
+  const [bitDepth, setBitDepth] = useState<number>(24);
+  const [includeCombinedGuide, setIncludeCombinedGuide] = useState<boolean>(true);
+  const [includeVsMix, setIncludeVsMix] = useState<boolean>(true);
+  const [excludeVocalsFromMix, setExcludeVocalsFromMix] = useState<boolean>(true);
+  const [selectedTracks, setSelectedTracks] = useState<Record<string, boolean>>(() => {
+    const init: Record<string, boolean> = {};
+    project.tracks.forEach((t) => {
+      init[t.id] = true;
+    });
+    return init;
+  });
+
+  const toggleTrack = (id: string) => {
+    setSelectedTracks((prev) => ({ ...prev, [id]: !prev[id] }));
+  };
+
+  const triggerExport = async (pickFolder: boolean) => {
+    let outputDir: string | null = null;
+    if (pickFolder && window.maestroDesktop) {
+      outputDir = await window.maestroDesktop.pickExportFolder();
+      if (!outputDir) return;
+    }
+
+    const gains: Record<string, number> = {};
+    for (const [k, st] of Object.entries(mixStates)) {
+      gains[k] = st.muted ? 0.0 : st.volume;
+    }
+
+    onExport({
+      output_dir: outputDir,
+      sample_rate: sampleRate,
+      bit_depth: bitDepth,
+      include_tracks: Object.entries(selectedTracks)
+        .filter(([, on]) => on)
+        .map(([id]) => id),
+      include_combined_guide: includeCombinedGuide,
+      include_vs_mix: includeVsMix,
+      exclude_vocals_from_vs_mix: excludeVocalsFromMix,
+      track_gains: gains,
+      as_zip: !outputDir,
+    });
+  };
+
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+      {/* Click Configuration */}
+      <div className="inspector-section">
+        <div className="section-heading">
+          <span>Configurações do Click</span>
+        </div>
+
+        <div className="field-grid">
+          <div className="field">
+            <label>Timbre do Click</label>
+            <select
+              className="select"
+              value={clickSettings.preset}
+              onChange={(e) =>
+                onChangeClickSettings({ ...clickSettings, preset: e.target.value as ClickPreset })
+              }
+            >
+              <option value="ableton_wood">Woodblock</option>
+              <option value="digital_beep">Digital Beep</option>
+              <option value="rimshot">Rimshot</option>
+              <option value="cowbell">Cowbell</option>
+            </select>
+          </div>
+          <div className="field">
+            <label>Subdivisão</label>
+            <select
+              className="select input-mono"
+              value={clickSettings.subdivision}
+              onChange={(e) =>
+                onChangeClickSettings({
+                  ...clickSettings,
+                  subdivision: e.target.value as ClickSubdivision,
+                })
+              }
+            >
+              <option value="1/4">1/4 Semínima</option>
+              <option value="1/8">1/8 Colcheia</option>
+              <option value="1/16">1/16 Semi.</option>
+            </select>
+          </div>
+        </div>
+
+        <div className="field-grid">
+          <div className="field">
+            <label>Pré-Contagem</label>
+            <select
+              className="select input-mono"
+              value={clickSettings.count_in_bars}
+              onChange={(e) =>
+                onChangeClickSettings({
+                  ...clickSettings,
+                  count_in_bars: parseInt(e.target.value, 10),
+                })
+              }
+            >
+              <option value={0}>0 compassos</option>
+              <option value={1}>1 compasso</option>
+              <option value={2}>2 compassos</option>
+            </select>
+          </div>
+          <div className="field" style={{ justifyContent: "flex-end" }}>
+            <label className="checkbox-row">
+              <span>Acentuar T1</span>
+              <input
+                type="checkbox"
+                checked={clickSettings.accent_downbeat}
+                onChange={(e) =>
+                  onChangeClickSettings({ ...clickSettings, accent_downbeat: e.target.checked })
+                }
+              />
+            </label>
+          </div>
+        </div>
+
+        <button
+          id="btn-apply-click"
+          className="btn btn-secondary"
+          disabled={isSavingClick}
+          onClick={onApplyClick}
+        >
+          <RefreshCw size={14} />
+          {isSavingClick ? "Atualizando Click..." : "Atualizar Faixa de Click"}
+        </button>
+      </div>
+
+      {/* Multitrack WAV Export */}
+      <div className="inspector-section">
+        <div className="section-heading">
+          <span>Exportar WAVs Multipista</span>
+        </div>
+
+        <div className="field-grid">
+          <div className="field">
+            <label>Taxa (Hz)</label>
+            <select
+              className="select input-mono"
+              value={sampleRate}
+              onChange={(e) => setSampleRate(parseInt(e.target.value, 10))}
+            >
+              <option value={44100}>44.1 kHz</option>
+              <option value={48000}>48.0 kHz</option>
+            </select>
+          </div>
+          <div className="field">
+            <label>Resolução</label>
+            <select
+              className="select input-mono"
+              value={bitDepth}
+              onChange={(e) => setBitDepth(parseInt(e.target.value, 10))}
+            >
+              <option value={24}>24-bit WAV</option>
+              <option value={16}>16-bit WAV</option>
+            </select>
+          </div>
+        </div>
+
+        <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+          <label style={{ fontSize: 11, color: "var(--text-muted)", marginBottom: 4 }}>
+            Faixas sincronizadas incluídas:
+          </label>
+          {project.tracks.map((tr) => (
+            <label key={tr.id} className="checkbox-row">
+              <span style={{ display: "flex", alignItems: "center", gap: 7 }}>
+                <span className="dot" style={{ background: tr.color }} />
+                {tr.name}
+              </span>
+              <input
+                type="checkbox"
+                checked={!!selectedTracks[tr.id]}
+                onChange={() => toggleTrack(tr.id)}
+              />
+            </label>
+          ))}
+        </div>
+
+        <div style={{ borderTop: "1px solid var(--border-subtle)", paddingTop: 8 }}>
+          <label className="checkbox-row">
+            <span>Gerar Guia combinada (03_Click_e_Regencia.wav)</span>
+            <input
+              type="checkbox"
+              checked={includeCombinedGuide}
+              onChange={(e) => setIncludeCombinedGuide(e.target.checked)}
+            />
+          </label>
+          <label className="checkbox-row">
+            <span>Gerar Mix VS sem Click (10_VS_Mix_Sem_Click.wav)</span>
+            <input
+              type="checkbox"
+              checked={includeVsMix}
+              onChange={(e) => setIncludeVsMix(e.target.checked)}
+            />
+          </label>
+          {includeVsMix && (
+            <label className="checkbox-row" style={{ paddingLeft: 14 }}>
+              <span>Remover Voz principal do Mix VS</span>
+              <input
+                type="checkbox"
+                checked={excludeVocalsFromMix}
+                onChange={(e) => setExcludeVocalsFromMix(e.target.checked)}
+              />
+            </label>
+          )}
+        </div>
+
+        {window.maestroDesktop ? (
+          <button
+            id="btn-export-folder"
+            className="btn btn-primary"
+            disabled={isExporting}
+            onClick={() => void triggerExport(true)}
+          >
+            <FolderOpen size={15} />
+            {isExporting ? "Exportando WAVs..." : "Escolher Pasta e Exportar WAVs"}
+          </button>
+        ) : (
+          <button
+            id="btn-export-zip"
+            className="btn btn-primary"
+            disabled={isExporting}
+            onClick={() => void triggerExport(false)}
+          >
+            <Download size={15} />
+            {isExporting ? "Gerando Pacote WAV..." : "Exportar Pacote VS (.ZIP com WAVs)"}
+          </button>
+        )}
+
+        {lastExport && lastExport.success && (
+          <div
+            style={{
+              background: "var(--accent-emerald-soft)",
+              border: "1px solid rgba(16,185,129,0.35)",
+              borderRadius: 6,
+              padding: 10,
+              display: "flex",
+              flexDirection: "column",
+              gap: 6,
+            }}
+          >
+            <div style={{ display: "flex", alignItems: "center", gap: 6, color: "#6ee7b7", fontWeight: 700, fontSize: 12 }}>
+              <CheckCircle2 size={14} /> {lastExport.files.length} arquivos exportados!
+            </div>
+            <div style={{ fontSize: 11, color: "var(--text-secondary)", fontFamily: "var(--font-mono)" }}>
+              {lastExport.files.join(" · ")}
+            </div>
+            {lastExport.download_url && (
+              <a
+                href={apiUrl(lastExport.download_url)}
+                download
+                className="btn btn-emerald btn-sm"
+                style={{ textDecoration: "none", marginTop: 2 }}
+              >
+                <Download size={13} /> Baixar Pacote ZIP Agora
+              </a>
+            )}
+            {!lastExport.is_zip && window.maestroDesktop && (
+              <button
+                className="btn btn-emerald btn-sm"
+                onClick={() => void window.maestroDesktop?.openFolder(lastExport.path)}
+              >
+                <FolderOpen size={13} /> Abrir Pasta no Sistema
+              </button>
+            )}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+};
