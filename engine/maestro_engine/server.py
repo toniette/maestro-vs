@@ -38,7 +38,12 @@ from .pipeline import (
     rerender_regions_and_quantization,
     run_full_pipeline,
 )
-from .regencia_generator import AVAILABLE_VOICES, synthesize_cue_phrase
+from .regencia_generator import (
+    get_available_voices,
+    is_edge_tts_available,
+    is_espeak_available,
+    synthesize_cue_phrase,
+)
 from .separator import is_demucs_available
 
 app = FastAPI(title="MaestroVS Audio Engine API", version="1.0.0")
@@ -127,7 +132,9 @@ def health():
         "demucs_available": is_demucs_available(),
         "rubberband_available": shutil.which("rubberband") is not None,
         "ffmpeg_available": shutil.which("ffmpeg") is not None,
-        "voices": AVAILABLE_VOICES,
+        "edge_tts_available": is_edge_tts_available(),
+        "espeak_available": is_espeak_available(),
+        "voices": get_available_voices(),
     }
 
 

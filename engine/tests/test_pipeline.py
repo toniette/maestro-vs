@@ -97,3 +97,18 @@ def test_end_to_end_demo_pipeline(tmp_path: Path):
             wav_lengths.add(info.frames)
             assert info.samplerate == 44100
     assert len(wav_lengths) == 1, f"WAVs exportados com comprimentos diferentes: {wav_lengths}"
+
+
+def test_health_endpoint_reports_tts_capabilities():
+    from fastapi.testclient import TestClient
+    from maestro_engine.server import app
+
+    client = TestClient(app)
+    resp = client.get("/api/health")
+    assert resp.status_code == 200
+    data = resp.json()
+    assert "edge_tts_available" in data
+    assert "espeak_available" in data
+    offline_voices = [v for v in data["voices"] if v["id"] == "offline-espeak-pt-br"]
+    assert len(offline_voices) == 1
+    assert offline_voices[0]["available"] == data["espeak_available"]

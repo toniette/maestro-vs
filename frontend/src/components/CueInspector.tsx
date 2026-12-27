@@ -125,8 +125,8 @@ export const CueInspector: React.FC<CueInspectorProps> = ({
               ? voices
               : [{ id: "pt-BR-AntonioNeural", name: "Antônio (PT-BR Masculino)", engine: "edge-tts" }]
             ).map((v) => (
-              <option key={v.id} value={v.id}>
-                {v.name}
+              <option key={v.id} value={v.id} disabled={v.available === false}>
+                {v.available === false ? `${v.name} (indisponível)` : v.name}
               </option>
             ))}
           </select>

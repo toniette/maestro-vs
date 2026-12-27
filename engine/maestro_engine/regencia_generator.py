@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import importlib.util
 import shutil
 import subprocess
 import tempfile
@@ -21,6 +22,25 @@ AVAILABLE_VOICES = [
     {"id": "pt-BR-GiovannaNeural", "name": "Giovanna (PT-BR Feminino · Suave)", "engine": "edge-tts"},
     {"id": "offline-espeak-pt-br", "name": "Voz Local Offline (espeak-ng PT-BR)", "engine": "espeak-ng"},
 ]
+
+
+def is_edge_tts_available() -> bool:
+    return importlib.util.find_spec("edge_tts") is not None
+
+
+def is_espeak_available() -> bool:
+    return bool(shutil.which("espeak-ng") or shutil.which("espeak"))
+
+
+def get_available_voices() -> List[Dict[str, object]]:
+    edge_ok = is_edge_tts_available()
+    espeak_ok = is_espeak_available()
+    voices: List[Dict[str, object]] = []
+    for voice in AVAILABLE_VOICES:
+        engine = voice["engine"]
+        available = edge_ok if engine == "edge-tts" else espeak_ok
+        voices.append({**voice, "available": available})
+    return voices
 
 DEFAULT_CACHE_DIR = Path(__file__).resolve().parent.parent / ".tts_cache"
 

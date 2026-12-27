@@ -132,6 +132,7 @@ export interface VoiceOption {
   id: string;
   name: string;
   engine: string;
+  available?: boolean;
 }
 
 export interface HealthInfo {
@@ -140,6 +141,8 @@ export interface HealthInfo {
   demucs_available: boolean;
   rubberband_available: boolean;
   ffmpeg_available: boolean;
+  edge_tts_available?: boolean;
+  espeak_available?: boolean;
   voices: VoiceOption[];
 }
 

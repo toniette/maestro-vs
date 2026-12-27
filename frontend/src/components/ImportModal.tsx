@@ -76,6 +76,18 @@ export const ImportModal: React.FC<ImportModalProps> = ({
     handleFilePick(e.dataTransfer.files?.[0]);
   };
 
+  const edgeOk = health ? (health.edge_tts_available ?? true) : false;
+  const espeakOk = health ? (health.espeak_available ?? false) : false;
+  const regenciaStatus = !health
+    ? { cls: "warn", label: "Regência PT-BR: Verificando..." }
+    : edgeOk && espeakOk
+      ? { cls: "ok", label: "Regência PT-BR: Neural + Offline" }
+      : edgeOk
+        ? { cls: "warn", label: "Regência PT-BR: Neural (sem offline)" }
+        : espeakOk
+          ? { cls: "warn", label: "Regência PT-BR: Apenas Offline" }
+          : { cls: "warn", label: "Regência PT-BR: Beep Fallback" };
+
   const content = (
     <div className="welcome-card">
       <div className="welcome-header">
@@ -101,7 +113,7 @@ export const ImportModal: React.FC<ImportModalProps> = ({
         <span className={`status-pill ${health?.rubberband_available ? "ok" : "warn"}`}>
           RubberBand R3 Quantizer: {health?.rubberband_available ? "Ativo" : "Librosa"}
         </span>
-        <span className="status-pill ok">Regência PT-BR: Neural + Offline</span>
+        <span className={`status-pill ${regenciaStatus.cls}`}>{regenciaStatus.label}</span>
       </div>
 
       {/* Dropzone */}
@@ -180,8 +192,8 @@ export const ImportModal: React.FC<ImportModalProps> = ({
               ? health.voices
               : [{ id: "pt-BR-AntonioNeural", name: "Antônio (PT-BR Masculino)", engine: "edge-tts" }]
             ).map((v) => (
-              <option key={v.id} value={v.id}>
-                {v.name}
+              <option key={v.id} value={v.id} disabled={v.available === false}>
+                {v.available === false ? `${v.name} (indisponível)` : v.name}
               </option>
             ))}
           </select>
