@@ -4,12 +4,16 @@ Software desktop multiplataforma (**Windows / macOS / Linux**) construído com *
 
 ## Principais Recursos
 
-- **Separação de Stems por Instrumento (6 faixas)**:
-  - **Demucs (`htdemucs_6s` / `htdemucs`)**: Bateria, Baixo, Guitarra/Violão, Teclado/Piano, Voz e Metais/Synths/Outros.
-  - **DSP Rápido (`fast_dsp`)**: modo instantâneo em CPU para testes e pré-visualizações.
-- **Mapa de Regiões de Andamento & Quantização por Região**:
-  - Detecta variações reais de BPM entre regiões da música usando segmentação ótima por Programação Dinâmica (suporta quedas/subidas de andamento no meio da música).
-  - **Quantiza cada região para um BPM fixo** com o motor **RubberBand R3 (`--timemap`)**, mantendo fase idêntica entre todos os 6 stems sem alterar a afinação (pitch).
+- **Separação de Stems SOTA (6 faixas) com Backend Plugável**:
+  - **Estúdio SOTA — 2 Estágios (`bs_roformer_cascade`)**: cascata neural via `audio-separator` em subprocessos isolados — `model_bs_roformer_ep_317_sdr_12.9755.ckpt` (voz/instrumental) seguido de `BS-Roformer-SW.ckpt` sobre o instrumental, com conservação estrita na cama harmônica (`other = instrumental - drums - bass - guitar - piano`) para manter `guitar + piano + other` limpos e coerentes quando voz, bateria e baixo ficam mutados no palco.
+  - **SOTA Passe Único (`bs_roformer_sw`)**: 6 stems em uma passada via `BS-Roformer-SW.ckpt`.
+  - **Legado (`htdemucs_6s` / `htdemucs`)** e **Preview Rápido (`fast_dsp`)**: opções mais leves para testes rápidos.
+  - **Re-separação Atômica**: atualiza os stems de um projeto existente preservando regiões de andamento, cues de regência e estados de mixer.
+  - **Integridade de Ganho**: intermediários float 32-bit sem clipping e ganho vinculado único aplicado nos 6 stems musicais ao salvar/exportar WAVs 16/24-bit.
+- **Mapa de Regiões de Andamento & Bypass Zero-Warp / Quantização por Região**:
+  - Detecta variações reais de BPM entre regiões da música usando estimador multi-lag harmônico com energia de bumbo e Programação Dinâmica.
+  - **Bypass zero-warp em faixas de estúdio estáveis**: preserva o BPM fracionário nativo e pula o RubberBand R3 quando o drift cumulativo nas âncoras de compasso é `<= 4 ms` (transientes 100% originais).
+  - **Quantiza cada região para um BPM fixo** com o motor **RubberBand R3 (`-3 -D --timemap`)** quando há variações de tempo ou edição manual de BPM.
   - Curva comparativa visual na timeline (**BPM Original vs. BPM Quantizado**).
   - Edição completa de regiões: alterar BPM alvo, fórmula de compasso (`4/4`, `3/4`, `6/8`, `2/4`, `5/4`), dividir região no compasso do playhead ou mesclar regiões e re-quantizar na hora.
 - **Click Profissional Sincronizado**:
@@ -37,9 +41,16 @@ cd engine
 python3 -m venv .venv
 source .venv/bin/activate   # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
-# Para separação neural Demucs (CPU):
-pip install --extra-index-url https://download.pytorch.org/whl/cpu torch torchaudio demucs
+# Para separação neural SOTA (BS-RoFormer) e Demucs em CPU:
+pip install --extra-index-url https://download.pytorch.org/whl/cpu torch torchaudio demucs "audio-separator[cpu]"
+# (Se houver GPU NVIDIA CUDA, use: pip install torch torchaudio demucs "audio-separator[gpu]")
+# Variável opcional para definir onde os checkpoints são armazenados (padrão: ~/.maestro_vs/models):
+export MAESTRO_MODELS_DIR="$HOME/.maestro_vs/models"
 ```
+
+> **Cache de modelos e execução offline**: na primeira execução de `bs_roformer_cascade` ou `bs_roformer_sw` é necessária conexão com a internet para baixar os checkpoints (~1–2 GB no total) para `MAESTRO_MODELS_DIR`. Após o cache inicial, a separação roda 100% offline.
+
+> **Nota sobre o "Ganho vinculado anti-clipping"**: todos os 6 stems musicais são salvos/exportados com um único fator de atenuação compartilhado (`linked_gain_db` registrado em `mapa_vs.json`) para evitar clipping digital sem quebrar o balanço original entre faixas.
 
 ### 2. Instalar dependências do Desktop & Frontend
 ```bash
