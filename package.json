@@ -9,7 +9,7 @@
     "dev:engine": "PYTHONPATH=engine engine/.venv/bin/python -m maestro_engine.server",
     "dev:frontend": "npm --prefix frontend run dev",
     "build:frontend": "npm --prefix frontend run build",
-    "electron:dev": "concurrently -k \"npm run dev:engine\" \"npm run dev:frontend\" \"wait-on http://127.0.0.1:5173 http://127.0.0.1:8765/api/health && MAESTRO_DEV_URL=http://127.0.0.1:5173 electron .\"",
+    "electron:dev": "node scripts/dev.js",
     "electron:start": "npm run build:frontend && electron .",
     "dist:win": "npm run build:frontend && electron-builder --win",
     "dist:mac": "npm run build:frontend && electron-builder --mac",
