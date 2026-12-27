@@ -19,6 +19,7 @@ interface CueInspectorProps {
   voices: VoiceOption[];
   dirty: boolean;
   isSaving: boolean;
+  readOnly?: boolean;
   onSelectCue: (id: string) => void;
   onSeekToCue: (cue: CueEvent) => void;
   onChangeCues: (cues: CueEvent[]) => void;
@@ -72,6 +73,7 @@ export const CueInspector: React.FC<CueInspectorProps> = ({
   voices,
   dirty,
   isSaving,
+  readOnly = false,
   onSelectCue,
   onSeekToCue,
   onChangeCues,
@@ -142,7 +144,8 @@ export const CueInspector: React.FC<CueInspectorProps> = ({
   };
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+    <fieldset disabled={readOnly} className="readonly-fieldset">
+      <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
       {/* Voice Settings */}
       <div className="inspector-section">
         <div className="section-heading">
@@ -415,6 +418,7 @@ export const CueInspector: React.FC<CueInspectorProps> = ({
           ))}
         </div>
       </div>
-    </div>
+      </div>
+    </fieldset>
   );
 };

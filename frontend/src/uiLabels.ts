@@ -14,8 +14,10 @@ export const FORBIDDEN_UI_TERMS: string[] = [
   "raw_stems",
   "float 32",
   "checkpoint",
+  "ckpt",
   "espeak",
   "edge-tts",
+  "audio-separator",
   "motor python",
   "buffer",
   "pipeline",
@@ -26,6 +28,29 @@ export const FORBIDDEN_UI_TERMS: string[] = [
   "beep fallback",
   "pré-roll",
   "pre-roll",
+  "job",
+  "jobs",
+  "worker",
+  "queue",
+  "background",
+  "thread",
+  "nice",
+  "semaphore",
+  "polling",
+  "backend",
+  "servidor",
+  "api",
+  "localhost",
+  "stems",
+  "engine",
+  "modelo",
+  "pid",
+  "cache",
+  "lock",
+  "boot",
+  "reload",
+  "sigstop",
+  "sigcont",
 ];
 
 const ENGINE_LABELS: Record<string, string> = {
@@ -43,10 +68,10 @@ const QUANTIZATION_LABELS: Record<string, string> = {
 };
 
 const SUB_STAGE_LABELS: Record<string, string> = {
-  queued: "Na fila",
-  starting: "Preparando",
-  downloading_model: "Baixando recursos iniciais",
-  loading_model: "Preparando análise",
+  queued: "Aguardando na fila",
+  starting: "Iniciando",
+  downloading_model: "Preparando recursos",
+  loading_model: "Analisando música",
   separating: "Separando instrumentos",
   quantizing: "Ajustando andamento",
   rendering_guides: "Gerando Click e Regência",
@@ -100,7 +125,13 @@ export function getFriendlyErrorMessage(raw: unknown): string {
   const txt = raw instanceof Error ? raw.message : String(raw ?? "");
   const low = txt.toLowerCase();
   if (low.includes("failed to fetch") || low.includes("networkerror")) {
-    return "Sem conexão com o aplicativo de áudio. Tente novamente em instantes.";
+    return "Não foi possível conectar ao som do MaestroVS. Tente novamente em instantes.";
+  }
+  if (low.includes("429") || low.includes("limite da fila")) {
+    return "A fila de preparo está cheia. Aguarde uma música concluir antes de adicionar outra.";
+  }
+  if (low.includes("413") || low.includes("muito grande")) {
+    return "Arquivo muito grande. Escolha um arquivo de áudio menor (até 500 MB).";
   }
   if (low.includes("409") || low.includes("em andamento") || low.includes("processada")) {
     return "Esta música está sendo processada no momento. Aguarde ou cancele antes de editar.";

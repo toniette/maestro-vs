@@ -90,6 +90,110 @@ class SeparationResult:
 
 
 ProgressCb = Callable[[float, str, str], None]
+ProcessCb = Callable[[Optional[subprocess.Popen[str]]], None]
+
+
+def compute_bg_thread_cap() -> int:
+    """Leave >=2 logical cores free for Web Audio, UI compositor, and FastAPI I/O on multi-core hosts."""
+    env_override = os.environ.get("MAESTRO_BG_THREADS")
+    if env_override:
+        try:
+            return max(1, int(env_override))
+        except ValueError:
+            pass
+    cores = os.cpu_count() or 4
+    return max(1, min(6, cores - 2)) if cores >= 4 else max(1, cores - 1)
+
+
+def build_low_priority_env(threads: Optional[int] = None, extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+    cap = threads if threads is not None else compute_bg_thread_cap()
+    env = {
+        **os.environ,
+        "OMP_NUM_THREADS": str(cap),
+        "MKL_NUM_THREADS": str(cap),
+        "OPENBLAS_NUM_THREADS": str(cap),
+        "NUMEXPR_NUM_THREADS": str(cap),
+        "OMP_WAIT_POLICY": "PASSIVE",
+        "KMP_BLOCKTIME": "0",
+    }
+    if extra:
+        env.update(extra)
+    return env
+
+
+def apply_subprocess_low_priority(proc: subprocess.Popen[str]) -> None:
+    """Best-effort OS priority lowering on a spawned worker subprocess (never on the main API server)."""
+    if os.name == "posix":
+        try:
+            os.setpriority(os.PRIO_PROCESS, proc.pid, 15)
+        except Exception:
+            pass
+        try:
+            if sys.platform.startswith("linux"):
+                subprocess.Popen(
+                    ["ionice", "-c", "3", "-p", str(proc.pid)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+        except Exception:
+            pass
+
+
+def _popen_platform_kwargs() -> Dict[str, object]:
+    if os.name == "nt":
+        flags = getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0x00004000) | getattr(
+            subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200
+        )
+        return {"creationflags": flags}
+    return {"start_new_session": True}
+
+
+def suspend_process_group(proc: subprocess.Popen[str]) -> bool:
+    if proc.poll() is not None:
+        return False
+    if os.name == "posix":
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGSTOP)
+            return True
+        except Exception:
+            return False
+    try:
+        import psutil  # type: ignore
+
+        p = psutil.Process(proc.pid)
+        for child in p.children(recursive=True):
+            try:
+                child.suspend()
+            except Exception:
+                pass
+        p.suspend()
+        return True
+    except Exception:
+        return False
+
+
+def resume_process_group(proc: subprocess.Popen[str]) -> bool:
+    if proc.poll() is not None:
+        return False
+    if os.name == "posix":
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGCONT)
+            return True
+        except Exception:
+            return False
+    try:
+        import psutil  # type: ignore
+
+        p = psutil.Process(proc.pid)
+        p.resume()
+        for child in p.children(recursive=True):
+            try:
+                child.resume()
+            except Exception:
+                pass
+        return True
+    except Exception:
+        return False
 
 
 class SeparationBackend(Protocol):
@@ -100,6 +204,7 @@ class SeparationBackend(Protocol):
         request: SeparationRequest,
         progress_cb: Optional[ProgressCb] = None,
         cancel_event: Optional[threading.Event] = None,
+        process_cb: Optional[ProcessCb] = None,
     ) -> SeparationResult:
         ...
 
@@ -201,8 +306,25 @@ def _check_cancelled(cancel_event: Optional[threading.Event]) -> None:
 def _terminate_process_group(proc: subprocess.Popen[str]) -> None:
     if proc.poll() is not None:
         return
+    if os.name == "nt":
+        try:
+            subprocess.run(
+                ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=4.0,
+            )
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        return
     try:
-        os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+        pgid = os.getpgid(proc.pid)
+        os.killpg(pgid, signal.SIGTERM)
+        # Always send SIGCONT immediately after SIGTERM so Linux delivers it to SIGSTOP-ed workers
+        os.killpg(pgid, signal.SIGCONT)
     except Exception:
         try:
             proc.terminate()
@@ -212,7 +334,9 @@ def _terminate_process_group(proc: subprocess.Popen[str]) -> None:
         proc.wait(timeout=4.0)
     except subprocess.TimeoutExpired:
         try:
-            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            pgid = os.getpgid(proc.pid)
+            os.killpg(pgid, signal.SIGKILL)
+            os.killpg(pgid, signal.SIGCONT)
         except Exception:
             try:
                 proc.kill()
@@ -232,8 +356,9 @@ def _run_audio_separator_stage(
     stage_label: str,
     progress_cb: Optional[ProgressCb] = None,
     cancel_event: Optional[threading.Event] = None,
+    process_cb: Optional[ProcessCb] = None,
 ) -> Dict[str, Path]:
-    threads = max(1, min(8, os.cpu_count() or 4))
+    threads = compute_bg_thread_cap()
     cmd = [
         sys.executable, "-m", "maestro_engine.separation_worker",
         "--input", str(input_wav),
@@ -244,7 +369,7 @@ def _run_audio_separator_stage(
         "--sample-rate", str(sr),
     ]
     engine_dir = str(Path(__file__).resolve().parent.parent)
-    env = {**os.environ, "PYTHONPATH": engine_dir}
+    env = build_low_priority_env(threads=threads, extra={"PYTHONPATH": engine_dir})
 
     logger.info("Starting audio-separator worker: model=%s threads=%d input=%s", model_name, threads, input_wav)
     proc = subprocess.Popen(
@@ -254,8 +379,11 @@ def _run_audio_separator_stage(
         text=True,
         bufsize=1,
         env=env,
-        start_new_session=True,
+        **_popen_platform_kwargs(),
     )
+    apply_subprocess_low_priority(proc)
+    if process_cb is not None:
+        process_cb(proc)
 
     output_files: List[str] = []
     worker_error: Optional[tuple[str, str]] = None
@@ -285,7 +413,13 @@ def _run_audio_separator_stage(
                         last_emit_ts = now
                         mapped = stage_pct_start + (0.12 + 0.85 * (raw_pct / 100.0)) * span
                         detail_msg = clean[:140]
-                        progress_cb(mapped, "separating", f"{stage_label}: {detail_msg}")
+                        is_dl_bar = any(u in clean for u in ("MiB/s", "KiB/s", "MB/s", "KB/s", "B/s"))
+                        sub = "downloading_model" if is_dl_bar else "separating"
+                        progress_cb(
+                            mapped,
+                            sub,
+                            f"{stage_label}: download {detail_msg}" if is_dl_bar else f"{stage_label}: {detail_msg}",
+                        )
         except Exception as exc:
             logger.debug("stderr drain exited: %s", exc)
 
@@ -334,6 +468,8 @@ def _run_audio_separator_stage(
         stderr_thread.join(timeout=3.0)
         stderr_tail = "\n".join(stderr_lines)[-1200:]
     finally:
+        if process_cb is not None:
+            process_cb(None)
         _terminate_process_group(proc)
 
     _check_cancelled(cancel_event)
@@ -377,6 +513,7 @@ class LocalAudioSeparatorBackend:
         request: SeparationRequest,
         progress_cb: Optional[ProgressCb] = None,
         cancel_event: Optional[threading.Event] = None,
+        process_cb: Optional[ProcessCb] = None,
     ) -> SeparationResult:
         if not is_audio_separator_available():
             raise BackendUnavailableError(
@@ -409,6 +546,7 @@ class LocalAudioSeparatorBackend:
                     stage_label="Estágio 1/2 (Voz · BS-RoFormer)",
                     progress_cb=progress_cb,
                     cancel_event=cancel_event,
+                    process_cb=process_cb,
                 )
                 if "vocals" not in s1_files or "instrumental" not in s1_files:
                     raise SeparationError(f"Estágio 1 não retornou 'vocals' e 'instrumental': {list(s1_files.keys())}")
@@ -439,6 +577,7 @@ class LocalAudioSeparatorBackend:
                     stage_label="Estágio 2/2 (Instrumentos · BS-RoFormer-SW)",
                     progress_cb=progress_cb,
                     cancel_event=cancel_event,
+                    process_cb=process_cb,
                 )
 
                 stems: Dict[str, np.ndarray] = {"vocals": vocals_raw.astype(np.float32)}
@@ -488,6 +627,7 @@ class LocalAudioSeparatorBackend:
                 stage_label="Separação 6 Stems (BS-RoFormer-SW)",
                 progress_cb=progress_cb,
                 cancel_event=cancel_event,
+                process_cb=process_cb,
             )
             stems = {}
             for k in CANONICAL_STEMS:
@@ -531,6 +671,7 @@ class LocalDemucsBackend:
         request: SeparationRequest,
         progress_cb: Optional[ProgressCb] = None,
         cancel_event: Optional[threading.Event] = None,
+        process_cb: Optional[ProcessCb] = None,
     ) -> SeparationResult:
         if not is_demucs_available():
             raise BackendUnavailableError("Demucs não está instalado no ambiente Python.")
@@ -548,9 +689,12 @@ class LocalDemucsBackend:
 
         with tempfile.TemporaryDirectory(prefix="maestro_demucs_") as tmpdir:
             tmp_path = Path(tmpdir)
+            threads = compute_bg_thread_cap()
+            env = build_low_priority_env(threads=threads)
             cmd = [
                 sys.executable, "-m", "demucs",
                 "-n", model_name,
+                "-j", str(threads),
                 "-o", str(tmp_path),
                 "--float32",
                 str(request.canonical_wav_path),
@@ -560,8 +704,12 @@ class LocalDemucsBackend:
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
-                start_new_session=True,
+                env=env,
+                **_popen_platform_kwargs(),
             )
+            apply_subprocess_low_priority(proc)
+            if process_cb is not None:
+                process_cb(proc)
             try:
                 while proc.poll() is None:
                     if cancel_event is not None and cancel_event.is_set():
@@ -571,6 +719,8 @@ class LocalDemucsBackend:
                 stderr_tail = proc.stderr.read()[-800:] if proc.stderr is not None else ""
                 rc = proc.wait()
             finally:
+                if process_cb is not None:
+                    process_cb(None)
                 _terminate_process_group(proc)
 
             if rc != 0:
@@ -632,6 +782,7 @@ class LocalFastDspBackend:
         request: SeparationRequest,
         progress_cb: Optional[ProgressCb] = None,
         cancel_event: Optional[threading.Event] = None,
+        process_cb: Optional[ProcessCb] = None,
     ) -> SeparationResult:
         t0 = time.monotonic()
         sr = request.sample_rate

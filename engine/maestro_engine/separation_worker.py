@@ -1,12 +1,48 @@
 from __future__ import annotations
 
 import argparse
+import ctypes
 import json
 import logging
 import os
+import signal
 import sys
+import threading
+import time
 from pathlib import Path
 from typing import Any
+
+
+def _apply_low_priority_and_parent_watchdog() -> None:
+    """Lower OS scheduling priority on this worker subprocess and self-terminate if parent dies."""
+    if os.name == "posix":
+        try:
+            os.nice(15)
+        except Exception:
+            pass
+
+        # Linux PR_SET_PDEATHSIG(SIGTERM) ensures no orphaned 100%-CPU worker if FastAPI exits unexpectedly
+        if sys.platform.startswith("linux"):
+            try:
+                libc = ctypes.CDLL("libc.so.6")
+                PR_SET_PDEATHSIG = 1
+                libc.prctl(PR_SET_PDEATHSIG, signal.SIGTERM)
+            except Exception:
+                pass
+
+    initial_ppid = os.getppid()
+
+    def _watch_parent() -> None:
+        while True:
+            time.sleep(2.0)
+            if os.getppid() != initial_ppid:
+                try:
+                    os.kill(os.getpid(), signal.SIGTERM)
+                except Exception:
+                    os._exit(1)
+                return
+
+    threading.Thread(target=_watch_parent, name="parent-watchdog", daemon=True).start()
 
 
 def _emit(payload: dict[str, Any]) -> None:
@@ -40,6 +76,9 @@ def main() -> int:
     os.environ["MKL_NUM_THREADS"] = str(threads)
     os.environ["OPENBLAS_NUM_THREADS"] = str(threads)
     os.environ["NUMEXPR_NUM_THREADS"] = str(threads)
+    os.environ["OMP_WAIT_POLICY"] = "PASSIVE"
+    os.environ["KMP_BLOCKTIME"] = "0"
+    _apply_low_priority_and_parent_watchdog()
 
     models_dir = Path(args.models_dir)
     models_dir.mkdir(parents=True, exist_ok=True)
@@ -50,6 +89,10 @@ def main() -> int:
         import torch
 
         torch.set_num_threads(threads)
+        try:
+            torch.set_num_interop_threads(1)
+        except Exception:
+            pass
         device = "cuda" if torch.cuda.is_available() else "cpu"
     except Exception:
         device = "cpu"

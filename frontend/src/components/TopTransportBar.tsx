@@ -27,6 +27,9 @@ interface TopTransportBarProps {
   onOpenExportTab: () => void;
   isPlaying: boolean;
   isLoadingAudio: boolean;
+  audioLoadProgress?: { loaded: number; total: number } | null;
+  isActiveProjectLocked?: boolean;
+  jobsPopoverSlot?: React.ReactNode;
   currentTime: number;
   currentBarBeat: { bar: number; beat: number; isCountIn: boolean };
   activeRegion: TempoRegion | null;
@@ -58,6 +61,9 @@ export const TopTransportBar: React.FC<TopTransportBarProps> = ({
   onOpenExportTab,
   isPlaying,
   isLoadingAudio,
+  audioLoadProgress = null,
+  isActiveProjectLocked = false,
+  jobsPopoverSlot = null,
   currentTime,
   currentBarBeat,
   activeRegion,
@@ -177,6 +183,11 @@ export const TopTransportBar: React.FC<TopTransportBarProps> = ({
             >
               <Square size={isShow ? 16 : 14} />
             </button>
+            {isLoadingAudio && audioLoadProgress && (
+              <span className="status-pill warn" style={{ whiteSpace: "nowrap" }}>
+                Áudio {audioLoadProgress.loaded}/{audioLoadProgress.total}
+              </span>
+            )}
             {!isShow && (
               <button
                 id="btn-transport-loop"
@@ -238,6 +249,7 @@ export const TopTransportBar: React.FC<TopTransportBarProps> = ({
       )}
 
       <div className="transport-right">
+        {jobsPopoverSlot}
         {activeProject && (
           <>
             <div className="master-volume" title="Volume Geral">
@@ -261,16 +273,27 @@ export const TopTransportBar: React.FC<TopTransportBarProps> = ({
                   type="button"
                   className="btn btn-secondary btn-sm"
                   onClick={onOpenReseparate}
-                  title="Refazer separação dos instrumentos preservando suas edições"
+                  disabled={isActiveProjectLocked}
+                  title={
+                    isActiveProjectLocked
+                      ? "Aguarde a atualização dos instrumentos concluir"
+                      : "Refazer separação dos instrumentos preservando suas edições"
+                  }
                 >
                   <RefreshCw size={13} />
-                  Separar novamente
+                  Refazer separação
                 </button>
                 <button
                   id="btn-export-header"
                   type="button"
                   className="btn btn-primary btn-sm"
                   onClick={onOpenExportTab}
+                  disabled={isActiveProjectLocked}
+                  title={
+                    isActiveProjectLocked
+                      ? "Aguarde a atualização dos instrumentos concluir"
+                      : "Exportar arquivos de áudio"
+                  }
                 >
                   <Download size={14} />
                   Exportar WAVs

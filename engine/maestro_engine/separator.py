@@ -10,6 +10,7 @@ import numpy as np
 from .audio_io import pad_or_trim, save_audio_wav
 from .models import SeparationEngine
 from .separation_backends import (
+    ProcessCb,
     ProgressCb,
     SeparationRequest,
     SeparationResult,
@@ -37,6 +38,7 @@ def separate_stems_with_result(
     engine: SeparationEngine,
     progress_cb: Optional[ProgressCb] = None,
     cancel_event: Optional[threading.Event] = None,
+    process_cb: Optional[ProcessCb] = None,
 ) -> SeparationResult:
     """
     Execute stem separation via the configured SeparationBackend.
@@ -49,7 +51,18 @@ def separate_stems_with_result(
         engine=engine,
         target_samples=target_samples,
     )
-    return backend.separate(req, progress_cb=progress_cb, cancel_event=cancel_event)
+    if process_cb is not None:
+        return backend.separate(
+            req,
+            progress_cb=progress_cb,
+            cancel_event=cancel_event,
+            process_cb=process_cb,
+        )
+    return backend.separate(
+        req,
+        progress_cb=progress_cb,
+        cancel_event=cancel_event,
+    )
 
 
 def separate_stems(

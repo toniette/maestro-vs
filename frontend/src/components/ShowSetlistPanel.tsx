@@ -18,6 +18,7 @@ interface ShowSetlistPanelProps {
   showMode: UseShowModeResult;
   projects: ProjectMap[];
   activeProject: ProjectMap | null;
+  busyProjectIds?: ReadonlySet<string>;
   isPlaying: boolean;
   onSelectSongItem: (index: number, item: ShowSongItem) => void;
   onPrevSong: () => void;
@@ -30,6 +31,7 @@ export const ShowSetlistPanel: React.FC<ShowSetlistPanelProps> = ({
   showMode,
   projects,
   activeProject,
+  busyProjectIds,
   isPlaying,
   onSelectSongItem,
   onPrevSong,
@@ -285,6 +287,7 @@ export const ShowSetlistPanel: React.FC<ShowSetlistPanelProps> = ({
             const isQueued = item.id === queuedNextItemId;
             const bpm = proj ? (proj.regions[0]?.target_bpm ?? proj.average_bpm) : null;
             const itemHasOverride = Object.keys(item.mix_overrides || {}).length > 0;
+            const itemIsUpdating = Boolean(busyProjectIds?.has(item.project_id));
 
             return (
               <div
@@ -309,6 +312,7 @@ export const ShowSetlistPanel: React.FC<ShowSetlistPanelProps> = ({
                           {itemHasOverride && <span className="show-chip ov">Mix próprio</span>}
                         </>
                       )}
+                      {itemIsUpdating && <span className="show-chip ov">Atualizando...</span>}
                     </div>
                   </div>
                   {isCurrent && <span className="show-status-pill now">{isPlaying ? "TOCANDO" : "PRONTA"}</span>}

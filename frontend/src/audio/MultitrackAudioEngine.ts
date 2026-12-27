@@ -74,7 +74,7 @@ export class MultitrackAudioEngine {
 
   private ensureContext(): AudioContext {
     if (!this.ctx) {
-      this.ctx = new AudioContext({ latencyHint: "interactive" });
+      this.ctx = new AudioContext({ latencyHint: "playback" });
       this.ctx.onstatechange = () => {
         if (this.ctx) this.onAudioStateChange?.(this.ctx.state);
       };

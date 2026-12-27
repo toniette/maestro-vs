@@ -262,6 +262,11 @@ def migrate_project_map(raw: Dict[str, Any]) -> Dict[str, Any]:
 class JobProgress(BaseModel):
     job_id: str
     project_id: str
+    title: str = ""
+    kind: Literal["import", "demo", "reseparate"] = "import"
+    lane: Literal["heavy", "fast"] = "heavy"
+    separation_engine: Optional[str] = None
+    queue_position: Optional[int] = None
     status: str = "queued"              # queued | running | completed | failed | cancelled
     stage: str = "Inicializando..."
     sub_stage: str = ""
@@ -269,8 +274,17 @@ class JobProgress(BaseModel):
     detail: str = ""
     device: Optional[str] = None
     cancellable: bool = False
+    paused_for_audio: bool = False
+    queued_at: Optional[str] = None
     started_at: Optional[str] = None
+    finished_at: Optional[str] = None
     error: Optional[str] = None
+
+
+class PlaybackGuardPayload(BaseModel):
+    client_id: str
+    active: bool
+    reason: Literal["playing", "show_mode", "idle"] = "idle"
 
 
 class ExportRequest(BaseModel):

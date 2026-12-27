@@ -188,9 +188,19 @@ export interface ProjectMap {
   bar_start_times_quant: number[];
 }
 
+export type BootStatus = "booting" | "ready" | "error";
+
+export type JobKind = "import" | "demo" | "reseparate";
+export type JobLane = "heavy" | "fast";
+
 export interface JobProgress {
   job_id: string;
   project_id: string;
+  title?: string;
+  kind?: JobKind;
+  lane?: JobLane;
+  separation_engine?: string | null;
+  queue_position?: number | null;
   status: "queued" | "running" | "completed" | "failed" | "cancelled";
   stage: string;
   sub_stage?: string;
@@ -198,7 +208,10 @@ export interface JobProgress {
   detail: string;
   device?: string | null;
   cancellable?: boolean;
+  paused_for_audio?: boolean;
+  queued_at?: string | null;
   started_at?: string | null;
+  finished_at?: string | null;
   error?: string | null;
 }
 

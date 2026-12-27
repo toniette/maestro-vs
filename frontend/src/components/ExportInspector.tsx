@@ -22,6 +22,7 @@ interface ExportInspectorProps {
   mixStates: Record<string, TrackMixState>;
   isSavingClick: boolean;
   isExporting: boolean;
+  readOnly?: boolean;
   lastExport: ExportResponse | null;
   onChangeClickSettings: (s: ClickSettings) => void;
   onChangeTrimSettings: (t: TrimSettings) => void;
@@ -39,6 +40,7 @@ export const ExportInspector: React.FC<ExportInspectorProps> = ({
   mixStates,
   isSavingClick,
   isExporting,
+  readOnly = false,
   lastExport,
   onChangeClickSettings,
   onChangeTrimSettings,
@@ -91,7 +93,8 @@ export const ExportInspector: React.FC<ExportInspectorProps> = ({
   };
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+    <fieldset disabled={readOnly} className="readonly-fieldset">
+      <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
       {/* Click Configuration */}
       <div className="inspector-section">
         <div className="section-heading">
@@ -339,6 +342,7 @@ export const ExportInspector: React.FC<ExportInspectorProps> = ({
           </div>
         )}
       </div>
-    </div>
+      </div>
+    </fieldset>
   );
 };

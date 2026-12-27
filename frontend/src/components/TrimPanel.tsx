@@ -8,6 +8,7 @@ interface TrimPanelProps {
   clickSettings: ClickSettings;
   dirty: boolean;
   isSaving: boolean;
+  readOnly?: boolean;
   onChangeTrim: (next: TrimSettings) => void;
   onChangeClickSettings: (next: ClickSettings) => void;
   onApplyTrim: () => void;
@@ -19,6 +20,7 @@ export const TrimPanel: React.FC<TrimPanelProps> = ({
   clickSettings,
   dirty,
   isSaving,
+  readOnly = false,
   onChangeTrim,
   onChangeClickSettings,
   onApplyTrim,
@@ -109,6 +111,7 @@ export const TrimPanel: React.FC<TrimPanelProps> = ({
         : "end";
 
   return (
+    <fieldset disabled={readOnly} className="readonly-fieldset">
     <div className="inspector-section">
       <div className="section-heading">
         <span style={{ display: "flex", alignItems: "center", gap: 6 }}>
@@ -378,5 +381,6 @@ export const TrimPanel: React.FC<TrimPanelProps> = ({
         {isSaving ? "Aplicando corte..." : dirty ? "Aplicar Corte de Silêncio" : "Reaplicar Corte"}
       </button>
     </div>
+    </fieldset>
   );
 };

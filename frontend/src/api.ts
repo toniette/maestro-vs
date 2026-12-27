@@ -49,12 +49,26 @@ async function handleJson<T>(res: Response): Promise<T> {
   return res.json() as Promise<T>;
 }
 
-export async function fetchHealth(): Promise<HealthInfo> {
-  return handleJson<HealthInfo>(await fetch(apiUrl("/api/health")));
+async function fetchWithTimeout(
+  url: string,
+  init?: RequestInit,
+  timeoutMs = 5000
+): Promise<Response> {
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: init?.signal ?? controller.signal });
+  } finally {
+    window.clearTimeout(timer);
+  }
 }
 
-export async function fetchProjects(): Promise<ProjectMap[]> {
-  return handleJson<ProjectMap[]>(await fetch(apiUrl("/api/projects")));
+export async function fetchHealth(timeoutMs = 5000): Promise<HealthInfo> {
+  return handleJson<HealthInfo>(await fetchWithTimeout(apiUrl("/api/health"), undefined, timeoutMs));
+}
+
+export async function fetchProjects(timeoutMs = 5000): Promise<ProjectMap[]> {
+  return handleJson<ProjectMap[]>(await fetchWithTimeout(apiUrl("/api/projects"), undefined, timeoutMs));
 }
 
 export async function fetchProject(projectId: string): Promise<ProjectMap> {
@@ -69,7 +83,7 @@ export async function uploadSongProject(
   file: File,
   title: string,
   config: ProcessingConfig
-): Promise<{ job_id: string; project_id: string }> {
+): Promise<{ job_id: string; project_id: string; job?: JobProgress }> {
   const fd = new FormData();
   fd.append("file", file);
   fd.append("title", title);
@@ -85,7 +99,7 @@ export async function uploadSongProject(
 export async function createDemoProject(
   title: string,
   config: ProcessingConfig
-): Promise<{ job_id: string; project_id: string }> {
+): Promise<{ job_id: string; project_id: string; job?: JobProgress }> {
   return handleJson(
     await fetch(apiUrl("/api/projects/demo"), {
       method: "POST",
@@ -99,8 +113,8 @@ export async function fetchJob(jobId: string): Promise<JobProgress> {
   return handleJson<JobProgress>(await fetch(apiUrl(`/api/jobs/${jobId}`)));
 }
 
-export async function fetchActiveJobs(): Promise<JobProgress[]> {
-  return handleJson<JobProgress[]>(await fetch(apiUrl("/api/jobs")));
+export async function fetchActiveJobs(timeoutMs = 5000): Promise<JobProgress[]> {
+  return handleJson<JobProgress[]>(await fetchWithTimeout(apiUrl("/api/jobs"), undefined, timeoutMs));
 }
 
 export async function cancelJob(jobId: string): Promise<JobProgress> {
@@ -109,10 +123,40 @@ export async function cancelJob(jobId: string): Promise<JobProgress> {
   );
 }
 
+export async function deleteJob(jobId: string): Promise<{ deleted: boolean; job_id: string }> {
+  return handleJson(
+    await fetch(apiUrl(`/api/jobs/${jobId}`), { method: "DELETE" })
+  );
+}
+
+export async function clearFinishedJobs(): Promise<{ cleared: number }> {
+  return handleJson(
+    await fetch(apiUrl("/api/jobs/clear-finished"), { method: "POST" })
+  );
+}
+
+export async function sendPlaybackGuard(
+  clientId: string,
+  active: boolean,
+  reason: "playing" | "show_mode" | "idle",
+  keepalive = false
+): Promise<void> {
+  try {
+    await fetch(apiUrl("/api/system/playback-guard"), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ client_id: clientId, active, reason }),
+      keepalive,
+    });
+  } catch {
+    // Non-fatal heartbeat; server lease watchdog handles recovery
+  }
+}
+
 export async function reseparateProject(
   projectId: string,
   separationEngine: SeparationEngine
-): Promise<{ job_id: string; project_id: string }> {
+): Promise<{ job_id: string; project_id: string; job?: JobProgress }> {
   return handleJson(
     await fetch(apiUrl(`/api/projects/${projectId}/reseparate`), {
       method: "POST",

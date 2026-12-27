@@ -11,6 +11,7 @@ interface RegionInspectorProps {
   telemetry?: ProcessingTelemetry | null;
   dirty: boolean;
   isSaving: boolean;
+  readOnly?: boolean;
   onSelectRegion: (id: string) => void;
   onChangeRegions: (regions: TempoRegion[]) => void;
   onApplyQuantization: () => void;
@@ -30,6 +31,7 @@ export const RegionInspector: React.FC<RegionInspectorProps> = ({
   telemetry,
   dirty,
   isSaving,
+  readOnly = false,
   onSelectRegion,
   onChangeRegions,
   onApplyQuantization,
@@ -93,7 +95,8 @@ export const RegionInspector: React.FC<RegionInspectorProps> = ({
   const canMerge = selectedIdx >= 0 && selectedIdx < regions.length - 1;
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+    <fieldset disabled={readOnly} className="readonly-fieldset">
+      <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
       <div className="inspector-section">
         <div className="section-heading">
           <span>Regiões de Andamento ({regions.length})</span>
@@ -226,6 +229,7 @@ export const RegionInspector: React.FC<RegionInspectorProps> = ({
           {isSaving ? "Aplicando Andamento..." : dirty ? "Aplicar e Alinhar Faixas" : "Realinhar Faixas Agora"}
         </button>
       </div>
-    </div>
+      </div>
+    </fieldset>
   );
 };

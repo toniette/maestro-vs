@@ -12,8 +12,8 @@ interface ImportModalProps {
   health: HealthInfo | null;
   canClose: boolean;
   onClose: () => void;
-  onSubmitFile: (file: File, title: string, config: ProcessingConfig) => void;
-  onSubmitDemo: (title: string, config: ProcessingConfig) => void;
+  onSubmitFile: (file: File, title: string, config: ProcessingConfig) => Promise<boolean>;
+  onSubmitDemo: (title: string, config: ProcessingConfig) => Promise<boolean>;
 }
 
 function pickDefaultEngine(health: HealthInfo | null): SeparationEngine {
@@ -33,6 +33,7 @@ export const ImportModal: React.FC<ImportModalProps> = ({
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [title, setTitle] = useState<string>("");
   const [dragOver, setDragOver] = useState(false);
+  const [isSubmitting, setIsSubmitting] = useState(false);
 
   const [engine, setEngine] = useState<SeparationEngine>(() => pickDefaultEngine(health));
   const [engineTouched, setEngineTouched] = useState(false);
@@ -148,8 +149,8 @@ export const ImportModal: React.FC<ImportModalProps> = ({
         {roformerOk && (
           <span className={`status-pill ${cachedCount >= 2 ? "ok" : "warn"}`}>
             {cachedCount >= 2
-              ? "Recursos prontos offline"
-              : "Download inicial único na 1ª execução"}
+              ? "Pronto para usar sem internet"
+              : "Na primeira vez, prepara recursos pela internet"}
           </span>
         )}
       </div>
@@ -308,24 +309,51 @@ export const ImportModal: React.FC<ImportModalProps> = ({
         <button
           id="btn-generate-demo"
           className="btn btn-secondary"
-          onClick={() => onSubmitDemo("Demo · Novo Dia", buildConfig("fast_dsp"))}
+          disabled={isSubmitting}
+          onClick={async () => {
+            if (isSubmitting) return;
+            setIsSubmitting(true);
+            try {
+              const ok = await onSubmitDemo("Demo · Novo Dia", buildConfig("fast_dsp"));
+              if (ok) {
+                setSelectedFile(null);
+                setTitle("");
+                if (canClose) onClose();
+              }
+            } finally {
+              setIsSubmitting(false);
+            }
+          }}
           title="Cria uma música de demonstração instantânea para testar o aplicativo"
         >
           <Sparkles size={15} color="#fbbf24" />
-          Gerar Demonstração Rápida
+          {isSubmitting ? "Enviando..." : "Gerar Demonstração Rápida"}
         </button>
 
         <button
           id="btn-start-processing"
           className="btn btn-primary"
-          disabled={!selectedFile}
-          onClick={() => {
-            if (selectedFile) {
-              onSubmitFile(selectedFile, title.trim() || selectedFile.name, buildConfig());
+          disabled={!selectedFile || isSubmitting}
+          onClick={async () => {
+            if (!selectedFile || isSubmitting) return;
+            setIsSubmitting(true);
+            try {
+              const ok = await onSubmitFile(
+                selectedFile,
+                title.trim() || selectedFile.name,
+                buildConfig()
+              );
+              if (ok) {
+                setSelectedFile(null);
+                setTitle("");
+                if (canClose) onClose();
+              }
+            } finally {
+              setIsSubmitting(false);
             }
           }}
         >
-          Processar Música e Gerar VS
+          {isSubmitting ? "Adicionando..." : "Processar Música e Gerar VS"}
         </button>
       </div>
     </div>

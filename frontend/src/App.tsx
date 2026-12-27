@@ -1,17 +1,16 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Download, Layers, Mic, VolumeX } from "lucide-react";
+import { Download, Layers, Mic, RefreshCw, VolumeX } from "lucide-react";
 import {
-  cancelJob,
   createDemoProject,
   exportMultitrack,
   fetchActiveJobs,
   fetchHealth,
-  fetchJob,
   fetchProject,
   fetchProjects,
   initApiBase,
   previewVoiceCue,
   reseparateProject,
+  sendPlaybackGuard,
   updateClick,
   updateCues,
   updateRegions,
@@ -19,17 +18,20 @@ import {
   uploadSongProject,
 } from "./api";
 import { MultitrackAudioEngine } from "./audio/MultitrackAudioEngine";
+import { BootScreen, EmptyWaitingWorkspace } from "./components/BootScreen";
 import { CueInspector } from "./components/CueInspector";
 import { ExportInspector } from "./components/ExportInspector";
 import { ImportModal } from "./components/ImportModal";
-import { ProcessingView } from "./components/ProcessingView";
+import { JobsPopover } from "./components/JobsPopover";
 import { RegionInspector } from "./components/RegionInspector";
 import { ShowSetlistPanel } from "./components/ShowSetlistPanel";
 import { TimelineWorkspace } from "./components/TimelineWorkspace";
 import { TopTransportBar } from "./components/TopTransportBar";
+import { useBackgroundJobs } from "./hooks/useBackgroundJobs";
 import { useShowMode } from "./hooks/useShowMode";
 import type {
   AppMode,
+  BootStatus,
   ClickSettings,
   CueEvent,
   ExportRequest,
@@ -59,7 +61,9 @@ type InspectorTab = "regions" | "cues" | "export";
 
 type PendingGuardAction =
   | { type: "enterShow" }
-  | { type: "switchProject"; projectId: string };
+  | { type: "switchProject"; projectId: string; preserveMix?: boolean }
+  | { type: "reloadActiveReseparation"; projectId: string }
+  | { type: "startReseparation"; projectId: string; engine: SeparationEngine };
 
 function defaultMixStates(project: ProjectMap): Record<string, TrackMixState> {
   const map: Record<string, TrackMixState> = {};
@@ -74,27 +78,33 @@ function defaultMixStates(project: ProjectMap): Record<string, TrackMixState> {
   return map;
 }
 
+function sleep(ms: number): Promise<void> {
+  return new Promise((r) => window.setTimeout(r, ms));
+}
+
 export const App: React.FC = () => {
+  const [bootStatus, setBootStatus] = useState<BootStatus>("booting");
+  const [bootAttempt, setBootAttempt] = useState(0);
   const [appMode, setAppMode] = useState<AppMode>("studio");
   const [health, setHealth] = useState<HealthInfo | null>(null);
   const [projects, setProjects] = useState<ProjectMap[]>([]);
   const [activeProject, setActiveProject] = useState<ProjectMap | null>(null);
+  const [pendingUpdatedProjectId, setPendingUpdatedProjectId] = useState<string | null>(null);
   const [showImportModal, setShowImportModal] = useState(false);
   const [pendingGuardAction, setPendingGuardAction] = useState<PendingGuardAction | null>(null);
   const [isSavingGuardAll, setIsSavingGuardAll] = useState(false);
 
-  // Active processing job
-  const [activeJob, setActiveJob] = useState<JobProgress | null>(null);
-  const [activeJobIsReseparation, setActiveJobIsReseparation] = useState(false);
   const [showReseparateModal, setShowReseparateModal] = useState(false);
   const [resepEngine, setResepEngine] = useState<SeparationEngine>("bs_roformer_cascade");
-  const pollFailuresRef = useRef(0);
+  const [isStartingResep, setIsStartingResep] = useState(false);
 
   // Playback & Mixer state
   const engineRef = useRef<MultitrackAudioEngine | null>(null);
   const [audioCtxState, setAudioCtxState] = useState<AudioContextState | null>(null);
   const [isPlaying, setIsPlaying] = useState(false);
   const [isLoadingAudio, setIsLoadingAudio] = useState(false);
+  const [audioLoadProgress, setAudioLoadProgress] = useState<{ loaded: number; total: number } | null>(null);
+  const audioLoadTokenRef = useRef(0);
   const [currentTime, setCurrentTime] = useState(0);
   const [masterVolume, setMasterVolume] = useState(0.9);
   const [loopRegion, setLoopRegion] = useState(false);
@@ -106,6 +116,7 @@ export const App: React.FC = () => {
   const projectCacheRef = useRef<Map<string, ProjectMap>>(new Map());
   const lastSpaceAtRef = useRef(0);
   const lastLoadedShowIdRef = useRef<string | null>(null);
+  const clientIdRef = useRef<string>(`client_${Math.random().toString(36).slice(2, 10)}`);
 
   // Inspector & Editing drafts
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>("regions");
@@ -134,7 +145,7 @@ export const App: React.FC = () => {
     setToast({ msg, error });
     window.setTimeout(() => {
       setToast((cur) => (cur?.msg === msg ? null : cur));
-    }, 3600);
+    }, 3800);
   }, []);
 
   const showMode = useShowMode(projects, showToast);
@@ -155,6 +166,68 @@ export const App: React.FC = () => {
     return String(nextVer);
   }, []);
 
+  const activeProjectRef = useRef(activeProject);
+  const appModeRef = useRef(appMode);
+  const showModeRef = useRef(showMode);
+  const projectsRef = useRef(projects);
+  useEffect(() => {
+    activeProjectRef.current = activeProject;
+  }, [activeProject]);
+  useEffect(() => {
+    appModeRef.current = appMode;
+  }, [appMode]);
+  useEffect(() => {
+    showModeRef.current = showMode;
+  }, [showMode]);
+  useEffect(() => {
+    projectsRef.current = projects;
+  }, [projects]);
+
+  // Notify-only completion callback for background tasks
+  const handleJobTerminal = useCallback(
+    (finished: JobProgress) => {
+      if (finished.status === "completed") {
+        if (finished.kind === "reseparate") {
+          bumpProjectVersion(finished.project_id);
+          if (activeProjectRef.current?.project_id === finished.project_id) {
+            setPendingUpdatedProjectId(finished.project_id);
+          }
+        }
+        void fetchProjects()
+          .then((all) => {
+            all.forEach((p) => {
+              if (!projectCacheRef.current.has(p.project_id) || p.project_id === finished.project_id) {
+                projectCacheRef.current.set(p.project_id, p);
+              }
+            });
+            setProjects(all);
+          })
+          .catch(() => {
+            // ignore silent refresh failure
+          });
+
+        if (appModeRef.current !== "show") {
+          const label = finished.title || "Música";
+          showToast(
+            finished.kind === "reseparate"
+              ? `Instrumentos de "${label}" atualizados! Abra ou aplique quando quiser.`
+              : `"${label}" está pronta para tocar!`
+          );
+        }
+      } else if (finished.status === "failed" && appModeRef.current !== "show") {
+        const label = finished.title || "Música";
+        showToast(`Não foi possível concluir "${label}". Veja os detalhes no menu superior.`, true);
+      }
+    },
+    [bumpProjectVersion, showToast]
+  );
+
+  const backgroundJobs = useBackgroundJobs(handleJobTerminal, showToast);
+  const backgroundJobsRef = useRef(backgroundJobs);
+  useEffect(() => {
+    backgroundJobsRef.current = backgroundJobs;
+  }, [backgroundJobs]);
+
   const fetchOrReuseProject = useCallback(async (projectId: string): Promise<ProjectMap> => {
     const cached = projectCacheRef.current.get(projectId);
     if (cached) return cached;
@@ -164,15 +237,20 @@ export const App: React.FC = () => {
   }, []);
 
   const hasDirtyDrafts = regionsDirty || cuesDirty || clickDirty || trimDirty;
-  const isBusy =
+  const isTransitionBusy =
     isSavingRegions ||
     isSavingCues ||
     isSavingClick ||
     isSavingTrim ||
     isSavingGuardAll ||
     isExporting ||
-    Boolean(activeJob) ||
     isLoadingAudio;
+  const isActiveProjectLocked = Boolean(
+    activeProject && backgroundJobs.isProjectBusy(activeProject.project_id)
+  );
+  const activeSongJob = activeProject
+    ? backgroundJobs.getActiveJobForProject(activeProject.project_id)
+    : null;
 
   const openProjectIntoStudio = useCallback(
     async (
@@ -195,6 +273,8 @@ export const App: React.FC = () => {
       setSelectedRegionId(proj.regions[0]?.id ?? null);
       setSelectedCueId(proj.cues[0]?.id ?? null);
       setLastExport(null);
+      setPendingUpdatedProjectId((cur) => (cur === proj.project_id ? null : cur));
+      backgroundJobsRef.current.markProjectUpdatesRead(proj.project_id);
 
       // Compute targetMix synchronously before updating React state or loading audio
       let targetMix: Record<string, TrackMixState>;
@@ -219,41 +299,68 @@ export const App: React.FC = () => {
 
       const versionKey = getVersionKey(proj.project_id);
       if (explicitMix && engine.activatePreloaded(proj.project_id, versionKey, targetMix)) {
+        setAudioLoadProgress(null);
         return;
       }
 
+      const myToken = ++audioLoadTokenRef.current;
       setIsLoadingAudio(true);
+      setAudioLoadProgress({ loaded: 0, total: proj.tracks.length });
       try {
         await engine.loadProjectTracks(
           proj.project_id,
           proj.tracks,
           targetMix,
           cacheBust,
-          undefined,
+          (loaded, total) => {
+            if (myToken === audioLoadTokenRef.current) {
+              setAudioLoadProgress({ loaded, total });
+            }
+          },
           versionKey
         );
       } catch (err) {
-        showToast(getFriendlyErrorMessage(err), true);
+        if (myToken === audioLoadTokenRef.current) {
+          showToast(getFriendlyErrorMessage(err), true);
+        }
       } finally {
-        setIsLoadingAudio(false);
+        // Guard against an older aborted load clearing loading state for a newer request
+        if (myToken === audioLoadTokenRef.current) {
+          setIsLoadingAudio(false);
+          setAudioLoadProgress(null);
+        }
       }
     },
     [getVersionKey, showToast]
   );
 
-  // Refs for authoritative end-of-song callback inside Web Audio Engine
-  const appModeRef = useRef(appMode);
-  const showModeRef = useRef(showMode);
-  const projectsRef = useRef(projects);
+  // Playback-Guard heartbeat (T1 = Option B): pauses compute-only worker phase while playing or in Show Mode
   useEffect(() => {
-    appModeRef.current = appMode;
-  }, [appMode]);
-  useEffect(() => {
-    showModeRef.current = showMode;
-  }, [showMode]);
-  useEffect(() => {
-    projectsRef.current = projects;
-  }, [projects]);
+    const clientId = clientIdRef.current;
+    const active = isPlaying || appMode === "show";
+    const reason: "playing" | "show_mode" | "idle" =
+      appMode === "show" ? "show_mode" : isPlaying ? "playing" : "idle";
+
+    if (!active) {
+      void sendPlaybackGuard(clientId, false, "idle");
+      return;
+    }
+
+    void sendPlaybackGuard(clientId, true, reason);
+    const id = window.setInterval(() => {
+      void sendPlaybackGuard(clientId, true, reason);
+    }, 4000);
+
+    const onUnload = () => {
+      void sendPlaybackGuard(clientId, false, "idle", true);
+    };
+    window.addEventListener("beforeunload", onUnload);
+
+    return () => {
+      window.clearInterval(id);
+      window.removeEventListener("beforeunload", onUnload);
+    };
+  }, [isPlaying, appMode]);
 
   const cueShowSongAtStart = useCallback(
     async (item: ShowSongItem, index: number, crossedDividerLabel: string | null = null) => {
@@ -322,104 +429,53 @@ export const App: React.FC = () => {
     };
   }, []);
 
-  // Boot: discover API base, health, saved projects, and resume any active job after reload
+  // Control-Plane Boot (zero ImportModal flash + 3 cold-start retries + async WAV decode)
   useEffect(() => {
     let alive = true;
+    setBootStatus("booting");
     (async () => {
-      await initApiBase();
-      try {
-        const [h, projs, jobs] = await Promise.all([
-          fetchHealth(),
-          fetchProjects(),
-          fetchActiveJobs().catch(() => [] as JobProgress[]),
-        ]);
+      const backoffs = [0, 500, 1000, 1500];
+      let lastErr: unknown = null;
+      for (const delay of backoffs) {
         if (!alive) return;
-        setHealth(h);
-        setProjects(projs);
-        projs.forEach((p) => projectCacheRef.current.set(p.project_id, p));
-        if (h.audio_separator_available) {
-          setResepEngine("bs_roformer_cascade");
-        } else if (h.demucs_available) {
-          setResepEngine("htdemucs_6s");
-        } else {
-          setResepEngine("fast_dsp");
+        if (delay > 0) await sleep(delay);
+        try {
+          await initApiBase();
+          const [h, projs, jobs] = await Promise.all([
+            fetchHealth(5000),
+            fetchProjects(5000),
+            fetchActiveJobs(5000).catch(() => [] as JobProgress[]),
+          ]);
+          if (!alive) return;
+          setHealth(h);
+          setProjects(projs);
+          projs.forEach((p) => projectCacheRef.current.set(p.project_id, p));
+          if (h.audio_separator_available) {
+            setResepEngine("bs_roformer_cascade");
+          } else if (h.demucs_available) {
+            setResepEngine("htdemucs_6s");
+          } else {
+            setResepEngine("fast_dsp");
+          }
+          // Hydrate jobs BEFORE switching to ready so active edit locks appear on frame 1
+          backgroundJobsRef.current.hydrateInitial(jobs);
+          setBootStatus("ready");
+          if (projs.length > 0) {
+            void openProjectIntoStudio(projs[0]);
+          }
+          return;
+        } catch (err) {
+          lastErr = err;
         }
-        const runningJob = jobs.find((j) => j.status === "queued" || j.status === "running");
-        if (runningJob) {
-          setActiveJob(runningJob);
-          setActiveJobIsReseparation(projs.some((p) => p.project_id === runningJob.project_id));
-        }
-        if (projs.length > 0) {
-          await openProjectIntoStudio(projs[0]);
-        }
-      } catch (err) {
-        console.error("Falha ao conectar ao serviço de áudio:", err);
-        showToast("Sem conexão com o aplicativo de áudio.", true);
       }
+      if (!alive) return;
+      console.error("Falha ao inicializar MaestroVS:", lastErr);
+      setBootStatus("error");
     })();
     return () => {
       alive = false;
     };
-  }, [openProjectIntoStudio, showToast]);
-
-  // Poll active background processing job (with consecutive failure cap)
-  useEffect(() => {
-    if (
-      !activeJob ||
-      activeJob.status === "completed" ||
-      activeJob.status === "failed" ||
-      activeJob.status === "cancelled"
-    ) {
-      return;
-    }
-    pollFailuresRef.current = 0;
-    const timer = window.setInterval(async () => {
-      try {
-        const updated = await fetchJob(activeJob.job_id);
-        pollFailuresRef.current = 0;
-        setActiveJob(updated);
-        if (updated.status === "completed") {
-          window.clearInterval(timer);
-          const [proj, allProjs] = await Promise.all([
-            fetchProject(updated.project_id),
-            fetchProjects(),
-          ]);
-          bumpProjectVersion(proj.project_id);
-          allProjs.forEach((p) => projectCacheRef.current.set(p.project_id, p));
-          setProjects(allProjs);
-          setActiveJob(null);
-          setShowImportModal(false);
-          const wasResep = activeJobIsReseparation;
-          setActiveJobIsReseparation(false);
-          await openProjectIntoStudio(proj, Date.now(), wasResep);
-          showToast(
-            wasResep
-              ? `Instrumentos separados novamente com ${getEngineLabel(proj.separation_engine_used)}. Seções e avisos foram preservados!`
-              : `Música "${proj.title}" pronta para tocar!`
-          );
-        } else if (updated.status === "failed" || updated.status === "cancelled") {
-          window.clearInterval(timer);
-        }
-      } catch (err) {
-        pollFailuresRef.current += 1;
-        if (pollFailuresRef.current >= 5) {
-          window.clearInterval(timer);
-          setActiveJob((cur) =>
-            cur
-              ? {
-                  ...cur,
-                  status: "failed",
-                  stage: "Conexão perdida com o serviço de áudio",
-                  error: getFriendlyErrorMessage(err),
-                  cancellable: false,
-                }
-              : null
-          );
-        }
-      }
-    }, 650);
-    return () => window.clearInterval(timer);
-  }, [activeJob, activeJobIsReseparation, bumpProjectVersion, openProjectIntoStudio, showToast]);
+  }, [bootAttempt, openProjectIntoStudio]);
 
   // Enter Show Mode helper (after dirty drafts are resolved)
   const enterShowModeNow = useCallback(async () => {
@@ -467,7 +523,7 @@ export const App: React.FC = () => {
     }
   }, [appMode, showMode.activeShow?.show_id, showMode, cueShowSongAtStart]);
 
-  // Strict 1-slot sequential lookahead preload in Show Mode
+  // Strict 1-slot sequential lookahead preload in Show Mode (skips songs mid-re-separation)
   useEffect(() => {
     if (appMode !== "show" || isLoadingAudio || !showMode.activeShow || !activeProject) return;
     const show = showMode.activeShow;
@@ -485,12 +541,13 @@ export const App: React.FC = () => {
       targetItem = next.item;
     }
     if (!targetItem || targetItem.project_id === activeProject.project_id) return;
+    if (backgroundJobs.isProjectBusy(targetItem.project_id)) return;
 
     let cancelled = false;
     (async () => {
       try {
         const nextProj = await fetchOrReuseProject(targetItem!.project_id);
-        if (cancelled) return;
+        if (cancelled || backgroundJobsRef.current.isProjectBusy(nextProj.project_id)) return;
         await engineRef.current?.preloadNextTrackSet(
           nextProj.project_id,
           nextProj.tracks,
@@ -513,13 +570,14 @@ export const App: React.FC = () => {
     showMode,
     activeProject,
     projects,
+    backgroundJobs,
     fetchOrReuseProject,
     getVersionKey,
   ]);
 
   const handleRequestModeChange = useCallback(
     async (nextMode: AppMode) => {
-      if (nextMode === appMode || isBusy) return;
+      if (nextMode === appMode || isTransitionBusy) return;
       if (nextMode === "show") {
         if (hasDirtyDrafts) {
           setPendingGuardAction({ type: "enterShow" });
@@ -543,7 +601,7 @@ export const App: React.FC = () => {
         }
       }
     },
-    [appMode, isBusy, hasDirtyDrafts, enterShowModeNow, showMode, activeProject]
+    [appMode, isTransitionBusy, hasDirtyDrafts, enterShowModeNow, showMode, activeProject]
   );
 
   const handleSelectProject = useCallback(
@@ -566,26 +624,124 @@ export const App: React.FC = () => {
     [activeProject, appMode, hasDirtyDrafts, openProjectIntoStudio, showToast]
   );
 
+  const launchReseparationNow = useCallback(
+    async (projectId: string, engine: SeparationEngine) => {
+      setIsStartingResep(true);
+      try {
+        const target = projectsRef.current.find((p) => p.project_id === projectId);
+        const res = await reseparateProject(projectId, engine);
+        setShowReseparateModal(false);
+        setPendingUpdatedProjectId((cur) => (cur === projectId ? null : cur));
+        backgroundJobsRef.current.registerEnqueuedJob(
+          res.job ?? {
+            job_id: res.job_id,
+            project_id: res.project_id,
+            title: target?.title ?? "Música",
+            kind: "reseparate",
+            lane: engine === "fast_dsp" ? "fast" : "heavy",
+            separation_engine: engine,
+            status: "queued",
+            stage: "Aguardando na fila...",
+            sub_stage: "queued",
+            progress: 0,
+            detail: "",
+            cancellable: true,
+            queued_at: new Date().toISOString(),
+          }
+        );
+        showToast(
+          `Atualizando os instrumentos de "${target?.title ?? "música"}". Você pode continuar ouvindo normalmente.`
+        );
+      } catch (err) {
+        showToast(getFriendlyErrorMessage(err), true);
+      } finally {
+        setIsStartingResep(false);
+      }
+    },
+    [showToast]
+  );
+
   const executePendingGuardAction = useCallback(
     async (action: PendingGuardAction) => {
       setPendingGuardAction(null);
       if (action.type === "enterShow") {
         await enterShowModeNow();
+      } else if (action.type === "startReseparation") {
+        await launchReseparationNow(action.projectId, action.engine);
+      } else if (action.type === "reloadActiveReseparation") {
+        try {
+          const proj = await fetchProject(action.projectId);
+          const explicit =
+            appModeRef.current === "show"
+              ? showModeRef.current.resolveMixForProject(proj, showModeRef.current.activeItem)
+              : undefined;
+          await openProjectIntoStudio(proj, Date.now(), appModeRef.current === "studio", explicit);
+          showToast("Novos instrumentos aplicados!");
+        } catch (err) {
+          showToast(getFriendlyErrorMessage(err), true);
+        }
       } else {
         try {
           const proj = await fetchProject(action.projectId);
-          await openProjectIntoStudio(proj, Date.now());
+          const explicit =
+            appModeRef.current === "show"
+              ? showModeRef.current.resolveMixForProject(proj, showModeRef.current.activeItem)
+              : undefined;
+          await openProjectIntoStudio(proj, Date.now(), Boolean(action.preserveMix), explicit);
         } catch (err) {
           showToast(getFriendlyErrorMessage(err), true);
         }
       }
     },
-    [enterShowModeNow, openProjectIntoStudio, showToast]
+    [enterShowModeNow, launchReseparationNow, openProjectIntoStudio, showToast]
   );
 
-  const handleSaveAllAndProceed = useCallback(async () => {
-    if (!activeProject || !pendingGuardAction) return;
-    const action = pendingGuardAction;
+  const handleOpenJobResult = useCallback(
+    async (job: JobProgress) => {
+      if (appMode === "show" && isPlaying) {
+        showToast("Pause a música para abrir ou atualizar agora.", true);
+        return;
+      }
+      const isSameActive = activeProject?.project_id === job.project_id;
+      if (isSameActive && job.kind === "reseparate") {
+        if (hasDirtyDrafts) {
+          setPendingGuardAction({ type: "reloadActiveReseparation", projectId: job.project_id });
+          return;
+        }
+        try {
+          const proj = await fetchProject(job.project_id);
+          const explicit =
+            appMode === "show"
+              ? showMode.resolveMixForProject(proj, showMode.activeItem)
+              : undefined;
+          await openProjectIntoStudio(proj, Date.now(), appMode === "studio", explicit);
+          showToast("Novos instrumentos aplicados!");
+        } catch (err) {
+          showToast(getFriendlyErrorMessage(err), true);
+        }
+        return;
+      }
+
+      if (appMode === "studio" && hasDirtyDrafts) {
+        setPendingGuardAction({ type: "switchProject", projectId: job.project_id });
+        return;
+      }
+      if (activeProject && appMode === "studio") {
+        studioMixByProjectRef.current[activeProject.project_id] = mixStatesRef.current;
+      }
+      try {
+        const proj = await fetchProject(job.project_id);
+        await openProjectIntoStudio(proj, Date.now());
+      } catch (err) {
+        showToast(getFriendlyErrorMessage(err), true);
+      }
+    },
+    [appMode, isPlaying, activeProject, hasDirtyDrafts, showMode, openProjectIntoStudio, showToast]
+  );
+
+  const handleSaveAllAndProceed = useCallback(async (explicitAction?: PendingGuardAction) => {
+    const action = explicitAction ?? pendingGuardAction;
+    if (!activeProject || !action) return;
     setIsSavingGuardAll(true);
     try {
       let current = activeProject;
@@ -753,7 +909,6 @@ export const App: React.FC = () => {
     );
   }, [activeProject, currentTime, isPlaying, selectedRegionId, appMode]);
 
-  // Active or upcoming regência cue within next 3.5 seconds
   const upcomingCue = useMemo(() => {
     if (!activeProject) return null;
     const enabled = draftCues.filter((c) => c.enabled);
@@ -776,11 +931,11 @@ export const App: React.FC = () => {
     }
   }, [appMode, loopRegion, selectedRegionId, activeProject]);
 
-  // Hardened keyboard shortcuts: Spacebar (debounced, ignores repeat & focused buttons) + Show arrows
+  // Hardened keyboard shortcuts (NEVER blocked by pending tasks)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.repeat) return;
-      if (!activeProject || showImportModal || activeJob || pendingGuardAction || showReseparateModal) {
+      if (!activeProject || showImportModal || pendingGuardAction || showReseparateModal) {
         return;
       }
       const target = e.target as HTMLElement | null;
@@ -821,7 +976,6 @@ export const App: React.FC = () => {
     appMode,
     activeProject,
     showImportModal,
-    activeJob,
     pendingGuardAction,
     showReseparateModal,
     handlePrevShowSong,
@@ -903,93 +1057,91 @@ export const App: React.FC = () => {
       cueId: string,
       patch: Pick<CueEvent, "event_bar" | "event_beat" | "time_quant" | "speak_time_quant">
     ) => {
+      if (isActiveProjectLocked) return;
       setDraftCues((prev) => prev.map((c) => (c.id === cueId ? { ...c, ...patch } : c)));
       setCuesDirty(true);
     },
-    []
+    [isActiveProjectLocked]
   );
 
-  const handleUploadFile = async (file: File, title: string, config: ProcessingConfig) => {
+  const handleUploadFile = async (
+    file: File,
+    title: string,
+    config: ProcessingConfig
+  ): Promise<boolean> => {
     try {
-      const { job_id, project_id } = await uploadSongProject(file, title, config);
-      setActiveJobIsReseparation(false);
-      setActiveJob({
-        job_id,
-        project_id,
-        status: "running",
-        stage: "Enviando música...",
-        sub_stage: "starting",
-        progress: 4,
-        detail: file.name,
-        device: "local",
-        cancellable: true,
-        started_at: new Date().toISOString(),
-      });
+      const res = await uploadSongProject(file, title, config);
+      backgroundJobs.registerEnqueuedJob(
+        res.job ?? {
+          job_id: res.job_id,
+          project_id: res.project_id,
+          title,
+          kind: "import",
+          lane: config.separation_engine === "fast_dsp" ? "fast" : "heavy",
+          separation_engine: config.separation_engine,
+          status: "queued",
+          stage: "Aguardando na fila...",
+          sub_stage: "queued",
+          progress: 0,
+          detail: "",
+          cancellable: true,
+          queued_at: new Date().toISOString(),
+        }
+      );
+      showToast(`"${title}" adicionada à fila de preparo!`);
+      return true;
     } catch (err) {
       showToast(getFriendlyErrorMessage(err), true);
+      return false;
     }
   };
 
-  const handleCreateDemo = async (title: string, config: ProcessingConfig) => {
+  const handleCreateDemo = async (
+    title: string,
+    config: ProcessingConfig
+  ): Promise<boolean> => {
     try {
-      const { job_id, project_id } = await createDemoProject(title, config);
-      setActiveJobIsReseparation(false);
-      setActiveJob({
-        job_id,
-        project_id,
-        status: "running",
-        stage: "Gerando música de exemplo...",
-        sub_stage: "starting",
-        progress: 6,
-        detail: title,
-        device: "local",
-        cancellable: true,
-        started_at: new Date().toISOString(),
-      });
+      const res = await createDemoProject(title, config);
+      backgroundJobs.registerEnqueuedJob(
+        res.job ?? {
+          job_id: res.job_id,
+          project_id: res.project_id,
+          title,
+          kind: "demo",
+          lane: "fast",
+          separation_engine: config.separation_engine,
+          status: "queued",
+          stage: "Iniciando...",
+          sub_stage: "queued",
+          progress: 0,
+          detail: "",
+          cancellable: true,
+          queued_at: new Date().toISOString(),
+        }
+      );
+      showToast(`"${title}" adicionada à fila de preparo!`);
+      return true;
     } catch (err) {
       showToast(getFriendlyErrorMessage(err), true);
+      return false;
     }
   };
 
   const handleStartReseparate = async () => {
-    if (!activeProject) return;
+    if (!activeProject || isActiveProjectLocked) return;
     if (hasDirtyDrafts) {
-      showToast("Salve suas alterações pendentes antes de refazer a separação.", true);
+      await handleSaveAllAndProceed({
+        type: "startReseparation",
+        projectId: activeProject.project_id,
+        engine: resepEngine,
+      });
       return;
     }
-    try {
-      const { job_id, project_id } = await reseparateProject(activeProject.project_id, resepEngine);
-      setShowReseparateModal(false);
-      setActiveJobIsReseparation(true);
-      setActiveJob({
-        job_id,
-        project_id,
-        status: "queued",
-        stage: "Na fila para separar instrumentos...",
-        sub_stage: "queued",
-        progress: 3,
-        detail: activeProject.title,
-        device: "local",
-        cancellable: true,
-        started_at: new Date().toISOString(),
-      });
-    } catch (err) {
-      showToast(getFriendlyErrorMessage(err), true);
-    }
-  };
-
-  const handleCancelActiveJob = async () => {
-    if (!activeJob) return;
-    try {
-      const updated = await cancelJob(activeJob.job_id);
-      setActiveJob(updated);
-    } catch (err) {
-      showToast(getFriendlyErrorMessage(err), true);
-    }
+    await launchReseparationNow(activeProject.project_id, resepEngine);
   };
 
   const handleApplyQuantization = async () => {
-    if (!activeProject) return;
+    if (!activeProject || isActiveProjectLocked) return;
     setIsSavingRegions(true);
     try {
       const updated = await updateRegions(
@@ -1010,7 +1162,7 @@ export const App: React.FC = () => {
   };
 
   const handleApplyRegencia = async () => {
-    if (!activeProject) return;
+    if (!activeProject || isActiveProjectLocked) return;
     setIsSavingCues(true);
     try {
       const prevDur = activeProject.total_duration_sec;
@@ -1047,7 +1199,7 @@ export const App: React.FC = () => {
   };
 
   const handleApplyClick = async () => {
-    if (!activeProject || !draftClick) return;
+    if (!activeProject || !draftClick || isActiveProjectLocked) return;
     setIsSavingClick(true);
     try {
       const prevDur = activeProject.total_duration_sec;
@@ -1078,7 +1230,7 @@ export const App: React.FC = () => {
   };
 
   const handleApplyTrim = async () => {
-    if (!activeProject) return;
+    if (!activeProject || isActiveProjectLocked) return;
     setIsSavingTrim(true);
     try {
       if (clickDirty && draftClick) {
@@ -1107,7 +1259,7 @@ export const App: React.FC = () => {
   };
 
   const handleExport = async (req: ExportRequest) => {
-    if (!activeProject) return;
+    if (!activeProject || isActiveProjectLocked) return;
     setIsExporting(true);
     try {
       const res = await exportMultitrack(activeProject.project_id, req);
@@ -1129,11 +1281,34 @@ export const App: React.FC = () => {
     };
   }, [activeProject, draftRegions, draftCues]);
 
+  if (bootStatus !== "ready") {
+    return (
+      <BootScreen
+        status={bootStatus}
+        onRetry={() => setBootAttempt((n) => n + 1)}
+      />
+    );
+  }
+
+  const jobsPopoverNode = (
+    <JobsPopover
+      controller={backgroundJobs}
+      activeProjectId={activeProject?.project_id ?? null}
+      appMode={appMode}
+      isPlaying={isPlaying}
+      onOpenJobResult={(j) => void handleOpenJobResult(j)}
+    />
+  );
+
+  const showPendingUpdateBanner = Boolean(
+    activeProject && pendingUpdatedProjectId === activeProject.project_id && !isActiveProjectLocked
+  );
+
   return (
     <div className="studio-app">
       <TopTransportBar
         mode={appMode}
-        modeSwitchDisabled={isBusy}
+        modeSwitchDisabled={isTransitionBusy}
         onChangeMode={(m) => void handleRequestModeChange(m)}
         projects={projects}
         activeProject={activeProject}
@@ -1143,6 +1318,9 @@ export const App: React.FC = () => {
         onOpenExportTab={() => setInspectorTab("export")}
         isPlaying={isPlaying}
         isLoadingAudio={isLoadingAudio}
+        audioLoadProgress={audioLoadProgress}
+        isActiveProjectLocked={isActiveProjectLocked}
+        jobsPopoverSlot={jobsPopoverNode}
         currentTime={currentTime}
         currentBarBeat={currentBarBeat}
         activeRegion={activeRegion}
@@ -1171,13 +1349,22 @@ export const App: React.FC = () => {
       )}
 
       {!projectWithDrafts ? (
-        <ImportModal
-          health={health}
-          canClose={false}
-          onClose={() => setShowImportModal(false)}
-          onSubmitFile={handleUploadFile}
-          onSubmitDemo={handleCreateDemo}
-        />
+        backgroundJobs.jobs.length > 0 ? (
+          <EmptyWaitingWorkspace
+            jobs={backgroundJobs.jobs}
+            onCancel={(id) => void backgroundJobs.cancel(id)}
+            onOpenSong={(j) => void handleOpenJobResult(j)}
+            onAddAnother={() => setShowImportModal(true)}
+          />
+        ) : (
+          <ImportModal
+            health={health}
+            canClose={false}
+            onClose={() => setShowImportModal(false)}
+            onSubmitFile={handleUploadFile}
+            onSubmitDemo={handleCreateDemo}
+          />
+        )
       ) : (
         <main className="studio-body">
           <TimelineWorkspace
@@ -1204,7 +1391,7 @@ export const App: React.FC = () => {
               setSelectedCueId(id);
               setInspectorTab("cues");
             }}
-            onMoveCue={appMode === "studio" ? handleMoveCue : undefined}
+            onMoveCue={appMode === "studio" && !isActiveProjectLocked ? handleMoveCue : undefined}
             regionsDirty={regionsDirty}
             cuesDirty={cuesDirty}
             onSeek={(sec) => {
@@ -1219,6 +1406,7 @@ export const App: React.FC = () => {
               showMode={showMode}
               projects={projects}
               activeProject={activeProject}
+              busyProjectIds={backgroundJobs.busyProjectIds}
               isPlaying={isPlaying}
               onSelectSongItem={handleSelectShowSong}
               onPrevSong={handlePrevShowSong}
@@ -1235,6 +1423,7 @@ export const App: React.FC = () => {
                   onClick={() => setInspectorTab("regions")}
                 >
                   <Layers size={13} /> Partes
+                  {regionsDirty && <span className="inspector-tab-dirty-dot" title="Alterações não salvas" />}
                 </button>
                 <button
                   id="tab-cues"
@@ -1242,6 +1431,7 @@ export const App: React.FC = () => {
                   onClick={() => setInspectorTab("cues")}
                 >
                   <Mic size={13} /> Regência
+                  {cuesDirty && <span className="inspector-tab-dirty-dot" title="Alterações não salvas" />}
                 </button>
                 <button
                   id="tab-export"
@@ -1249,8 +1439,62 @@ export const App: React.FC = () => {
                   onClick={() => setInspectorTab("export")}
                 >
                   <Download size={13} /> Click & Exportar
+                  {(clickDirty || trimDirty) && (
+                    <span className="inspector-tab-dirty-dot" title="Alterações não salvas" />
+                  )}
                 </button>
               </div>
+
+              {isActiveProjectLocked && (
+                <div className="project-lock-banner">
+                  <div style={{ fontSize: 12, lineHeight: 1.4 }}>
+                    Instrumentos desta música sendo atualizados (
+                    {Math.round(activeSongJob?.progress ?? 0)}%). Você pode ouvir normalmente; as
+                    edições ficam pausadas até concluir.
+                  </div>
+                  <div style={{ display: "flex", gap: 6 }}>
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      onClick={() => backgroundJobs.setIsOpen(true)}
+                    >
+                      Ver andamento
+                    </button>
+                    {activeSongJob && activeSongJob.cancellable !== false && (
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-sm"
+                        onClick={() => void backgroundJobs.cancel(activeSongJob.job_id)}
+                      >
+                        Cancelar
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {showPendingUpdateBanner && (
+                <div className="project-update-banner">
+                  <span>Novos instrumentos prontos para esta música.</span>
+                  <button
+                    type="button"
+                    className="btn btn-emerald btn-sm"
+                    onClick={() =>
+                      void handleOpenJobResult({
+                        job_id: "apply_update",
+                        project_id: activeProject!.project_id,
+                        kind: "reseparate",
+                        status: "completed",
+                        stage: "Concluído",
+                        progress: 100,
+                        detail: "",
+                      })
+                    }
+                  >
+                    <RefreshCw size={12} /> Aplicar novos instrumentos
+                  </button>
+                </div>
+              )}
 
               <div className="inspector-content">
                 {inspectorTab === "regions" && (
@@ -1262,6 +1506,7 @@ export const App: React.FC = () => {
                     telemetry={activeProject!.processing_telemetry}
                     dirty={regionsDirty}
                     isSaving={isSavingRegions}
+                    readOnly={isActiveProjectLocked}
                     onSelectRegion={setSelectedRegionId}
                     onChangeRegions={(regs) => {
                       setDraftRegions(regs);
@@ -1287,6 +1532,7 @@ export const App: React.FC = () => {
                     voices={health?.voices ?? []}
                     dirty={cuesDirty}
                     isSaving={isSavingCues}
+                    readOnly={isActiveProjectLocked}
                     onSelectCue={setSelectedCueId}
                     onSeekToCue={(cue) => engineRef.current?.seek(Math.max(0, cue.speak_time_quant - 0.5))}
                     onChangeCues={(c) => {
@@ -1312,6 +1558,7 @@ export const App: React.FC = () => {
                     mixStates={mixStates}
                     isSavingClick={isSavingClick}
                     isExporting={isExporting}
+                    readOnly={isActiveProjectLocked}
                     lastExport={lastExport}
                     onChangeClickSettings={(cs) => {
                       setDraftClick(cs);
@@ -1366,7 +1613,7 @@ export const App: React.FC = () => {
         </div>
       )}
 
-      {showImportModal && activeProject && (
+      {showImportModal && (
         <ImportModal
           health={health}
           canClose={true}
@@ -1379,10 +1626,11 @@ export const App: React.FC = () => {
       {showReseparateModal && activeProject && (
         <div className="modal-backdrop">
           <div className="processing-card">
-            <h2 style={{ fontSize: 16, fontWeight: 700 }}>Refazer separação de instrumentos</h2>
+            <h2 style={{ fontSize: 16, fontWeight: 700 }}>Refazer separação</h2>
             <p style={{ fontSize: 12.5, color: "var(--text-secondary)", lineHeight: 1.5 }}>
               Refaz a separação de <strong>{activeProject.title}</strong> a partir do áudio original,
-              preservando todas as partes, avisos de regência, click e volumes ajustados.
+              preservando todas as partes, avisos de regência, click e volumes ajustados. O áudio
+              continua tocando normalmente enquanto atualiza.
             </p>
             <div className="field">
               <label>Nível de qualidade</label>
@@ -1405,36 +1653,34 @@ export const App: React.FC = () => {
             </div>
             {hasDirtyDrafts && (
               <p style={{ fontSize: 11.5, color: "#fbbf24" }}>
-                Atenção: salve as alterações pendentes antes de refazer a separação.
+                Há alterações não salvas nesta música. Você pode salvar tudo e iniciar em seguida.
               </p>
             )}
             <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
-              <button className="btn btn-secondary" onClick={() => setShowReseparateModal(false)}>
+              <button
+                className="btn btn-secondary"
+                onClick={() => setShowReseparateModal(false)}
+                disabled={isStartingResep || isSavingGuardAll}
+              >
                 Cancelar
               </button>
               <button
                 id="btn-confirm-reseparate"
                 className="btn btn-primary"
                 onClick={() => void handleStartReseparate()}
-                disabled={hasDirtyDrafts}
+                disabled={isActiveProjectLocked || isStartingResep || isSavingGuardAll}
               >
-                Iniciar separação
+                {isSavingGuardAll
+                  ? "Salvando..."
+                  : isStartingResep
+                    ? "Iniciando..."
+                    : hasDirtyDrafts
+                      ? "Salvar alterações e iniciar"
+                      : "Iniciar separação"}
               </button>
             </div>
           </div>
         </div>
-      )}
-
-      {activeJob && (
-        <ProcessingView
-          job={activeJob}
-          isReseparation={activeJobIsReseparation}
-          onCancel={() => void handleCancelActiveJob()}
-          onDismissError={() => {
-            setActiveJob(null);
-            setActiveJobIsReseparation(false);
-          }}
-        />
       )}
 
       {toast && (
