@@ -175,6 +175,11 @@ export const ShowSetlistPanel: React.FC<ShowSetlistPanelProps> = ({
               maxLength={80}
               aria-label="Nome do plano atual"
               onChange={(e) => showMode.renameActiveShow(e.target.value)}
+              onBlur={() => {
+                if (!activeShow.name.trim()) {
+                  showMode.renameActiveShow("Plano de Show");
+                }
+              }}
             />
             <button
               className="btn btn-danger btn-icon"

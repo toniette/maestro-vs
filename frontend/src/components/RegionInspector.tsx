@@ -2,6 +2,7 @@ import React from "react";
 import { GitMerge, RefreshCw, Scissors } from "lucide-react";
 import type { ProcessingTelemetry, TempoRegion } from "../types";
 import { getQuantizationLabel } from "../uiLabels";
+import { NumericInput } from "./NumericInput";
 
 interface RegionInspectorProps {
   regions: TempoRegion[];
@@ -152,16 +153,15 @@ export const RegionInspector: React.FC<RegionInspectorProps> = ({
           <div className="field-grid">
             <div className="field">
               <label>Andamento Desejado (BPM)</label>
-              <input
-                type="number"
+              <NumericInput
+                id="input-region-bpm"
                 className="input input-mono"
                 min={40}
                 max={240}
                 step={0.5}
+                decimals={2}
                 value={selected.target_bpm}
-                onChange={(e) =>
-                  updateSelected({ target_bpm: Math.max(40, Math.min(240, parseFloat(e.target.value) || 120)) })
-                }
+                onChange={(bpm) => updateSelected({ target_bpm: bpm })}
               />
             </div>
 

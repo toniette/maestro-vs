@@ -4,6 +4,7 @@ import type { CueCategory, CueEvent, RegenciaSettings, TempoRegion, VoiceOption 
 import type { RegenciaSaveStatus } from "../hooks/useRegenciaAutoSave";
 import { getVoiceLabel } from "../uiLabels";
 import { computeCueTimes } from "../utils/timelineGrid";
+import { NumericInput } from "./NumericInput";
 
 export interface CueEditMeta {
   label: string;
@@ -430,16 +431,16 @@ export const CueInspector: React.FC<CueInspectorProps> = ({
             </div>
             <div className="field">
               <label>Antecipação (tempos)</label>
-              <input
-                type="number"
+              <NumericInput
                 className="input input-mono"
                 min={0}
                 max={8}
                 step={0.5}
+                decimals={1}
                 value={selected.lead_beats}
-                onChange={(e) =>
+                onChange={(lead) =>
                   updateSelected(
-                    { lead_beats: Math.max(0, parseFloat(e.target.value) || 0) },
+                    { lead_beats: lead },
                     {
                       label: "Alterar antecipação do aviso",
                       debounceMs: 450,
@@ -447,8 +448,7 @@ export const CueInspector: React.FC<CueInspectorProps> = ({
                     }
                   )
                 }
-                onBlur={onFlushAutoSave}
-                onKeyDown={handleFlushKeyDown}
+                onCommit={() => onFlushAutoSave()}
               />
             </div>
           </div>
@@ -456,17 +456,16 @@ export const CueInspector: React.FC<CueInspectorProps> = ({
           <div className="field-grid">
             <div className="field">
               <label>Compasso do Evento</label>
-              <input
-                type="number"
+              <NumericInput
                 className="input input-mono"
                 min={1}
                 max={totalBars}
+                step={1}
+                integer
                 value={selected.event_bar}
-                onChange={(e) =>
+                onChange={(bar) =>
                   updateSelected(
-                    {
-                      event_bar: Math.max(1, Math.min(totalBars, parseInt(e.target.value, 10) || 1)),
-                    },
+                    { event_bar: bar },
                     {
                       label: "Alterar compasso do aviso",
                       debounceMs: 450,
@@ -474,24 +473,23 @@ export const CueInspector: React.FC<CueInspectorProps> = ({
                     }
                   )
                 }
-                onBlur={onFlushAutoSave}
-                onKeyDown={handleFlushKeyDown}
+                onCommit={() => onFlushAutoSave()}
               />
             </div>
             <div className="field">
               <label>Tempo no Compasso</label>
-              <input
-                type="number"
+              <NumericInput
                 className="input input-mono"
                 min={1}
                 max={
                   (regions.find((r) => selected.event_bar >= r.start_bar && selected.event_bar < r.end_bar)?.time_signature_num) ?? 6
                 }
                 step={1}
+                integer
                 value={selected.event_beat}
-                onChange={(e) =>
+                onChange={(beat) =>
                   updateSelected(
-                    { event_beat: Math.max(1, parseFloat(e.target.value) || 1) },
+                    { event_beat: beat },
                     {
                       label: "Alterar tempo do aviso",
                       debounceMs: 450,
@@ -499,8 +497,7 @@ export const CueInspector: React.FC<CueInspectorProps> = ({
                     }
                   )
                 }
-                onBlur={onFlushAutoSave}
-                onKeyDown={handleFlushKeyDown}
+                onCommit={() => onFlushAutoSave()}
               />
             </div>
           </div>

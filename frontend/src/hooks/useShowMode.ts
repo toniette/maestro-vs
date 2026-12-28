@@ -421,10 +421,8 @@ export function useShowMode(
 
   const renameActiveShow = useCallback(
     (name: string) => {
-      const trimmed = name.trim();
-      if (!trimmed) return;
       mutateActiveShow(
-        (plan) => ({ ...plan, name: trimmed.slice(0, 80) }),
+        (plan) => ({ ...plan, name: name.slice(0, 80) }),
         { historyLabel: "Renomear plano de show", coalesceKey: "show:rename" }
       );
     },

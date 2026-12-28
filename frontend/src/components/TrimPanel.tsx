@@ -1,6 +1,7 @@
 import React, { useMemo } from "react";
 import { RefreshCw, RotateCcw, Scissors } from "lucide-react";
 import type { ClickSettings, ProjectMap, TrimSettings } from "../types";
+import { NumericInput } from "./NumericInput";
 
 interface TrimPanelProps {
   project: ProjectMap;
@@ -217,48 +218,42 @@ export const TrimPanel: React.FC<TrimPanelProps> = ({
       <div className="field-grid">
         <div className="field">
           <label>Início (s · máx c.1)</label>
-          <input
-            type="number"
+          <NumericInput
             className="input input-mono"
             min={0}
             max={Number(firstBeatSec.toFixed(2))}
             step={0.05}
+            decimals={2}
             value={Number((effStartSample / sr).toFixed(2))}
-            onChange={(e) => {
-              const sec = Math.max(0, Math.min(firstBeatSec, parseFloat(e.target.value) || 0));
+            onChange={(sec) =>
               onChangeTrim({
                 ...trimSettings,
                 enabled: true,
                 mode: "manual",
                 start_sample: Math.round(sec * sr),
                 end_sample: effEndSample,
-              });
-            }}
+              })
+            }
           />
         </div>
         <div className="field">
           <label>Fim (s · orig {sourceDurSec.toFixed(1)}s)</label>
-          <input
-            type="number"
+          <NumericInput
             className="input input-mono"
-            min={Number(Math.min(sourceDurSec, (effStartSample / sr) + 1).toFixed(2))}
+            min={Number(Math.min(sourceDurSec, (effStartSample / sr) + 0.5).toFixed(2))}
             max={Number(sourceDurSec.toFixed(2))}
             step={0.1}
+            decimals={2}
             value={Number((effEndSample / sr).toFixed(2))}
-            onChange={(e) => {
-              const rawSec = parseFloat(e.target.value);
-              const clamped = Math.max(
-                effStartSample / sr + 0.5,
-                Math.min(sourceDurSec, Number.isFinite(rawSec) ? rawSec : sourceDurSec)
-              );
+            onChange={(sec) =>
               onChangeTrim({
                 ...trimSettings,
                 enabled: true,
                 mode: "manual",
                 start_sample: effStartSample,
-                end_sample: Math.round(clamped * sr),
-              });
-            }}
+                end_sample: Math.round(sec * sr),
+              })
+            }
           />
         </div>
       </div>
@@ -266,18 +261,18 @@ export const TrimPanel: React.FC<TrimPanelProps> = ({
       <div className="field-grid">
         <div className="field">
           <label>Fade-out Final (ms)</label>
-          <input
-            type="number"
+          <NumericInput
             className="input input-mono"
             min={0}
             max={1000}
             step={20}
+            integer
             value={trimSettings.tail_fade_out_ms}
-            onChange={(e) =>
+            onChange={(ms) =>
               onChangeTrim({
                 ...trimSettings,
                 enabled: true,
-                tail_fade_out_ms: Math.max(0, Math.min(1000, parseInt(e.target.value, 10) || 0)),
+                tail_fade_out_ms: ms,
               })
             }
           />
@@ -324,33 +319,34 @@ export const TrimPanel: React.FC<TrimPanelProps> = ({
         <div className="field-grid">
           <div className="field">
             <label>Último clique (Compasso)</label>
-            <input
-              type="number"
+            <NumericInput
               className="input input-mono"
               min={1}
               max={Math.max(1, project.total_bars)}
+              step={1}
+              integer
               value={clickSettings.manual_stop_bar ?? Math.max(1, project.total_bars)}
-              onChange={(e) =>
+              onChange={(bar) =>
                 onChangeClickSettings({
                   ...clickSettings,
-                  manual_stop_bar: Math.max(1, parseInt(e.target.value, 10) || 1),
+                  manual_stop_bar: bar,
                 })
               }
             />
           </div>
           <div className="field">
             <label>Tempo</label>
-            <input
-              type="number"
+            <NumericInput
               className="input input-mono"
               min={1}
               max={6}
               step={1}
+              integer
               value={clickSettings.manual_stop_beat ?? 1}
-              onChange={(e) =>
+              onChange={(beat) =>
                 onChangeClickSettings({
                   ...clickSettings,
-                  manual_stop_beat: Math.max(1, parseFloat(e.target.value) || 1),
+                  manual_stop_beat: beat,
                 })
               }
             />

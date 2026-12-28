@@ -1,10 +1,61 @@
 import type { StemTrackInfo, TrackMixState } from "../types";
 import { trackWavUrl } from "../api";
 
+export interface PanMatrixGains {
+  ll: number;
+  rl: number;
+  lr: number;
+  rr: number;
+}
+
+/**
+ * Unity-preserving stereo balance matrix:
+ * - pan = 0  -> bit-exact stereo passthrough (ll=1, rr=1)
+ * - pan = -1 -> folds (L+R)/2 into Left and silences Right (0 dB on dual-mono guides, zero +6 dB clip)
+ * - pan = +1 -> folds (L+R)/2 into Right and silences Left
+ */
+export function computePanMatrix(pan: number): PanMatrixGains {
+  const p = Math.max(-1, Math.min(1, Number.isFinite(pan) ? pan : 0));
+  if (p === 0) {
+    return { ll: 1, rl: 0, lr: 0, rr: 1 };
+  }
+  if (p < 0) {
+    const a = -p;
+    return { ll: 1 - 0.5 * a, rl: 0.5 * a, lr: 0, rr: 1 - a };
+  }
+  const a = p;
+  return { ll: 1 - a, rl: 0, lr: 0.5 * a, rr: 1 - 0.5 * a };
+}
+
+function setParamSmooth(
+  param: AudioParam,
+  value: number,
+  ctx: AudioContext,
+  tc = 0.012
+): void {
+  const now = ctx.currentTime;
+  param.cancelScheduledValues(now);
+  if (ctx.state === "running") {
+    param.setTargetAtTime(value, now, tc);
+  } else {
+    param.setValueAtTime(value, now);
+    param.value = value;
+  }
+}
+
+interface PanMatrixNodes {
+  splitter: ChannelSplitterNode;
+  gainLL: GainNode;
+  gainRL: GainNode;
+  gainLR: GainNode;
+  gainRR: GainNode;
+  merger: ChannelMergerNode;
+}
+
 interface LoadedTrack {
   buffer: AudioBuffer;
   gainNode: GainNode;
-  panNode: StereoPannerNode;
+  pan: PanMatrixNodes;
   source?: AudioBufferSourceNode;
   fadeGain?: GainNode;
 }
@@ -99,6 +150,37 @@ export class MultitrackAudioEngine {
     }
   }
 
+  private createPanMatrix(ctx: AudioContext, gainNode: GainNode): PanMatrixNodes {
+    const splitter = ctx.createChannelSplitter(2);
+    const gainLL = ctx.createGain();
+    const gainRL = ctx.createGain();
+    const gainLR = ctx.createGain();
+    const gainRR = ctx.createGain();
+    const merger = ctx.createChannelMerger(2);
+
+    gainNode.connect(splitter);
+    splitter.connect(gainLL, 0);
+    splitter.connect(gainRL, 1);
+    splitter.connect(gainLR, 0);
+    splitter.connect(gainRR, 1);
+    gainLL.connect(merger, 0, 0);
+    gainRL.connect(merger, 0, 0);
+    gainLR.connect(merger, 0, 1);
+    gainRR.connect(merger, 0, 1);
+    merger.connect(this.masterGain!);
+
+    return { splitter, gainLL, gainRL, gainLR, gainRR, merger };
+  }
+
+  private disposePanMatrix(pan: PanMatrixNodes): void {
+    pan.splitter.disconnect();
+    pan.gainLL.disconnect();
+    pan.gainRL.disconnect();
+    pan.gainLR.disconnect();
+    pan.gainRR.disconnect();
+    pan.merger.disconnect();
+  }
+
   private disposeActiveTracks(): void {
     this.abortAllHotSwaps();
     for (const tr of this.tracks.values()) {
@@ -114,7 +196,7 @@ export class MultitrackAudioEngine {
           tr.fadeGain = undefined;
         }
         tr.gainNode.disconnect();
-        tr.panNode.disconnect();
+        this.disposePanMatrix(tr.pan);
       } catch {
         // ignore already disposed nodes
       }
@@ -138,10 +220,8 @@ export class MultitrackAudioEngine {
     let totalBytes = 0;
     for (const [id, audioBuf] of buffers.entries()) {
       const gainNode = ctx.createGain();
-      const panNode = ctx.createStereoPanner();
-      gainNode.connect(panNode);
-      panNode.connect(this.masterGain!);
-      this.tracks.set(id, { buffer: audioBuf, gainNode, panNode });
+      const pan = this.createPanMatrix(ctx, gainNode);
+      this.tracks.set(id, { buffer: audioBuf, gainNode, pan });
       totalBytes += estimateBufferBytes(audioBuf);
     }
     this.activeProjectId = projectId;
@@ -366,10 +446,8 @@ export class MultitrackAudioEngine {
       existing.buffer = audioBuf;
     } else {
       const gainNode = ctx.createGain();
-      const panNode = ctx.createStereoPanner();
-      gainNode.connect(panNode);
-      panNode.connect(this.masterGain!);
-      existing = { buffer: audioBuf, gainNode, panNode };
+      const pan = this.createPanMatrix(ctx, gainNode);
+      existing = { buffer: audioBuf, gainNode, pan };
       this.tracks.set(trackId, existing);
     }
 
@@ -464,7 +542,7 @@ export class MultitrackAudioEngine {
   setMasterVolume(vol: number): void {
     this.masterVolume = vol;
     if (this.masterGain && this.ctx) {
-      this.masterGain.gain.setTargetAtTime(vol, this.ctx.currentTime, 0.015);
+      setParamSmooth(this.masterGain.gain, vol, this.ctx, 0.015);
     }
   }
 
@@ -478,13 +556,16 @@ export class MultitrackAudioEngine {
     const ctx = this.ctx;
     if (!ctx) return;
     const anySolo = Object.values(this.mixStates).some((m) => m.solo);
-    const now = ctx.currentTime;
 
     for (const [id, tr] of this.tracks.entries()) {
       const st = this.mixStates[id] ?? { volume: 0.85, pan: 0, muted: false, solo: false };
       const audible = !st.muted && (!anySolo || st.solo);
-      tr.gainNode.gain.setTargetAtTime(audible ? st.volume : 0.0, now, 0.012);
-      tr.panNode.pan.setTargetAtTime(Math.max(-1, Math.min(1, st.pan)), now, 0.012);
+      setParamSmooth(tr.gainNode.gain, audible ? st.volume : 0.0, ctx, 0.012);
+      const m = computePanMatrix(st.pan);
+      setParamSmooth(tr.pan.gainLL.gain, m.ll, ctx, 0.012);
+      setParamSmooth(tr.pan.gainRL.gain, m.rl, ctx, 0.012);
+      setParamSmooth(tr.pan.gainLR.gain, m.lr, ctx, 0.012);
+      setParamSmooth(tr.pan.gainRR.gain, m.rr, ctx, 0.012);
     }
   }
 
@@ -494,6 +575,7 @@ export class MultitrackAudioEngine {
     if (ctx.state === "suspended") {
       await ctx.resume();
     }
+    this.applyAllMixStates();
     this.stopSourcesOnly();
     const myPlayGen = ++this.playbackGen;
 

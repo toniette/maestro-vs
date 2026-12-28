@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { MultitrackAudioEngine } from "../MultitrackAudioEngine";
+import { computePanMatrix, MultitrackAudioEngine } from "../MultitrackAudioEngine";
 import type { StemTrackInfo, TrackMixState } from "../../types";
 
 class FakeParam {
@@ -39,6 +39,11 @@ class FakeSourceNode {
 
 const createdSources: FakeSourceNode[] = [];
 
+class FakeMatrixNode {
+  connect = vi.fn();
+  disconnect = vi.fn();
+}
+
 class FakeAudioContext {
   currentTime = 1.0;
   state: AudioContextState = "running";
@@ -46,6 +51,8 @@ class FakeAudioContext {
   onstatechange: (() => void) | null = null;
   createGain = () => new FakeGainNode();
   createStereoPanner = () => new FakePannerNode();
+  createChannelSplitter = () => new FakeMatrixNode();
+  createChannelMerger = () => new FakeMatrixNode();
   createBufferSource = () => {
     const s = new FakeSourceNode();
     createdSources.push(s);
@@ -150,5 +157,19 @@ describe("MultitrackAudioEngine hotSwapTrack & authKey", () => {
 
     expect(engine.getPlaying()).toBe(false);
     expect(createdSources.length).toBe(0);
+  });
+
+  it("computePanMatrix preserves unity (0 dB) on dual-mono hard pan without +6 dB boost", () => {
+    // Dual-mono input: L = 1, R = 1
+    const hardLeft = computePanMatrix(-1);
+    expect(hardLeft.ll + hardLeft.rl).toBeCloseTo(1.0, 6);
+    expect(hardLeft.lr + hardLeft.rr).toBeCloseTo(0.0, 6);
+
+    const center = computePanMatrix(0);
+    expect(center).toEqual({ ll: 1, rl: 0, lr: 0, rr: 1 });
+
+    const hardRight = computePanMatrix(1);
+    expect(hardRight.ll + hardRight.rl).toBeCloseTo(0.0, 6);
+    expect(hardRight.lr + hardRight.rr).toBeCloseTo(1.0, 6);
   });
 });
