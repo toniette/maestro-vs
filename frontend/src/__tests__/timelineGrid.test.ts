@@ -4,6 +4,7 @@ import {
   barBeatToQuantTime,
   computeCueTimes,
   quantTimeToSnappedBarBeat,
+  regionsTimingEqual,
 } from "../utils/timelineGrid";
 
 const MULTI_REGIONS: TempoRegion[] = [
@@ -118,5 +119,29 @@ describe("timelineGrid", () => {
     expect(endClamped.time_quant).toBeLessThan(22.79);
     expect(endClamped.event_bar).toBe(10);
     expect(endClamped.event_beat).toBe(6);
+  });
+
+  it("regionsTimingEqual ignores name/color edits and detects timing changes", () => {
+    const renamed = MULTI_REGIONS.map((r, i) =>
+      i === 0 ? { ...r, name: "Abertura", color: "#ff0000" } : r
+    );
+    expect(regionsTimingEqual(MULTI_REGIONS, renamed)).toBe(true);
+
+    const bpmChanged = MULTI_REGIONS.map((r, i) =>
+      i === 1 ? { ...r, target_bpm: 95 } : r
+    );
+    expect(regionsTimingEqual(MULTI_REGIONS, bpmChanged)).toBe(false);
+
+    const barChanged = MULTI_REGIONS.map((r, i) =>
+      i === 0 ? { ...r, end_bar: 6 } : r
+    );
+    expect(regionsTimingEqual(MULTI_REGIONS, barChanged)).toBe(false);
+
+    const meterChanged = MULTI_REGIONS.map((r, i) =>
+      i === 2 ? { ...r, time_signature_num: 4 } : r
+    );
+    expect(regionsTimingEqual(MULTI_REGIONS, meterChanged)).toBe(false);
+
+    expect(regionsTimingEqual(MULTI_REGIONS, MULTI_REGIONS.slice(0, 2))).toBe(false);
   });
 });

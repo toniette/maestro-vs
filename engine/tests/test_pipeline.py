@@ -228,3 +228,26 @@ def test_constant_87bpm_syncopated_groove_stays_single_region():
     )
     assert len(res.regions) == 1, f"Expected 1 steady region, got {res.regions}"
     assert 86.0 <= res.regions[0].target_bpm <= 88.0, f"Expected ~87 BPM, got {res.regions[0].target_bpm}"
+
+
+def test_migrate_project_map_normalizes_legacy_track_names():
+    from maestro_engine.models import migrate_project_map
+
+    legacy = {
+        "schema_version": 3,
+        "tracks": [
+            {"id": "regencia", "name": "Regência (Voz Guia)"},
+            {"id": "other", "name": "Synths / Metais / Outros"},
+            {"id": "drums", "name": "Bateria"},
+        ],
+    }
+    migrated = migrate_project_map(legacy)
+    assert migrated["tracks"][0]["name"] == "Regência"
+    assert migrated["tracks"][1]["name"] == "Outros"
+    assert migrated["tracks"][2]["name"] == "Bateria"
+    # Does not mutate input dict
+    assert legacy["tracks"][0]["name"] == "Regência (Voz Guia)"
+    assert legacy["tracks"][1]["name"] == "Synths / Metais / Outros"
+    # Idempotent
+    assert migrate_project_map(migrated)["tracks"] == migrated["tracks"]
+

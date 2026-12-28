@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { computePanMatrix, MultitrackAudioEngine } from "../MultitrackAudioEngine";
+import { computePanMatrix, linearToDb, MultitrackAudioEngine } from "../MultitrackAudioEngine";
 import type { StemTrackInfo, TrackMixState } from "../../types";
 
 class FakeParam {
@@ -18,9 +18,14 @@ class FakeParam {
 
 class FakeGainNode {
   gain = new FakeParam();
+  channelCount = 2;
+  channelCountMode = "max";
+  channelInterpretation = "speakers";
   connect = vi.fn();
   disconnect = vi.fn();
 }
+
+const createdGains: FakeGainNode[] = [];
 
 class FakePannerNode {
   pan = new FakeParam();
@@ -49,7 +54,11 @@ class FakeAudioContext {
   state: AudioContextState = "running";
   destination = {};
   onstatechange: (() => void) | null = null;
-  createGain = () => new FakeGainNode();
+  createGain = () => {
+    const g = new FakeGainNode();
+    createdGains.push(g);
+    return g;
+  };
   createStereoPanner = () => new FakePannerNode();
   createChannelSplitter = () => new FakeMatrixNode();
   createChannelMerger = () => new FakeMatrixNode();
@@ -70,6 +79,7 @@ class FakeAudioContext {
 describe("MultitrackAudioEngine hotSwapTrack & authKey", () => {
   beforeEach(() => {
     createdSources.length = 0;
+    createdGains.length = 0;
     vi.stubGlobal("AudioContext", FakeAudioContext);
     vi.stubGlobal("requestAnimationFrame", vi.fn(() => 1));
     vi.stubGlobal("cancelAnimationFrame", vi.fn());
@@ -171,5 +181,36 @@ describe("MultitrackAudioEngine hotSwapTrack & authKey", () => {
     const hardRight = computePanMatrix(1);
     expect(hardRight.ll + hardRight.rl).toBeCloseTo(0.0, 6);
     expect(hardRight.lr + hardRight.rr).toBeCloseTo(1.0, 6);
+  });
+
+  it("forces explicit 2-channel stereo upmix on track gainNodes and manages meter loop lifecycle", async () => {
+    const engine = new MultitrackAudioEngine();
+    const tracks: StemTrackInfo[] = [
+      { id: "music", name: "Música", category: "stem", color: "#fff", filename: "music.wav", duration_sec: 10, default_volume: 1, default_pan: 0, muted: false, solo: false, peaks: [] },
+    ];
+    const mix: Record<string, TrackMixState> = {
+      music: { volume: 1, pan: 0, muted: false, solo: false },
+    };
+
+    expect(linearToDb(0)).toBe(-60);
+    expect(linearToDb(1)).toBeCloseTo(0, 4);
+    expect(linearToDb(0.5)).toBeCloseTo(-6.0206, 2);
+
+    await engine.loadProjectTracks("p_mono", tracks, mix, 1, undefined, "v1");
+    expect(
+      createdGains.some(
+        (g) => g.channelCount === 2 && g.channelCountMode === "explicit" && g.channelInterpretation === "speakers"
+      )
+    ).toBe(true);
+
+    const readings: number[] = [];
+    const unsub = engine.subscribeMeter("music", (r) => readings.push(r.dbL));
+    expect(readings.length).toBeGreaterThanOrEqual(1);
+    expect(engine.isMeterLoopActive()).toBe(false);
+
+    engine.clearMeterClip("music");
+    unsub();
+    engine.dispose();
+    expect(engine.isMeterLoopActive()).toBe(false);
   });
 });

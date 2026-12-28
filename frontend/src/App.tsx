@@ -17,6 +17,7 @@ import {
   uploadSongProject,
 } from "./api";
 import { MultitrackAudioEngine } from "./audio/MultitrackAudioEngine";
+import { regionsTimingEqual } from "./utils/timelineGrid";
 import { BootScreen, EmptyWaitingWorkspace } from "./components/BootScreen";
 import { CueInspector, type CueEditMeta } from "./components/CueInspector";
 import { ExportInspector } from "./components/ExportInspector";
@@ -138,6 +139,7 @@ export const App: React.FC = () => {
 
   // Playback & Mixer state
   const engineRef = useRef<MultitrackAudioEngine | null>(null);
+  const [audioEngine, setAudioEngine] = useState<MultitrackAudioEngine | null>(null);
   const [audioCtxState, setAudioCtxState] = useState<AudioContextState | null>(null);
   const [isPlaying, setIsPlaying] = useState(false);
   const [isLoadingAudio, setIsLoadingAudio] = useState(false);
@@ -164,6 +166,12 @@ export const App: React.FC = () => {
 
   const [draftRegions, setDraftRegions] = useState<TempoRegion[]>([]);
   const [regionsDirty, setRegionsDirty] = useState(false);
+  const regionsTimingDirty = useMemo(
+    () => Boolean(activeProject && !regionsTimingEqual(draftRegions, activeProject.regions)),
+    [draftRegions, activeProject]
+  );
+  const regionsTimingDirtyRef = useRef(false);
+  regionsTimingDirtyRef.current = regionsTimingDirty;
   const [draftCues, setDraftCues] = useState<CueEvent[]>([]);
   const [draftRegencia, setDraftRegencia] = useState<RegenciaSettings | null>(null);
   const [draftClick, setDraftClick] = useState<ClickSettings | null>(null);
@@ -595,7 +603,9 @@ export const App: React.FC = () => {
       }
     );
     engineRef.current = audioEngine;
+    setAudioEngine(audioEngine);
     return () => {
+      setAudioEngine(null);
       audioEngine.dispose();
     };
   }, []);
@@ -1547,12 +1557,19 @@ export const App: React.FC = () => {
     showToast("Saída centralizada em estéreo padrão.");
   };
 
+  const handleDiscardRegions = useCallback(() => {
+    if (!activeProject) return;
+    setDraftRegions(activeProject.regions);
+    setRegionsDirty(false);
+    showToast("Alterações de regiões descartadas.");
+  }, [activeProject, showToast]);
+
   const handleMoveCue = useCallback(
     (
       cueId: string,
       patch: Pick<CueEvent, "event_bar" | "event_beat" | "time_quant" | "speak_time_quant">
     ) => {
-      if (!activeProject || isActiveProjectLocked || regionsDirtyRef.current || !draftRegenciaRef.current) return;
+      if (!activeProject || isActiveProjectLocked || regionsTimingDirtyRef.current || !draftRegenciaRef.current) return;
       const beforeCues = draftCuesRef.current;
       const regSettings = draftRegenciaRef.current;
       const nextCues = beforeCues.map((c) => (c.id === cueId ? { ...c, ...patch } : c));
@@ -1569,7 +1586,7 @@ export const App: React.FC = () => {
 
   const handleChangeCues = useCallback(
     (nextCues: CueEvent[], meta: CueEditMeta) => {
-      if (!activeProject || isActiveProjectLocked || regionsDirtyRef.current || !draftRegenciaRef.current) return;
+      if (!activeProject || isActiveProjectLocked || regionsTimingDirtyRef.current || !draftRegenciaRef.current) return;
       const beforeCues = draftCuesRef.current;
       const regSettings = draftRegenciaRef.current;
       if (meta.bucketKey) {
@@ -1599,7 +1616,7 @@ export const App: React.FC = () => {
 
   const handleChangeRegenciaSettings = useCallback(
     (nextReg: RegenciaSettings, meta: CueEditMeta) => {
-      if (!activeProject || isActiveProjectLocked || regionsDirtyRef.current || !draftRegenciaRef.current) return;
+      if (!activeProject || isActiveProjectLocked || regionsTimingDirtyRef.current || !draftRegenciaRef.current) return;
       const beforeReg = draftRegenciaRef.current;
       const cuesNow = draftCuesRef.current;
       if (meta.bucketKey) {
@@ -1629,7 +1646,7 @@ export const App: React.FC = () => {
 
   const handleConfirmResetCues = useCallback(async () => {
     setShowResetCuesConfirmModal(false);
-    if (!activeProject || isActiveProjectLocked || regionsDirtyRef.current || !draftRegenciaRef.current) return;
+    if (!activeProject || isActiveProjectLocked || regionsTimingDirtyRef.current || !draftRegenciaRef.current) return;
     const beforeCues = cloneStudioValue(draftCuesRef.current);
     const beforeReg = cloneStudioValue(draftRegenciaRef.current);
     const updated = await regenciaAutoSaveRef.current.resetCues(activeProject.project_id, beforeReg);
@@ -1892,6 +1909,7 @@ export const App: React.FC = () => {
           if (appMode === "studio") setLoopRegion((v) => !v);
         }}
         masterVolume={masterVolume}
+        engine={audioEngine}
         onMasterVolumeChange={handleMasterVolumeChange}
         onMasterGestureStart={handleMasterGestureStart}
         onMasterGestureEnd={handleMasterGestureEnd}
@@ -1927,6 +1945,7 @@ export const App: React.FC = () => {
             mode={appMode}
             project={projectWithDrafts}
             mixStates={mixStates}
+            engine={audioEngine}
             overrideTrackIds={overrideTrackIds}
             onChangeMix={handleChangeMix}
             onMixGestureStart={handleMixGestureStart}
@@ -1950,7 +1969,9 @@ export const App: React.FC = () => {
               setInspectorTab("cues");
             }}
             onMoveCue={appMode === "studio" && !isActiveProjectLocked ? handleMoveCue : undefined}
-            regionsDirty={regionsDirty}
+            regionsDirty={regionsTimingDirty}
+            onApplyRegions={() => void handleApplyQuantization()}
+            onDiscardRegions={handleDiscardRegions}
             canUndo={studioHistory.canUndo}
             canRedo={studioHistory.canRedo}
             undoLabel={studioHistory.undoLabel}
@@ -2107,7 +2128,9 @@ export const App: React.FC = () => {
                     voices={health?.voices ?? []}
                     autoSaveStatus={regenciaAutoSave.status}
                     autoSaveError={regenciaAutoSave.errorMessage}
-                    regionsDirty={regionsDirty}
+                    regionsDirty={regionsTimingDirty}
+                    onApplyRegions={() => void handleApplyQuantization()}
+                    onDiscardRegions={handleDiscardRegions}
                     isResettingCues={regenciaAutoSave.isResetting}
                     readOnly={isActiveProjectLocked}
                     onSelectCue={setSelectedCueId}

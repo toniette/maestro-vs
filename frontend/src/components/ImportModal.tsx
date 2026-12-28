@@ -7,6 +7,7 @@ import type {
   SeparationEngine,
 } from "../types";
 import { getEngineLabel, getVoiceLabel } from "../uiLabels";
+import { EditableSlider, parsePercentInput } from "./EditableSlider";
 
 interface ImportModalProps {
   health: HealthInfo | null;
@@ -294,14 +295,20 @@ export const ImportModal: React.FC<ImportModalProps> = ({
             {sensitivity < 0.35 ? "Conservadora" : sensitivity > 0.7 ? "Alta (detecta mudanças sutis)" : "Balanceada"} ({Math.round(sensitivity * 100)}%)
           </span>
         </div>
-        <input
-          type="range"
-          className="studio-slider amber"
+        <EditableSlider
+          sliderClassName="studio-slider amber"
           min={0.1}
           max={0.95}
-          step={0.05}
+          step={0.01}
           value={sensitivity}
-          onChange={(e) => setSensitivity(parseFloat(e.target.value))}
+          defaultValue={0.6}
+          hideReadout
+          ariaLabel="Sensibilidade a Variações de Andamento"
+          title={`Sensibilidade: ${Math.round(sensitivity * 100)}%`}
+          formatDisplay={(v) => `${Math.round(v * 100)}%`}
+          formatEditInitial={(v) => String(Math.round(v * 100))}
+          parseInput={(raw) => parsePercentInput(raw, 0.1, 0.95)}
+          onChange={setSensitivity}
         />
       </div>
 

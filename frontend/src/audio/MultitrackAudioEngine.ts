@@ -1,5 +1,95 @@
 import type { StemTrackInfo, TrackMixState } from "../types";
 import { trackWavUrl } from "../api";
+import { createMeterWorkletBlobUrl, METER_PROCESSOR_NAME } from "./meterWorklet";
+
+export interface MeterReading {
+  peakL: number;
+  peakR: number;
+  rmsL: number;
+  rmsR: number;
+  holdL: number;
+  holdR: number;
+  clippedL: boolean;
+  clippedR: boolean;
+  dbL: number;
+  dbR: number;
+  holdDbL: number;
+  holdDbR: number;
+}
+
+export function linearToDb(linear: number): number {
+  if (!Number.isFinite(linear) || linear <= 1e-4) return -60;
+  return Math.max(-60, 20 * Math.log10(linear));
+}
+
+function dbToLinear(db: number): number {
+  if (db <= -60) return 0;
+  return Math.pow(10, db / 20);
+}
+
+const CLIP_THRESHOLD_LINEAR = 0.9885; // ~-0.1 dBFS
+const BAR_FALL_DB_PER_SEC = 24;
+const HOLD_DURATION_MS = 1200;
+const HOLD_FALL_DB_PER_SEC = 18;
+const IDLE_FLOOR_DB = -59.8;
+const ANALYSER_FFT_SIZE = 256;
+
+interface MeterTap {
+  sourceNode: AudioNode;
+  workletNode?: AudioWorkletNode;
+  splitter?: ChannelSplitterNode;
+  analyserL?: AnalyserNode;
+  analyserR?: AnalyserNode;
+  latestPeakL: number;
+  latestPeakR: number;
+  latestRmsL: number;
+  latestRmsR: number;
+}
+
+interface MeterChannelState {
+  dbL: number;
+  dbR: number;
+  rmsL: number;
+  rmsR: number;
+  holdDbL: number;
+  holdDbR: number;
+  holdUntilL: number;
+  holdUntilR: number;
+  clippedL: boolean;
+  clippedR: boolean;
+}
+
+function createEmptyMeterState(): MeterChannelState {
+  return {
+    dbL: -60,
+    dbR: -60,
+    rmsL: 0,
+    rmsR: 0,
+    holdDbL: -60,
+    holdDbR: -60,
+    holdUntilL: 0,
+    holdUntilR: 0,
+    clippedL: false,
+    clippedR: false,
+  };
+}
+
+function toMeterReading(st: MeterChannelState): MeterReading {
+  return {
+    peakL: dbToLinear(st.dbL),
+    peakR: dbToLinear(st.dbR),
+    rmsL: st.rmsL,
+    rmsR: st.rmsR,
+    holdL: dbToLinear(st.holdDbL),
+    holdR: dbToLinear(st.holdDbR),
+    clippedL: st.clippedL,
+    clippedR: st.clippedR,
+    dbL: st.dbL,
+    dbR: st.dbR,
+    holdDbL: st.holdDbL,
+    holdDbR: st.holdDbR,
+  };
+}
 
 export interface PanMatrixGains {
   ll: number;
@@ -56,6 +146,7 @@ interface LoadedTrack {
   buffer: AudioBuffer;
   gainNode: GainNode;
   pan: PanMatrixNodes;
+  meterTap?: MeterTap;
   source?: AudioBufferSourceNode;
   fadeGain?: GainNode;
 }
@@ -83,6 +174,18 @@ function estimateBufferBytes(buf: AudioBuffer): number {
 export class MultitrackAudioEngine {
   private ctx: AudioContext | null = null;
   private masterGain: GainNode | null = null;
+  private masterSafetyLimiter: DynamicsCompressorNode | null = null;
+  private silentSinkGain: GainNode | null = null;
+  private masterMeterTap: MeterTap | null = null;
+  private meterWorkletReady = false;
+  private meterWorkletLoading = false;
+  private meterWorkletBlobUrl: string | null = null;
+  private meterScratch = new Float32Array(ANALYSER_FFT_SIZE);
+  private meterSubscribers: Map<string, Set<(r: MeterReading) => void>> = new Map();
+  private meterStates: Map<string, MeterChannelState> = new Map();
+  private meterRafId: number | null = null;
+  private meterLastTickMs = 0;
+
   private tracks: Map<string, LoadedTrack> = new Map();
   private mixStates: Record<string, TrackMixState> = {};
 
@@ -135,9 +238,322 @@ export class MultitrackAudioEngine {
       };
       this.masterGain = this.ctx.createGain();
       this.masterGain.gain.value = this.masterVolume;
-      this.masterGain.connect(this.ctx.destination);
+
+      if (typeof this.ctx.createDynamicsCompressor === "function") {
+        const limiter = this.ctx.createDynamicsCompressor();
+        limiter.threshold.value = -0.5;
+        limiter.knee.value = 0;
+        limiter.ratio.value = 20;
+        limiter.attack.value = 0.001;
+        limiter.release.value = 0.05;
+        this.masterGain.connect(limiter);
+        limiter.connect(this.ctx.destination);
+        this.masterSafetyLimiter = limiter;
+      } else {
+        this.masterGain.connect(this.ctx.destination);
+      }
+
+      this.silentSinkGain = this.ctx.createGain();
+      this.silentSinkGain.gain.value = 0;
+      this.silentSinkGain.connect(this.ctx.destination);
+
+      this.masterMeterTap = this.createMeterTap(this.ctx, this.masterGain, true);
+      void this.initMeterWorklet(this.ctx);
     }
     return this.ctx;
+  }
+
+  private async initMeterWorklet(ctx: AudioContext): Promise<void> {
+    if (this.meterWorkletReady || this.meterWorkletLoading) return;
+    if (
+      typeof AudioWorkletNode === "undefined" ||
+      !ctx.audioWorklet ||
+      typeof ctx.audioWorklet.addModule !== "function"
+    ) {
+      return;
+    }
+    this.meterWorkletLoading = true;
+    try {
+      if (!this.meterWorkletBlobUrl) {
+        this.meterWorkletBlobUrl = createMeterWorkletBlobUrl();
+      }
+      await ctx.audioWorklet.addModule(this.meterWorkletBlobUrl);
+      if (this.ctx !== ctx) return;
+      this.meterWorkletReady = true;
+
+      if (this.masterMeterTap && this.masterGain) {
+        this.upgradeTapToWorklet(ctx, this.masterMeterTap);
+      }
+      for (const tr of this.tracks.values()) {
+        if (tr.meterTap) {
+          this.upgradeTapToWorklet(ctx, tr.meterTap);
+        }
+      }
+    } catch {
+      // Fallback AnalyserNode remains active
+    } finally {
+      this.meterWorkletLoading = false;
+    }
+  }
+
+  private createMeterTap(ctx: AudioContext, sourceNode: AudioNode, stereo: boolean): MeterTap {
+    const tap: MeterTap = {
+      sourceNode,
+      latestPeakL: 0,
+      latestPeakR: 0,
+      latestRmsL: 0,
+      latestRmsR: 0,
+    };
+    if (this.meterWorkletReady && typeof AudioWorkletNode !== "undefined" && this.silentSinkGain) {
+      this.attachWorkletNode(ctx, tap);
+      return tap;
+    }
+    if (typeof ctx.createAnalyser === "function") {
+      if (stereo && typeof ctx.createChannelSplitter === "function") {
+        const splitter = ctx.createChannelSplitter(2);
+        const aL = ctx.createAnalyser();
+        const aR = ctx.createAnalyser();
+        aL.fftSize = ANALYSER_FFT_SIZE;
+        aR.fftSize = ANALYSER_FFT_SIZE;
+        sourceNode.connect(splitter);
+        splitter.connect(aL, 0);
+        splitter.connect(aR, 1);
+        tap.splitter = splitter;
+        tap.analyserL = aL;
+        tap.analyserR = aR;
+      } else {
+        const aL = ctx.createAnalyser();
+        aL.fftSize = ANALYSER_FFT_SIZE;
+        sourceNode.connect(aL);
+        tap.analyserL = aL;
+      }
+    }
+    return tap;
+  }
+
+  private attachWorkletNode(ctx: AudioContext, tap: MeterTap): void {
+    if (!this.silentSinkGain) return;
+    const node = new AudioWorkletNode(ctx, METER_PROCESSOR_NAME, {
+      numberOfInputs: 1,
+      numberOfOutputs: 1,
+      outputChannelCount: [2],
+    });
+    node.port.onmessage = (evt: MessageEvent<{ peakL: number; peakR: number; rmsL: number; rmsR: number }>) => {
+      const d = evt.data;
+      if (!d) return;
+      if (d.peakL > tap.latestPeakL) tap.latestPeakL = d.peakL;
+      if (d.peakR > tap.latestPeakR) tap.latestPeakR = d.peakR;
+      tap.latestRmsL = d.rmsL;
+      tap.latestRmsR = d.rmsR;
+    };
+    tap.sourceNode.connect(node);
+    node.connect(this.silentSinkGain);
+    tap.workletNode = node;
+  }
+
+  private upgradeTapToWorklet(ctx: AudioContext, tap: MeterTap): void {
+    if (tap.workletNode) return;
+    try {
+      this.attachWorkletNode(ctx, tap);
+      this.disconnectTapFallback(tap);
+    } catch {
+      // Keep fallback analyser active if worklet instantiation fails
+    }
+  }
+
+  private disconnectTapFallback(tap: MeterTap): void {
+    try {
+      if (tap.splitter) {
+        tap.sourceNode.disconnect(tap.splitter);
+        tap.splitter.disconnect();
+        tap.splitter = undefined;
+      } else if (tap.analyserL) {
+        tap.sourceNode.disconnect(tap.analyserL);
+      }
+      if (tap.analyserL) {
+        tap.analyserL.disconnect();
+        tap.analyserL = undefined;
+      }
+      if (tap.analyserR) {
+        tap.analyserR.disconnect();
+        tap.analyserR = undefined;
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  private disposeMeterTap(tap?: MeterTap | null): void {
+    if (!tap) return;
+    this.disconnectTapFallback(tap);
+    if (tap.workletNode) {
+      try {
+        tap.workletNode.port.onmessage = null;
+        tap.sourceNode.disconnect(tap.workletNode);
+        tap.workletNode.disconnect();
+      } catch {
+        // ignore
+      }
+      tap.workletNode = undefined;
+    }
+  }
+
+  private readRawTap(tap: MeterTap): { peakL: number; peakR: number; rmsL: number; rmsR: number } {
+    if (tap.workletNode) {
+      const res = {
+        peakL: tap.latestPeakL,
+        peakR: tap.latestPeakR,
+        rmsL: tap.latestRmsL,
+        rmsR: tap.latestRmsR,
+      };
+      tap.latestPeakL = 0;
+      tap.latestPeakR = 0;
+      return res;
+    }
+    const readAnalyser = (node?: AnalyserNode): { peak: number; rms: number } => {
+      if (!node || typeof node.getFloatTimeDomainData !== "function") {
+        return { peak: 0, rms: 0 };
+      }
+      const buf = this.meterScratch;
+      node.getFloatTimeDomainData(buf);
+      let peak = 0;
+      let sumSq = 0;
+      for (let i = 0; i < buf.length; i++) {
+        const s = buf[i];
+        const a = s < 0 ? -s : s;
+        if (a > peak) peak = a;
+        sumSq += s * s;
+      }
+      return { peak, rms: Math.sqrt(sumSq / buf.length) };
+    };
+    const l = readAnalyser(tap.analyserL);
+    const r = tap.analyserR ? readAnalyser(tap.analyserR) : l;
+    return { peakL: l.peak, peakR: r.peak, rmsL: l.rms, rmsR: r.rms };
+  }
+
+  subscribeMeter(id: string, cb: (reading: MeterReading) => void): () => void {
+    let set = this.meterSubscribers.get(id);
+    if (!set) {
+      set = new Set();
+      this.meterSubscribers.set(id, set);
+    }
+    set.add(cb);
+    const st = this.meterStates.get(id) ?? createEmptyMeterState();
+    this.meterStates.set(id, st);
+    cb(toMeterReading(st));
+    if (this.isPlaying) {
+      this.startMeterLoop();
+    }
+    return () => {
+      const cur = this.meterSubscribers.get(id);
+      if (!cur) return;
+      cur.delete(cb);
+      if (cur.size === 0) {
+        this.meterSubscribers.delete(id);
+      }
+    };
+  }
+
+  clearMeterClip(id: string): void {
+    const st = this.meterStates.get(id);
+    if (!st) return;
+    st.clippedL = false;
+    st.clippedR = false;
+    const subs = this.meterSubscribers.get(id);
+    if (subs) {
+      const reading = toMeterReading(st);
+      for (const cb of subs) cb(reading);
+    }
+  }
+
+  isMeterLoopActive(): boolean {
+    return this.meterRafId !== null;
+  }
+
+  private startMeterLoop(): void {
+    if (this.meterRafId !== null || this.meterSubscribers.size === 0) return;
+    this.meterLastTickMs = performance.now();
+    const tick = (nowMs: number) => {
+      const dtSec = Math.min(0.1, Math.max(0.001, (nowMs - this.meterLastTickMs) / 1000));
+      this.meterLastTickMs = nowMs;
+      let anyAboveFloor = false;
+
+      for (const [id, subs] of this.meterSubscribers.entries()) {
+        if (subs.size === 0) continue;
+        let st = this.meterStates.get(id);
+        if (!st) {
+          st = createEmptyMeterState();
+          this.meterStates.set(id, st);
+        }
+        const tap = id === "master" ? this.masterMeterTap : this.tracks.get(id)?.meterTap;
+        const raw = this.isPlaying && tap ? this.readRawTap(tap) : { peakL: 0, peakR: 0, rmsL: 0, rmsR: 0 };
+
+        if (raw.peakL >= CLIP_THRESHOLD_LINEAR) st.clippedL = true;
+        if (raw.peakR >= CLIP_THRESHOLD_LINEAR) st.clippedR = true;
+
+        const inDbL = linearToDb(raw.peakL);
+        const inDbR = linearToDb(raw.peakR);
+
+        st.dbL = inDbL >= st.dbL ? inDbL : Math.max(-60, st.dbL - BAR_FALL_DB_PER_SEC * dtSec);
+        st.dbR = inDbR >= st.dbR ? inDbR : Math.max(-60, st.dbR - BAR_FALL_DB_PER_SEC * dtSec);
+        st.rmsL = raw.rmsL;
+        st.rmsR = raw.rmsR;
+
+        if (st.dbL >= st.holdDbL) {
+          st.holdDbL = st.dbL;
+          st.holdUntilL = nowMs + HOLD_DURATION_MS;
+        } else if (nowMs >= st.holdUntilL) {
+          st.holdDbL = Math.max(-60, st.holdDbL - HOLD_FALL_DB_PER_SEC * dtSec);
+        }
+
+        if (st.dbR >= st.holdDbR) {
+          st.holdDbR = st.dbR;
+          st.holdUntilR = nowMs + HOLD_DURATION_MS;
+        } else if (nowMs >= st.holdUntilR) {
+          st.holdDbR = Math.max(-60, st.holdDbR - HOLD_FALL_DB_PER_SEC * dtSec);
+        }
+
+        if (
+          st.dbL > IDLE_FLOOR_DB ||
+          st.dbR > IDLE_FLOOR_DB ||
+          st.holdDbL > IDLE_FLOOR_DB ||
+          st.holdDbR > IDLE_FLOOR_DB
+        ) {
+          anyAboveFloor = true;
+        }
+
+        const reading = toMeterReading(st);
+        for (const cb of subs) cb(reading);
+      }
+
+      if (!this.isPlaying && !anyAboveFloor) {
+        // Emit final settled -60 dB floor and stop rAF loop completely (0% idle CPU)
+        for (const [id, subs] of this.meterSubscribers.entries()) {
+          const st = this.meterStates.get(id);
+          if (!st) continue;
+          st.dbL = -60;
+          st.dbR = -60;
+          st.rmsL = 0;
+          st.rmsR = 0;
+          st.holdDbL = -60;
+          st.holdDbR = -60;
+          const reading = toMeterReading(st);
+          for (const cb of subs) cb(reading);
+        }
+        this.meterRafId = null;
+        return;
+      }
+
+      this.meterRafId = requestAnimationFrame(tick);
+    };
+    this.meterRafId = requestAnimationFrame(tick);
+  }
+
+  private stopMeterLoop(): void {
+    if (this.meterRafId !== null) {
+      cancelAnimationFrame(this.meterRafId);
+      this.meterRafId = null;
+    }
   }
 
   private abortAllHotSwaps(): void {
@@ -151,6 +567,11 @@ export class MultitrackAudioEngine {
   }
 
   private createPanMatrix(ctx: AudioContext, gainNode: GainNode): PanMatrixNodes {
+    // Force explicit 2-channel stereo upmix so 1-channel mono buffers center evenly in both ears
+    gainNode.channelCount = 2;
+    gainNode.channelCountMode = "explicit";
+    gainNode.channelInterpretation = "speakers";
+
     const splitter = ctx.createChannelSplitter(2);
     const gainLL = ctx.createGain();
     const gainRL = ctx.createGain();
@@ -195,6 +616,8 @@ export class MultitrackAudioEngine {
           tr.fadeGain.disconnect();
           tr.fadeGain = undefined;
         }
+        this.disposeMeterTap(tr.meterTap);
+        tr.meterTap = undefined;
         tr.gainNode.disconnect();
         this.disposePanMatrix(tr.pan);
       } catch {
@@ -221,7 +644,8 @@ export class MultitrackAudioEngine {
     for (const [id, audioBuf] of buffers.entries()) {
       const gainNode = ctx.createGain();
       const pan = this.createPanMatrix(ctx, gainNode);
-      this.tracks.set(id, { buffer: audioBuf, gainNode, pan });
+      const meterTap = this.createMeterTap(ctx, gainNode, false);
+      this.tracks.set(id, { buffer: audioBuf, gainNode, pan, meterTap });
       totalBytes += estimateBufferBytes(audioBuf);
     }
     this.activeProjectId = projectId;
@@ -447,7 +871,8 @@ export class MultitrackAudioEngine {
     } else {
       const gainNode = ctx.createGain();
       const pan = this.createPanMatrix(ctx, gainNode);
-      existing = { buffer: audioBuf, gainNode, pan };
+      const meterTap = this.createMeterTap(ctx, gainNode, false);
+      existing = { buffer: audioBuf, gainNode, pan, meterTap };
       this.tracks.set(trackId, existing);
     }
 
@@ -630,6 +1055,7 @@ export class MultitrackAudioEngine {
     this.currentTimeSec = offset;
     this.isPlaying = true;
     this.startLoopTicker();
+    this.startMeterLoop();
     this.onTimeUpdate?.(this.currentTimeSec, true);
   }
 
@@ -728,7 +1154,37 @@ export class MultitrackAudioEngine {
     this.invalidateCache();
     this.loadAbort?.abort();
     this.stop();
+    this.stopMeterLoop();
     this.disposeActiveTracks();
+    this.disposeMeterTap(this.masterMeterTap);
+    this.masterMeterTap = null;
+    if (this.masterSafetyLimiter) {
+      try {
+        this.masterSafetyLimiter.disconnect();
+      } catch {
+        // ignore
+      }
+      this.masterSafetyLimiter = null;
+    }
+    if (this.silentSinkGain) {
+      try {
+        this.silentSinkGain.disconnect();
+      } catch {
+        // ignore
+      }
+      this.silentSinkGain = null;
+    }
+    if (this.meterWorkletBlobUrl) {
+      try {
+        URL.revokeObjectURL(this.meterWorkletBlobUrl);
+      } catch {
+        // ignore
+      }
+      this.meterWorkletBlobUrl = null;
+    }
+    this.meterWorkletReady = false;
+    this.meterSubscribers.clear();
+    this.meterStates.clear();
     if (this.ctx) {
       void this.ctx.close();
       this.ctx = null;

@@ -1,0 +1,271 @@
+import React, { useEffect, useRef, useState } from "react";
+
+/**
+ * Parse canonical -100..+100 (E100..C..D100) pan input into normalized [-1, +1].
+ * Accepts signed numbers (-50, +50, 0), PT-BR/EN prefixes (E/L, D/R), C/centro,
+ * decimal comma (E35,5), and optional %.
+ */
+export function parsePanInput(raw: string): number | null {
+  const cleaned = raw.trim().replace(/\s+/g, "").replace(/%/g, "").replace(",", ".");
+  if (!cleaned) return null;
+
+  const low = cleaned.toLowerCase();
+  if (low === "c" || low === "centro" || low === "center" || low === "0" || low === "+0" || low === "-0") {
+    return 0;
+  }
+
+  const dirMatch = /^([edlr])([+-]?\d+(?:\.\d+)?)$/.exec(low);
+  if (dirMatch) {
+    const dir = dirMatch[1];
+    const mag = Number(dirMatch[2]);
+    if (!Number.isFinite(mag)) return null;
+    const clamped = Math.max(0, Math.min(100, Math.abs(mag)));
+    if (clamped === 0) return 0;
+    return dir === "e" || dir === "l" ? -(clamped / 100) : clamped / 100;
+  }
+
+  const num = Number(low);
+  if (!Number.isFinite(num)) return null;
+  const clamped = Math.max(-100, Math.min(100, num));
+  return clamped === 0 ? 0 : clamped / 100;
+}
+
+/**
+ * Parse percentage text (e.g. "92", "92%", "87,5") into clamped [min, max] linear ratio.
+ */
+export function parsePercentInput(raw: string, min: number, max: number): number | null {
+  const cleaned = raw.trim().replace(/\s+/g, "").replace(/%/g, "").replace(",", ".");
+  if (!cleaned || cleaned === "-" || cleaned === ".") return null;
+  const num = Number(cleaned);
+  if (!Number.isFinite(num)) return null;
+  const ratio = num / 100;
+  return Math.max(min, Math.min(max, ratio));
+}
+
+interface EditableSliderProps {
+  value: number;
+  min: number;
+  max: number;
+  step: number;
+  defaultValue: number;
+  formatDisplay: (v: number) => string;
+  formatEditInitial?: (v: number) => string;
+  parseInput: (raw: string) => number | null;
+  disabled?: boolean;
+  disableInlineEdit?: boolean;
+  className?: string;
+  sliderClassName?: string;
+  sliderStyle?: React.CSSProperties;
+  labelClassName?: string;
+  title?: string;
+  ariaLabel?: string;
+  hideReadout?: boolean;
+  onChange: (nextValue: number) => void;
+  onGestureStart?: () => void;
+  onGestureEnd?: () => void;
+  onDirectCommit?: (nextValue: number) => void;
+}
+
+export const EditableSlider: React.FC<EditableSliderProps> = ({
+  value,
+  min,
+  max,
+  step,
+  defaultValue,
+  formatDisplay,
+  formatEditInitial,
+  parseInput,
+  disabled = false,
+  disableInlineEdit = false,
+  className = "",
+  sliderClassName = "studio-slider",
+  sliderStyle,
+  labelClassName = "mini-label",
+  title,
+  ariaLabel,
+  hideReadout = false,
+  onChange,
+  onGestureStart,
+  onGestureEnd,
+  onDirectCommit,
+}) => {
+  const [editing, setEditing] = useState(false);
+  const [draftText, setDraftText] = useState("");
+  const inputRef = useRef<HTMLInputElement | null>(null);
+  const skipBlurRef = useRef(false);
+  const editStartValueRef = useRef(value);
+  const prePointerRef = useRef<{ value: number; at: number } | null>(null);
+  const gestureOpenRef = useRef(false);
+
+  useEffect(() => {
+    if (editing && inputRef.current) {
+      inputRef.current.focus();
+      inputRef.current.select();
+    }
+  }, [editing]);
+
+  const commitAtomic = (nextVal: number) => {
+    if (onDirectCommit) {
+      onDirectCommit(nextVal);
+      return;
+    }
+    onGestureStart?.();
+    onChange(nextVal);
+    onGestureEnd?.();
+  };
+
+  const openInlineEdit = (revertFirstClickJump: boolean) => {
+    if (disabled || disableInlineEdit) return;
+    let baseVal = value;
+    const now = performance.now();
+    if (revertFirstClickJump && prePointerRef.current && now - prePointerRef.current.at < 450) {
+      baseVal = prePointerRef.current.value;
+      if (baseVal !== value) {
+        onChange(baseVal);
+      }
+      if (gestureOpenRef.current) {
+        gestureOpenRef.current = false;
+        onGestureEnd?.();
+      }
+    }
+    prePointerRef.current = null;
+    editStartValueRef.current = baseVal;
+    skipBlurRef.current = false;
+    setDraftText(formatEditInitial ? formatEditInitial(baseVal) : formatDisplay(baseVal));
+    setEditing(true);
+  };
+
+  const commitEdit = () => {
+    const startVal = editStartValueRef.current;
+    const parsed = parseInput(draftText);
+    setEditing(false);
+    if (parsed !== null && Math.abs(parsed - startVal) > 1e-6) {
+      commitAtomic(parsed);
+    } else if (parsed === null && value !== startVal) {
+      onChange(startVal);
+    }
+  };
+
+  const cancelEdit = () => {
+    const startVal = editStartValueRef.current;
+    setEditing(false);
+    if (value !== startVal) {
+      onChange(startVal);
+    }
+  };
+
+  const hintSuffix = disableInlineEdit
+    ? ""
+    : " · Duplo clique para digitar · Alt+Clique para restaurar";
+  const fullTitle = title ? `${title}${hintSuffix}` : undefined;
+
+  return (
+    <div className={`editable-slider-wrap ${className}`} title={fullTitle}>
+      {editing ? (
+        <input
+          ref={inputRef}
+          type="text"
+          className="editable-slider-input"
+          aria-label={ariaLabel}
+          value={draftText}
+          onChange={(e) => setDraftText(e.target.value)}
+          onBlur={() => {
+            if (skipBlurRef.current) {
+              skipBlurRef.current = false;
+              return;
+            }
+            commitEdit();
+          }}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") {
+              e.preventDefault();
+              e.stopPropagation();
+              skipBlurRef.current = true;
+              commitEdit();
+            } else if (e.key === "Escape") {
+              e.preventDefault();
+              e.stopPropagation();
+              skipBlurRef.current = true;
+              cancelEdit();
+            }
+          }}
+        />
+      ) : (
+        <>
+          <input
+            type="range"
+            className={sliderClassName}
+            style={sliderStyle}
+            min={min}
+            max={max}
+            step={step}
+            value={value}
+            disabled={disabled}
+            aria-label={ariaLabel}
+            onWheel={(e) => e.currentTarget.blur()}
+            onPointerDown={(e) => {
+              if (disabled) return;
+              if (e.altKey) {
+                e.preventDefault();
+                if (!disableInlineEdit && Math.abs(value - defaultValue) > 1e-6) {
+                  commitAtomic(defaultValue);
+                }
+                return;
+              }
+              if (e.detail >= 2 && !disableInlineEdit) {
+                // Prevent native range thumb jump on the 2nd click of a double-click
+                e.preventDefault();
+                return;
+              }
+              const now = performance.now();
+              if (!prePointerRef.current || now - prePointerRef.current.at > 450) {
+                prePointerRef.current = { value, at: now };
+              }
+              gestureOpenRef.current = true;
+              onGestureStart?.();
+            }}
+            onPointerUp={() => {
+              if (gestureOpenRef.current) {
+                gestureOpenRef.current = false;
+                onGestureEnd?.();
+              }
+            }}
+            onPointerCancel={() => {
+              if (gestureOpenRef.current) {
+                gestureOpenRef.current = false;
+                onGestureEnd?.();
+              }
+            }}
+            onDoubleClick={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              openInlineEdit(true);
+            }}
+            onChange={(e) => onChange(parseFloat(e.target.value))}
+          />
+          {!hideReadout && (
+            <span
+              className={`${labelClassName} editable-slider-readout`}
+              onDoubleClick={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                openInlineEdit(false);
+              }}
+              onClick={(e) => {
+                if (e.altKey && !disabled && !disableInlineEdit) {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  if (Math.abs(value - defaultValue) > 1e-6) {
+                    commitAtomic(defaultValue);
+                  }
+                }
+              }}
+            >
+              {formatDisplay(value)}
+            </span>
+          )}
+        </>
+      )}
+    </div>
+  );
+};

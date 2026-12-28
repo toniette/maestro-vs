@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Activity, GripVertical, Headphones, Layers, Mic, Redo2, Undo2, ZoomIn, ZoomOut } from "lucide-react";
+import type { MultitrackAudioEngine } from "../audio/MultitrackAudioEngine";
 import type { AppMode, CueEvent, ProjectMap, TempoRegion, TrackMixState } from "../types";
 import { TrackHeader } from "./TrackHeader";
 import { quantTimeToSnappedBarBeat } from "../utils/timelineGrid";
@@ -8,6 +9,7 @@ interface TimelineWorkspaceProps {
   mode: AppMode;
   project: ProjectMap;
   mixStates: Record<string, TrackMixState>;
+  engine?: MultitrackAudioEngine | null;
   overrideTrackIds?: Set<string>;
   onChangeMix: (trackId: string, patch: Partial<TrackMixState>) => void;
   onMixGestureStart?: (key: string) => void;
@@ -24,6 +26,8 @@ interface TimelineWorkspaceProps {
   onSelectCue: (id: string) => void;
   onMoveCue?: (cueId: string, patch: Pick<CueEvent, "event_bar" | "event_beat" | "time_quant" | "speak_time_quant">) => void;
   regionsDirty?: boolean;
+  onApplyRegions?: () => void;
+  onDiscardRegions?: () => void;
   canUndo?: boolean;
   canRedo?: boolean;
   undoLabel?: string | null;
@@ -48,6 +52,9 @@ interface DragState {
   previewSpeakQuant: number;
   origBar: number;
   origBeat: number;
+  hudLeft: number;
+  hudTop: number;
+  hudBelow: boolean;
 }
 
 const WaveformSvg: React.FC<{
@@ -84,6 +91,7 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
   mode,
   project,
   mixStates,
+  engine = null,
   overrideTrackIds,
   onChangeMix,
   onMixGestureStart,
@@ -100,6 +108,8 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
   onSelectCue,
   onMoveCue,
   regionsDirty = false,
+  onApplyRegions,
+  onDiscardRegions,
   canUndo = false,
   canRedo = false,
   undoLabel = null,
@@ -231,6 +241,9 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
       previewSpeakQuant: cue.speak_time_quant,
       origBar: cue.event_bar,
       origBeat: cue.event_beat,
+      hudLeft: e.clientX,
+      hudTop: sc.getBoundingClientRect().top + 130 - sc.scrollTop,
+      hudBelow: row === 0,
     });
   };
 
@@ -240,13 +253,21 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
     const dx = Math.abs(e.clientX - drag.startClientX);
     if (!drag.moved && dx < 5) return;
 
-    const canvasX = e.clientX - sc.getBoundingClientRect().left + sc.scrollLeft - drag.grabOffsetPx;
+    const rect = sc.getBoundingClientRect();
+    const canvasX = e.clientX - rect.left + sc.scrollLeft - drag.grabOffsetPx;
     const snapped = quantTimeToSnappedBarBeat(
       canvasX / zoomPps,
       project.regions,
       project.total_duration_sec,
       drag.leadBeats
     );
+    const drawX = snapped.time_quant * zoomPps;
+    const rowTop = drag.frozenRow === 0 ? 4 : drag.frozenRow === 1 ? 27 : 50;
+    const cuesRowTop = rect.top + 130 - sc.scrollTop; // 30 ruler + 46 regions + 54 bpm
+    const hudLeft = Math.max(rect.left + 104, Math.min(rect.right - 104, rect.left + drawX - sc.scrollLeft));
+    const hudBelow = drag.frozenRow === 0 || cuesRowTop + rowTop - 8 < rect.top + 28;
+    const hudTop = hudBelow ? cuesRowTop + rowTop + 24 : cuesRowTop + rowTop - 6;
+
     setDrag((prev) =>
       prev
         ? {
@@ -256,6 +277,9 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
             previewBeat: snapped.event_beat,
             previewTimeQuant: snapped.time_quant,
             previewSpeakQuant: snapped.speak_time_quant,
+            hudLeft,
+            hudTop,
+            hudBelow,
           }
         : null
     );
@@ -319,7 +343,29 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
             Avisos: <strong>{project.cues.filter((c) => c.enabled).length}</strong>
           </span>
           {!isShow && regionsDirty && (
-            <span className="status-pill warn">Aplique as regiões para arrastar avisos</span>
+            <div className="regions-lock-inline">
+              <span className="status-pill warn">Andamento alterado — aplique ou descarte para mover avisos</span>
+              {onApplyRegions && (
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  style={{ padding: "2px 8px", fontSize: 10.5 }}
+                  onClick={onApplyRegions}
+                >
+                  Aplicar andamento
+                </button>
+              )}
+              {onDiscardRegions && (
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  style={{ padding: "2px 8px", fontSize: 10.5 }}
+                  onClick={onDiscardRegions}
+                >
+                  Descartar
+                </button>
+              )}
+            </div>
           )}
           {isShow && isPlaying && (
             <span className="status-pill ok">Proteção de palco ativa</span>
@@ -440,6 +486,7 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
               mode={mode}
               isPlaying={isPlaying}
               track={tr}
+              engine={engine}
               hasOverride={overrideTrackIds?.has(tr.id)}
               mix={
                 mixStates[tr.id] ?? {
@@ -693,14 +740,22 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
                       {canDragCues && <GripVertical size={9} style={{ opacity: 0.65, flexShrink: 0 }} />}
                       <span>{cue.display_label}</span>
                     </button>
-                    {isDragging && (
-                      <div
-                        className="cue-drag-hud"
-                        style={{ left: Math.max(4, drawX), top: Math.max(0, rowTop - 20) }}
-                      >
-                        Compasso {drag.previewBar} · Tempo {drag.previewBeat}
-                      </div>
-                    )}
+                    {isDragging && (() => {
+                      const speakSnap = quantTimeToSnappedBarBeat(
+                        drag.previewSpeakQuant,
+                        project.regions,
+                        project.total_duration_sec,
+                        0
+                      );
+                      return (
+                        <div
+                          className={`cue-drag-hud ${drag.hudBelow ? "below" : ""}`}
+                          style={{ left: drag.hudLeft, top: drag.hudTop }}
+                        >
+                          Compasso {drag.previewBar} · Tempo {drag.previewBeat} (fala {speakSnap.event_bar}:{speakSnap.event_beat})
+                        </div>
+                      );
+                    })()}
                   </React.Fragment>
                 );
               })}

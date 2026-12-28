@@ -129,3 +129,25 @@ export function quantTimeToSnappedBarBeat(
     speak_time_quant,
   };
 }
+
+/**
+ * Returns true when two region arrays have identical timing/bar geometry
+ * (ignoring metadata-only changes such as region name or color).
+ */
+export function regionsTimingEqual(a: TempoRegion[], b: TempoRegion[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    const ra = a[i];
+    const rb = b[i];
+    if (
+      ra.start_bar !== rb.start_bar ||
+      ra.end_bar !== rb.end_bar ||
+      ra.time_signature_num !== rb.time_signature_num ||
+      ra.time_signature_den !== rb.time_signature_den ||
+      Math.abs(ra.target_bpm - rb.target_bpm) > 1e-4
+    ) {
+      return false;
+    }
+  }
+  return true;
+}

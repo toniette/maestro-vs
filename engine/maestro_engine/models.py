@@ -256,6 +256,30 @@ def migrate_project_map(raw: Dict[str, Any]) -> Dict[str, Any]:
         data.setdefault("announcement_duration_sec", 0.0)
         data.setdefault("total_num_samples", 0)
         data.setdefault("click_stop_sample", None)
+
+    raw_tracks = data.get("tracks")
+    if isinstance(raw_tracks, list):
+        updated_tracks = []
+        changed = False
+        for tr in raw_tracks:
+            if isinstance(tr, dict):
+                tid = tr.get("id")
+                tname = tr.get("name")
+                if tid == "other" and tname == "Synths / Metais / Outros":
+                    tr_copy = dict(tr)
+                    tr_copy["name"] = "Outros"
+                    updated_tracks.append(tr_copy)
+                    changed = True
+                    continue
+                if tid == "regencia" and tname == "Regência (Voz Guia)":
+                    tr_copy = dict(tr)
+                    tr_copy["name"] = "Regência"
+                    updated_tracks.append(tr_copy)
+                    changed = True
+                    continue
+            updated_tracks.append(tr)
+        if changed:
+            data["tracks"] = updated_tracks
     return data
 
 

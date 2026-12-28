@@ -38,6 +38,8 @@ interface CueInspectorProps {
   onFlushAutoSave: () => void;
   onRetryAutoSave: () => void;
   onRequestResetCues: () => void;
+  onApplyRegions?: () => void;
+  onDiscardRegions?: () => void;
 }
 
 const PRESET_CUES: Array<{ label: string; text: string; category: CueCategory; lead: number }> = [
@@ -96,6 +98,8 @@ export const CueInspector: React.FC<CueInspectorProps> = ({
   onFlushAutoSave,
   onRetryAutoSave,
   onRequestResetCues,
+  onApplyRegions,
+  onDiscardRegions,
 }) => {
   const [filterCat, setFilterCat] = useState<string>("all");
   const lastNonEmptyTextRef = useRef<Map<string, string>>(new Map());
@@ -196,10 +200,26 @@ export const CueInspector: React.FC<CueInspectorProps> = ({
     <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
       {regionsDirty && !readOnly && (
         <div className="regions-lock-banner" role="alert">
-          <AlertCircle size={13} style={{ flexShrink: 0 }} />
-          <span>
-            Você alterou as partes da música. Aplique as partes antes de editar ou arrastar os avisos.
-          </span>
+          <div style={{ display: "flex", alignItems: "flex-start", gap: 6 }}>
+            <AlertCircle size={13} style={{ flexShrink: 0, marginTop: 1 }} />
+            <span>
+              Você alterou o andamento das regiões. Aplique ou descarte antes de editar os avisos.
+            </span>
+          </div>
+          {(onApplyRegions || onDiscardRegions) && (
+            <div className="regions-lock-actions">
+              {onApplyRegions && (
+                <button type="button" className="btn btn-primary btn-sm" onClick={onApplyRegions}>
+                  Aplicar andamento
+                </button>
+              )}
+              {onDiscardRegions && (
+                <button type="button" className="btn btn-secondary btn-sm" onClick={onDiscardRegions}>
+                  Descartar
+                </button>
+              )}
+            </div>
+          )}
         </div>
       )}
 

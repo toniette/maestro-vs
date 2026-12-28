@@ -547,9 +547,10 @@ button:disabled {
   height: 68px;
   min-height: 68px;
   display: flex;
-  flex-direction: column;
-  justify-content: space-between;
-  padding: 7px 10px 7px 13px;
+  flex-direction: row;
+  align-items: stretch;
+  gap: 6px;
+  padding: 7px 6px 7px 13px;
   border-bottom: 1px solid var(--border-subtle);
   position: relative;
   background: linear-gradient(180deg, #171b22 0%, #13161c 100%);
@@ -558,6 +559,14 @@ button:disabled {
 
 .track-header-card:hover {
   background: linear-gradient(180deg, #1d222b 0%, #171b22 100%);
+}
+
+.track-header-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
 }
 
 .track-color-bar {
@@ -671,6 +680,213 @@ button:disabled {
   color: var(--text-muted);
   min-width: 20px;
   text-align: right;
+}
+
+.master-vol-label {
+  min-width: 30px;
+  flex-shrink: 0;
+}
+
+/* EditableSlider (double-click to type) */
+.editable-slider-wrap {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.editable-slider-readout {
+  cursor: text;
+  border-bottom: 1px dotted transparent;
+  user-select: none;
+  transition: color 0.12s ease, border-color 0.12s ease;
+}
+
+.editable-slider-wrap:hover .editable-slider-readout {
+  color: var(--text-primary);
+  border-bottom-color: rgba(148, 163, 184, 0.55);
+}
+
+.editable-slider-input {
+  width: 100%;
+  min-width: 56px;
+  max-width: 88px;
+  height: 19px;
+  padding: 0 5px;
+  border-radius: 3px;
+  border: 1px solid #38bdf8;
+  background: #0a0c0f;
+  color: #f1f5f9;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  text-align: center;
+  outline: none;
+  box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.22);
+}
+
+.master-slider-wrap {
+  flex-shrink: 0;
+}
+
+/* Per-Track Slim Vertical Meter (right edge of TrackHeader) */
+.track-meter-v {
+  width: 7px;
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 1px 0;
+}
+
+.track-meter-clip {
+  width: 7px;
+  height: 4px;
+  padding: 0;
+  border: none;
+  border-radius: 1px;
+  background: rgba(255, 255, 255, 0.1);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.track-meter-clip.clipped {
+  background: #ef4444;
+  box-shadow: 0 0 6px rgba(239, 68, 68, 0.85);
+}
+
+.track-meter-groove {
+  position: relative;
+  flex: 1;
+  width: 7px;
+  border-radius: 2px;
+  background: #080a0d;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  overflow: hidden;
+}
+
+.track-meter-fill {
+  position: absolute;
+  inset: 0;
+  transform-origin: bottom center;
+  transform: scaleY(0);
+  background: linear-gradient(
+    to top,
+    #10b981 0%,
+    #10b981 68%,
+    #f59e0b 84%,
+    #ef4444 98%
+  );
+  will-change: transform;
+}
+
+.track-meter-hold {
+  position: absolute;
+  left: 0;
+  right: 0;
+  height: 1.5px;
+  bottom: 0;
+  background: #f8fafc;
+  opacity: 0;
+  pointer-events: none;
+  will-change: bottom, opacity;
+}
+
+/* Compact Master E/D Horizontal Meter */
+.master-meter-ed {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+  margin-left: 2px;
+}
+
+.master-meter-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.master-meter-row {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.master-meter-ch {
+  font-family: var(--font-mono);
+  font-size: 8px;
+  font-weight: 700;
+  color: var(--text-muted);
+  line-height: 1;
+  width: 7px;
+  text-align: center;
+}
+
+.master-meter-groove {
+  position: relative;
+  width: 48px;
+  height: 4px;
+  border-radius: 2px;
+  background: #080a0d;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  overflow: hidden;
+}
+
+.master-meter-fill {
+  position: absolute;
+  inset: 0;
+  transform-origin: left center;
+  transform: scaleX(0);
+  background: linear-gradient(
+    to right,
+    #10b981 0%,
+    #10b981 68%,
+    #f59e0b 84%,
+    #ef4444 98%
+  );
+  will-change: transform;
+}
+
+.master-meter-hold {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 1.5px;
+  left: 0;
+  background: #f8fafc;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.master-meter-clip {
+  width: 7px;
+  height: 10px;
+  padding: 0;
+  border: none;
+  border-radius: 2px;
+  background: rgba(255, 255, 255, 0.12);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.master-meter-clip.clipped {
+  background: #ef4444;
+  box-shadow: 0 0 7px rgba(239, 68, 68, 0.9);
+}
+
+.regions-lock-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.regions-lock-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 6px;
 }
 
 /* Tactile DAW Sliders */
@@ -1697,6 +1913,10 @@ input[type="range"].studio-slider.amber::-webkit-slider-thumb {
   z-index: 90;
   box-shadow: 0 6px 18px rgba(0, 0, 0, 0.55);
   white-space: nowrap;
+}
+
+.cue-drag-hud.below {
+  transform: translate(-50%, 0);
 }
 
 /* ===================== BOOT SCREEN, WAITING WORKSPACE & JOBS POPOVER ===================== */

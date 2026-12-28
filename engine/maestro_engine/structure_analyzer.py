@@ -17,7 +17,7 @@ INSTRUMENT_PT = {
     "guitar": "guitarra",
     "piano": "teclado",
     "vocals": "voz",
-    "other": "metais e synths",
+    "other": "outros instrumentos",
 }
 
 SOLO_PT = {

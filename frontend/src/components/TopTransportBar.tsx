@@ -13,7 +13,10 @@ import {
   Volume2,
   Waves,
 } from "lucide-react";
+import type { MultitrackAudioEngine } from "../audio/MultitrackAudioEngine";
 import type { AppMode, CueEvent, ProjectMap, TempoRegion } from "../types";
+import { EditableSlider, parsePercentInput } from "./EditableSlider";
+import { MasterLevelMeter } from "./LevelMeter";
 
 interface TopTransportBarProps {
   mode: AppMode;
@@ -39,6 +42,7 @@ interface TopTransportBarProps {
   onStop: () => void;
   onToggleLoop: () => void;
   masterVolume: number;
+  engine?: MultitrackAudioEngine | null;
   onMasterVolumeChange: (val: number) => void;
   onMasterGestureStart?: () => void;
   onMasterGestureEnd?: () => void;
@@ -75,6 +79,7 @@ export const TopTransportBar: React.FC<TopTransportBarProps> = ({
   onStop,
   onToggleLoop,
   masterVolume,
+  engine = null,
   onMasterVolumeChange,
   onMasterGestureStart,
   onMasterGestureEnd,
@@ -256,21 +261,28 @@ export const TopTransportBar: React.FC<TopTransportBarProps> = ({
         {activeProject && (
           <>
             <div className="master-volume" title="Volume Geral">
-              <Volume2 size={14} color="#a2adbe" />
-              <input
-                type="range"
-                className="studio-slider amber"
-                style={{ width: 72 }}
+              <Volume2 size={14} color="#a2adbe" style={{ flexShrink: 0 }} />
+              <EditableSlider
+                className="master-slider-wrap"
+                sliderClassName="studio-slider amber"
+                sliderStyle={{ width: 64 }}
+                labelClassName="mini-label master-vol-label"
                 min={0}
                 max={1.2}
-                step={0.02}
+                step={0.01}
                 value={masterVolume}
-                onWheel={(e) => e.currentTarget.blur()}
-                onPointerDown={() => onMasterGestureStart?.()}
-                onPointerUp={() => onMasterGestureEnd?.()}
-                onPointerCancel={() => onMasterGestureEnd?.()}
-                onChange={(e) => onMasterVolumeChange(parseFloat(e.target.value))}
+                defaultValue={0.9}
+                disableInlineEdit={isShow && isPlaying}
+                ariaLabel="Volume Geral"
+                title={`Volume Geral: ${Math.round(masterVolume * 100)}%`}
+                formatDisplay={(v) => `${Math.round(v * 100)}%`}
+                formatEditInitial={(v) => String(Math.round(v * 100))}
+                parseInput={(raw) => parsePercentInput(raw, 0, 1.2)}
+                onGestureStart={() => onMasterGestureStart?.()}
+                onGestureEnd={() => onMasterGestureEnd?.()}
+                onChange={onMasterVolumeChange}
               />
+              <MasterLevelMeter engine={engine} />
             </div>
             {!isShow && (
               <>

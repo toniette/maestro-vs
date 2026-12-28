@@ -13,12 +13,12 @@ STEM_METADATA: Dict[str, Dict[str, object]] = {
     "guitar": {"name": "Guitarra / Violão", "color": "#10b981", "default_volume": 0.85},
     "piano": {"name": "Teclado / Piano", "color": "#eab308", "default_volume": 0.85},
     "vocals": {"name": "Voz", "color": "#f43f5e", "default_volume": 0.80},
-    "other": {"name": "Synths / Metais / Outros", "color": "#14b8a6", "default_volume": 0.85},
+    "other": {"name": "Outros", "color": "#14b8a6", "default_volume": 0.85},
 }
 
 GUIDE_METADATA: Dict[str, Dict[str, object]] = {
     "click": {"name": "Click / Metrônomo", "color": "#f59e0b", "default_volume": 0.85, "default_pan": -1.0},
-    "regencia": {"name": "Regência (Voz Guia)", "color": "#38bdf8", "default_volume": 0.95, "default_pan": -1.0},
+    "regencia": {"name": "Regência", "color": "#38bdf8", "default_volume": 0.95, "default_pan": -1.0},
 }
 
 EXPORT_FILE_NAMING: Dict[str, str] = {
