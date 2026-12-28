@@ -1437,8 +1437,9 @@ export const App: React.FC = () => {
                   id="tab-export"
                   className={`inspector-tab ${inspectorTab === "export" ? "active" : ""}`}
                   onClick={() => setInspectorTab("export")}
+                  title="Click, corte de silêncio e exportação"
                 >
-                  <Download size={13} /> Click & Exportar
+                  <Download size={13} /> Saída
                   {(clickDirty || trimDirty) && (
                     <span className="inspector-tab-dirty-dot" title="Alterações não salvas" />
                   )}
@@ -1446,39 +1447,30 @@ export const App: React.FC = () => {
               </div>
 
               {isActiveProjectLocked && (
-                <div className="project-lock-banner">
-                  <div style={{ fontSize: 12, lineHeight: 1.4 }}>
-                    Instrumentos desta música sendo atualizados (
-                    {Math.round(activeSongJob?.progress ?? 0)}%). Você pode ouvir normalmente; as
-                    edições ficam pausadas até concluir.
-                  </div>
-                  <div style={{ display: "flex", gap: 6 }}>
-                    <button
-                      type="button"
-                      className="btn btn-secondary btn-sm"
-                      onClick={() => backgroundJobs.setIsOpen(true)}
-                    >
-                      Ver andamento
-                    </button>
-                    {activeSongJob && activeSongJob.cancellable !== false && (
-                      <button
-                        type="button"
-                        className="btn btn-secondary btn-sm"
-                        onClick={() => void backgroundJobs.cancel(activeSongJob.job_id)}
-                      >
-                        Cancelar
-                      </button>
-                    )}
-                  </div>
+                <div
+                  className="project-lock-banner"
+                  title="Você pode ouvir normalmente; as edições ficam pausadas até concluir."
+                >
+                  <span className="project-lock-text">
+                    <span className="lock-pulse-dot" aria-hidden="true" />
+                    Atualizando instrumentos ({Math.round(activeSongJob?.progress ?? 0)}%)
+                  </span>
+                  <button
+                    type="button"
+                    className="btn-ghost"
+                    onClick={() => backgroundJobs.setIsOpen(true)}
+                  >
+                    Ver fila
+                  </button>
                 </div>
               )}
 
               {showPendingUpdateBanner && (
                 <div className="project-update-banner">
-                  <span>Novos instrumentos prontos para esta música.</span>
+                  <span>Novos instrumentos prontos</span>
                   <button
                     type="button"
-                    className="btn btn-emerald btn-sm"
+                    className="btn-apply-pill"
                     onClick={() =>
                       void handleOpenJobResult({
                         job_id: "apply_update",
@@ -1491,7 +1483,7 @@ export const App: React.FC = () => {
                       })
                     }
                   >
-                    <RefreshCw size={12} /> Aplicar novos instrumentos
+                    <RefreshCw size={11} /> Aplicar
                   </button>
                 </div>
               )}

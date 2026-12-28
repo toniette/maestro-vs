@@ -399,7 +399,7 @@ def _fit_linear_beat_grid(
     residuals = ((bt - best_phase + 0.5 * bd) % bd) - 0.5 * bd
     med_abs = float(np.median(np.abs(residuals)))
 
-    if best_coh >= 0.68 and med_abs < 0.028:
+    if (best_coh >= 0.68 and med_abs < 0.028) or (best_coh >= 0.72 and med_abs < 0.042):
         k0 = int(np.ceil((t_start - 0.001 - best_phase) / bd))
         first_t = best_phase + k0 * bd
         if first_t < 0.0:
@@ -615,12 +615,12 @@ def analyze_tempo_regions(
     while beats_orig[-1] + last_beat_dur < duration_orig - 0.15 * last_beat_dur:
         beats_orig.append(beats_orig[-1] + last_beat_dur)
 
-    # Pad to complete final bar
+    # Pad to complete final bar (never clamp backwards below the previous beat)
     rem = len(beats_orig) % beats_per_bar
     if rem != 0:
         needed = beats_per_bar - rem
         for _ in range(needed):
-            beats_orig.append(min(duration_orig, beats_orig[-1] + last_beat_dur))
+            beats_orig.append(beats_orig[-1] + last_beat_dur)
 
     total_bars = max(1, len(beats_orig) // beats_per_bar)
 
@@ -895,7 +895,11 @@ def _warp_audio_rubberband(
         out_wav = tmp / "out.wav"
         map_file = tmp / "timemap.txt"
 
-        save_audio_wav(in_wav, audio, sr=sr, bit_depth=32, peak_limit=False)
+        peak = float(np.max(np.abs(audio))) if audio.size else 0.0
+        pre_scale = (0.90 / peak) if peak > 0.90 else 1.0
+        scaled_in = (audio * pre_scale).astype(np.float32) if pre_scale < 1.0 else audio
+
+        save_audio_wav(in_wav, scaled_in, sr=sr, bit_depth=32, peak_limit=False)
         with open(map_file, "w", encoding="utf-8") as f:
             for s_in, s_out in timemap_pairs:
                 f.write(f"{s_in} {s_out}\n")
@@ -916,6 +920,8 @@ def _warp_audio_rubberband(
             return _warp_audio_librosa_fallback(audio, sr, timemap_pairs)
 
         warped, _ = load_audio_stereo(out_wav, sr=sr)
+        if pre_scale < 1.0:
+            warped = (warped * (1.0 / pre_scale)).astype(np.float32)
         return pad_or_trim(warped, target_samples)
 
 

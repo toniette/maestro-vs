@@ -1,5 +1,5 @@
 import React from "react";
-import { AlertTriangle, CheckCircle2, FolderPlus, Loader2, RefreshCw, Square, Waves } from "lucide-react";
+import { AlertTriangle, CheckCircle2, FolderPlus, Loader2, RefreshCw, Waves, X } from "lucide-react";
 import type { JobProgress } from "../types";
 import { getFriendlyErrorMessage, getSubStageLabel } from "../uiLabels";
 import { formatJobElapsed } from "../utils/jobHelpers";
@@ -99,8 +99,11 @@ export const EmptyWaitingWorkspace: React.FC<EmptyWaitingWorkspaceProps> = ({
                   return (
                     <div key={item.job_id} className="job-card active">
                       <div className="job-card-top">
-                        <span className="job-card-title">{title}</span>
-                        <span className="job-card-pct">{Math.round(item.progress)}%</span>
+                        <span className="job-card-title" style={{ flex: 1 }}>{title}</span>
+                        <div className="job-card-stats">
+                          <span className="job-card-pct">{Math.round(item.progress)}%</span>
+                          <span className="job-card-time">{formatJobElapsed(item.started_at)}</span>
+                        </div>
                       </div>
                       <div className="progress-track">
                         <div
@@ -110,18 +113,15 @@ export const EmptyWaitingWorkspace: React.FC<EmptyWaitingWorkspaceProps> = ({
                       </div>
                       <div className="job-card-foot">
                         <span className="job-card-stage">{subText}</span>
-                        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                          <span className="job-card-time">{formatJobElapsed(item.started_at)}</span>
-                          {item.cancellable !== false && item.sub_stage !== "cancelling" && (
-                            <button
-                              type="button"
-                              className="btn btn-secondary btn-sm"
-                              onClick={() => onCancel(item.job_id)}
-                            >
-                              <Square size={10} /> Cancelar
-                            </button>
-                          )}
-                        </div>
+                        {item.cancellable !== false && item.sub_stage !== "cancelling" && (
+                          <button
+                            type="button"
+                            className="btn-cancel-pill"
+                            onClick={() => onCancel(item.job_id)}
+                          >
+                            <X size={11} /> Cancelar
+                          </button>
+                        )}
                       </div>
                     </div>
                   );
@@ -129,8 +129,8 @@ export const EmptyWaitingWorkspace: React.FC<EmptyWaitingWorkspaceProps> = ({
                 if (item.status === "queued") {
                   return (
                     <div key={item.job_id} className="job-card queued">
-                      <div className="job-card-top">
-                        <div>
+                      <div className="job-card-top queued-align">
+                        <div style={{ minWidth: 0, flex: 1 }}>
                           <div className="job-card-title">{title}</div>
                           <div className="job-card-meta">
                             {item.queue_position && item.queue_position > 1
@@ -140,10 +140,10 @@ export const EmptyWaitingWorkspace: React.FC<EmptyWaitingWorkspaceProps> = ({
                         </div>
                         <button
                           type="button"
-                          className="btn btn-secondary btn-sm"
+                          className="btn-cancel-pill"
                           onClick={() => onCancel(item.job_id)}
                         >
-                          Remover da fila
+                          <X size={11} /> Remover
                         </button>
                       </div>
                     </div>

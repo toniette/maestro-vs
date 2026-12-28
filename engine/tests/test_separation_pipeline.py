@@ -364,3 +364,44 @@ def test_worker_stderr_flood_no_deadlock_and_parses_tqdm(tmp_path: Path, monkeyp
     assert "vocals" in res
     assert any("100%" in msg for _, _, msg in events)
     assert max(pct for pct, _, _ in events) >= 0.45
+
+
+def test_rubberband_preserves_gain_above_0dbfs():
+    """Regression test: RubberBand CLI must not auto-normalize/clip >0 dBFS float32 stems."""
+    import shutil
+
+    if shutil.which("rubberband") is None:
+        pytest.skip("rubberband binary unavailable")
+
+    sr = 44100
+    dur = 2.0
+    t = np.linspace(0.0, dur, int(sr * dur), endpoint=False)
+    # +2.9 dBFS peak (simulates raw separated drum/vocal transient above 0 dBFS)
+    sig = np.stack([1.4 * np.sin(2 * np.pi * 440.0 * t)] * 2, axis=0).astype(np.float32)
+    n = sig.shape[1]
+    out = tempo_quantizer._warp_audio_rubberband(sig, sr, [(0, 0), (n, n)])
+
+    in_rms = 20.0 * np.log10(float(np.sqrt(np.mean(sig ** 2))) + 1e-12)
+    out_rms = 20.0 * np.log10(float(np.sqrt(np.mean(out ** 2))) + 1e-12)
+    assert abs(out_rms - in_rms) < 0.25, f"Expected RMS preserved: in={in_rms:.2f} out={out_rms:.2f}"
+    assert float(np.max(np.abs(out))) > 1.25
+
+
+def test_steady_live_pocket_locks_linear_grid_and_bypasses_rubberband():
+    """Regression test: steady 87.02 BPM track with ±32 ms live pocket must lock linear grid."""
+    rng = np.random.default_rng(42)
+    true_bpm = 87.02
+    bd = 60.0 / true_bpm
+    t0 = 1.26
+    n_beats = 280
+    # ~32 ms median jitter + 10% half-beat slips mimicking real sertanejo live pocket
+    jitter = rng.uniform(-0.048, 0.048, size=n_beats)
+    beats = [t0 + i * bd + float(jitter[i]) for i in range(n_beats)]
+    for i in range(0, 28):
+        beats[i] += 0.5 * bd
+
+    fit = tempo_quantizer._fit_linear_beat_grid(beats, target_bpm=87.0, t_start=0.0, t_end=200.0)
+    assert fit is not None, "Steady live-pocket track should lock linear grid to enable zero-warp bypass"
+    fitted_beats, fitted_bpm = fit
+    assert abs(fitted_bpm - true_bpm) <= 0.15
+    assert len(fitted_beats) > 250

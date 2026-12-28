@@ -5,7 +5,6 @@ import {
   Clock,
   Loader2,
   PauseCircle,
-  Square,
   Trash2,
   X,
   XCircle,
@@ -123,11 +122,11 @@ export const JobsPopover: React.FC<JobsPopoverProps> = ({
         <div className="jobs-popover" role="dialog" aria-label="Preparo de músicas">
           <div className="jobs-popover-header">
             <span>Preparo de músicas</span>
-            <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
               {hasTerminal && (
                 <button
                   type="button"
-                  className="btn btn-secondary btn-sm"
+                  className="btn-ghost"
                   onClick={() => void controller.clearFinished()}
                 >
                   <Trash2 size={11} /> Limpar concluídas
@@ -135,11 +134,12 @@ export const JobsPopover: React.FC<JobsPopoverProps> = ({
               )}
               <button
                 type="button"
-                className="btn btn-secondary btn-icon"
+                className="btn-ghost-icon"
                 onClick={() => controller.setIsOpen(false)}
                 aria-label="Fechar"
+                title="Fechar"
               >
-                <X size={13} />
+                <X size={14} />
               </button>
             </div>
           </div>
@@ -165,14 +165,17 @@ export const JobsPopover: React.FC<JobsPopoverProps> = ({
                 return (
                   <div key={item.job_id} className="job-card active">
                     <div className="job-card-top">
-                      <div style={{ minWidth: 0 }}>
+                      <div style={{ minWidth: 0, flex: 1 }}>
                         <div className="job-card-title">{title}</div>
                         <div className="job-card-meta">
                           {kindLabel}
                           {engineLabel ? ` · ${engineLabel}` : ""}
                         </div>
                       </div>
-                      <span className="job-card-pct">{Math.round(item.progress)}%</span>
+                      <div className="job-card-stats">
+                        <span className="job-card-pct">{Math.round(item.progress)}%</span>
+                        <span className="job-card-time">{formatJobElapsed(item.started_at)}</span>
+                      </div>
                     </div>
                     <div className="progress-track">
                       <div
@@ -182,20 +185,15 @@ export const JobsPopover: React.FC<JobsPopoverProps> = ({
                     </div>
                     <div className="job-card-foot">
                       <span className="job-card-stage">{subText}</span>
-                      <div style={{ display: "flex", alignItems: "center", gap: 8, flexShrink: 0 }}>
-                        <span className="job-card-time">
-                          {formatJobElapsed(item.started_at)}
-                        </span>
-                        {item.cancellable !== false && item.sub_stage !== "cancelling" && (
-                          <button
-                            type="button"
-                            className="btn btn-secondary btn-sm"
-                            onClick={() => void controller.cancel(item.job_id)}
-                          >
-                            <Square size={10} /> Cancelar
-                          </button>
-                        )}
-                      </div>
+                      {item.cancellable !== false && item.sub_stage !== "cancelling" && (
+                        <button
+                          type="button"
+                          className="btn-cancel-pill"
+                          onClick={() => void controller.cancel(item.job_id)}
+                        >
+                          <X size={11} /> Cancelar
+                        </button>
+                      )}
                     </div>
                   </div>
                 );
@@ -208,8 +206,8 @@ export const JobsPopover: React.FC<JobsPopoverProps> = ({
                     : "Iniciando...";
                 return (
                   <div key={item.job_id} className="job-card queued">
-                    <div className="job-card-top">
-                      <div style={{ minWidth: 0 }}>
+                    <div className="job-card-top queued-align">
+                      <div style={{ minWidth: 0, flex: 1 }}>
                         <div className="job-card-title">{title}</div>
                         <div className="job-card-meta">
                           {kindLabel} · {posLabel}
@@ -217,10 +215,10 @@ export const JobsPopover: React.FC<JobsPopoverProps> = ({
                       </div>
                       <button
                         type="button"
-                        className="btn btn-secondary btn-sm"
+                        className="btn-cancel-pill"
                         onClick={() => void controller.cancel(item.job_id)}
                       >
-                        Remover da fila
+                        <X size={11} /> Remover
                       </button>
                     </div>
                   </div>
@@ -232,7 +230,7 @@ export const JobsPopover: React.FC<JobsPopoverProps> = ({
                 return (
                   <div key={item.job_id} className="job-card done">
                     <div className="job-card-top">
-                      <div style={{ minWidth: 0 }}>
+                      <div style={{ minWidth: 0, flex: 1 }}>
                         <div className="job-card-title">{title}</div>
                         <div className="job-card-meta">
                           <CheckCircle2 size={11} style={{ color: "#34d399" }} /> Pronto ·{" "}
@@ -241,17 +239,18 @@ export const JobsPopover: React.FC<JobsPopoverProps> = ({
                       </div>
                       <button
                         type="button"
-                        className="btn btn-secondary btn-icon"
+                        className="btn-ghost-icon"
                         onClick={() => void controller.dismiss(item.job_id)}
                         title="Remover da lista"
+                        aria-label="Remover da lista"
                       >
-                        <X size={12} />
+                        <X size={13} />
                       </button>
                     </div>
-                    <div style={{ display: "flex", justifyContent: "flex-end" }}>
+                    <div className="job-card-actions">
                       <button
                         type="button"
-                        className="btn btn-emerald btn-sm"
+                        className="btn-apply-pill"
                         disabled={showOpenBlocked}
                         title={showOpenBlocked ? "Pause a música para abrir" : cta}
                         onClick={() => {
@@ -271,7 +270,7 @@ export const JobsPopover: React.FC<JobsPopoverProps> = ({
               return (
                 <div key={item.job_id} className={`job-card ${isErr ? "error" : "cancelled"}`}>
                   <div className="job-card-top">
-                    <div style={{ minWidth: 0 }}>
+                    <div style={{ minWidth: 0, flex: 1 }}>
                       <div className="job-card-title">{title}</div>
                       <div className="job-card-meta">
                         {isErr ? (
@@ -284,11 +283,12 @@ export const JobsPopover: React.FC<JobsPopoverProps> = ({
                     </div>
                     <button
                       type="button"
-                      className="btn btn-secondary btn-icon"
+                      className="btn-ghost-icon"
                       onClick={() => void controller.dismiss(item.job_id)}
                       title="Remover da lista"
+                      aria-label="Remover da lista"
                     >
-                      <X size={12} />
+                      <X size={13} />
                     </button>
                   </div>
                   <div className="job-card-error">

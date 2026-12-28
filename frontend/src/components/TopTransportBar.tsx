@@ -85,12 +85,9 @@ export const TopTransportBar: React.FC<TopTransportBarProps> = ({
       <div className="transport-left">
         <div className="brand-mark">
           <div className="brand-emblem" aria-hidden="true">
-            <Waves size={19} strokeWidth={2.4} />
+            <Waves size={17} strokeWidth={2.4} />
           </div>
-          <div>
-            <div className="brand-title">MaestroVS</div>
-            <div className="brand-sub">{isShow ? "Modo Show" : "Estúdio"}</div>
-          </div>
+          <div className="brand-title">MaestroVS</div>
         </div>
 
         {/* Mode Toggle */}
@@ -101,6 +98,7 @@ export const TopTransportBar: React.FC<TopTransportBarProps> = ({
               type="button"
               className={`mode-btn ${!isShow ? "active" : ""}`}
               disabled={modeSwitchDisabled}
+              title="Estúdio de edição"
               onClick={(e) => {
                 e.currentTarget.blur();
                 onChangeMode("studio");
@@ -113,12 +111,13 @@ export const TopTransportBar: React.FC<TopTransportBarProps> = ({
               type="button"
               className={`mode-btn show ${isShow ? "active" : ""}`}
               disabled={modeSwitchDisabled}
+              title="Alternar para Modo Show"
               onClick={(e) => {
                 e.currentTarget.blur();
                 onChangeMode("show");
               }}
             >
-              <ListMusic size={13} /> Modo Show
+              <ListMusic size={13} /> Show
             </button>
           </div>
         )}
@@ -148,7 +147,7 @@ export const TopTransportBar: React.FC<TopTransportBarProps> = ({
               title="Adicionar nova música"
             >
               <FolderPlus size={14} />
-              Nova Música
+              <span className="btn-label-md">Nova</span>
             </button>
           </div>
         )}
@@ -277,11 +276,11 @@ export const TopTransportBar: React.FC<TopTransportBarProps> = ({
                   title={
                     isActiveProjectLocked
                       ? "Aguarde a atualização dos instrumentos concluir"
-                      : "Refazer separação dos instrumentos preservando suas edições"
+                      : "Refazer separação dos instrumentos"
                   }
                 >
                   <RefreshCw size={13} />
-                  Refazer separação
+                  <span className="btn-label-md">Separar</span>
                 </button>
                 <button
                   id="btn-export-header"
@@ -296,7 +295,7 @@ export const TopTransportBar: React.FC<TopTransportBarProps> = ({
                   }
                 >
                   <Download size={14} />
-                  Exportar WAVs
+                  <span className="btn-label-md">Exportar</span>
                 </button>
               </>
             )}
