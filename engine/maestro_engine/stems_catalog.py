@@ -14,21 +14,21 @@ ALL_KNOWN_TRACK_IDS: Tuple[str, ...] = GUIDE_IDS + MUSICAL_TRACK_IDS
 SIMPLE_MUSIC_METADATA: Dict[str, object] = {
     "name": "Música",
     "color": "#38bdf8",
-    "default_volume": 0.90,
+    "default_volume": 1.0,
 }
 
 STEM_METADATA: Dict[str, Dict[str, object]] = {
-    "drums": {"name": "Bateria", "color": "#f97316", "default_volume": 0.90},
-    "bass": {"name": "Baixo", "color": "#0ea5e9", "default_volume": 0.90},
-    "guitar": {"name": "Guitarra / Violão", "color": "#10b981", "default_volume": 0.85},
-    "piano": {"name": "Teclado / Piano", "color": "#eab308", "default_volume": 0.85},
-    "vocals": {"name": "Voz", "color": "#f43f5e", "default_volume": 0.80},
-    "other": {"name": "Outros", "color": "#14b8a6", "default_volume": 0.85},
+    "drums": {"name": "Bateria", "color": "#f97316", "default_volume": 1.0},
+    "bass": {"name": "Baixo", "color": "#0ea5e9", "default_volume": 1.0},
+    "guitar": {"name": "Guitarra", "color": "#10b981", "default_volume": 1.0},
+    "piano": {"name": "Teclado", "color": "#eab308", "default_volume": 1.0},
+    "vocals": {"name": "Voz", "color": "#f43f5e", "default_volume": 1.0},
+    "other": {"name": "Outros", "color": "#14b8a6", "default_volume": 1.0},
 }
 
 GUIDE_METADATA: Dict[str, Dict[str, object]] = {
-    "click": {"name": "Click / Metrônomo", "color": "#f59e0b", "default_volume": 0.85, "default_pan": -1.0},
-    "regencia": {"name": "Regência", "color": "#38bdf8", "default_volume": 0.95, "default_pan": -1.0},
+    "click": {"name": "Click", "color": "#f59e0b", "default_volume": 1.0, "default_pan": -1.0},
+    "regencia": {"name": "Regência", "color": "#38bdf8", "default_volume": 1.0, "default_pan": -1.0},
 }
 
 EXPORT_FILE_NAMING: Dict[str, str] = {

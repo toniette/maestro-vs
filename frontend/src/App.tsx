@@ -104,7 +104,7 @@ function defaultMixStates(project: ProjectMap): Record<string, TrackMixState> {
   const map: Record<string, TrackMixState> = {};
   project.tracks.forEach((tr) => {
     map[tr.id] = {
-      volume: tr.default_volume,
+      volume: 1.0,
       pan: tr.default_pan,
       muted: Boolean(tr.muted),
       solo: false,
@@ -1261,7 +1261,7 @@ export const App: React.FC = () => {
         const baseMix: Record<string, TrackMixState> = {};
         for (const tr of proj.tracks) {
           const def = snap.plan.default_mix[tr.id] ?? {
-            volume: tr.default_volume,
+            volume: 1.0,
             pan: tr.default_pan,
             muted: tr.muted ?? false,
           };
@@ -1574,7 +1574,7 @@ export const App: React.FC = () => {
     const beforeMix = mixStatesRef.current;
     const next: Record<string, TrackMixState> = { ...beforeMix };
     activeProject.tracks.forEach((tr) => {
-      const cur = next[tr.id] ?? { volume: tr.default_volume, pan: 0, muted: false, solo: false };
+      const cur = next[tr.id] ?? { volume: 1.0, pan: 0, muted: false, solo: false };
       next[tr.id] = { ...cur, pan: tr.category === "guide" ? -1.0 : 1.0 };
     });
     mixStatesRef.current = next;
@@ -1598,7 +1598,7 @@ export const App: React.FC = () => {
     const beforeMix = mixStatesRef.current;
     const next: Record<string, TrackMixState> = { ...beforeMix };
     activeProject.tracks.forEach((tr) => {
-      const cur = next[tr.id] ?? { volume: tr.default_volume, pan: 0, muted: false, solo: false };
+      const cur = next[tr.id] ?? { volume: 1.0, pan: 0, muted: false, solo: false };
       next[tr.id] = { ...cur, pan: 0.0 };
     });
     mixStatesRef.current = next;

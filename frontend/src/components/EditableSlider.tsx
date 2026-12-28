@@ -42,6 +42,49 @@ export function parsePercentInput(raw: string, min: number, max: number): number
   return Math.max(min, Math.min(max, ratio));
 }
 
+export const TRACK_VOLUME_MIN_DB = -60;
+export const TRACK_VOLUME_MAX_DB = 0;
+export const TRACK_VOLUME_STEP_DB = 3;
+
+export function snapTrackDb(db: number): number {
+  if (!Number.isFinite(db)) return 0;
+  const clamped = Math.max(TRACK_VOLUME_MIN_DB, Math.min(TRACK_VOLUME_MAX_DB, db));
+  const snapped = Math.round(clamped / TRACK_VOLUME_STEP_DB) * TRACK_VOLUME_STEP_DB;
+  return snapped === 0 ? 0 : Math.max(TRACK_VOLUME_MIN_DB, Math.min(TRACK_VOLUME_MAX_DB, snapped));
+}
+
+export function linearToTrackDb(linear: number): number {
+  if (!Number.isFinite(linear) || linear <= 0.001) return TRACK_VOLUME_MIN_DB;
+  if (linear >= 1) return 0;
+  return snapTrackDb(20 * Math.log10(linear));
+}
+
+export function trackDbToLinear(db: number): number {
+  const snapped = snapTrackDb(db);
+  if (snapped <= TRACK_VOLUME_MIN_DB) return 0;
+  if (snapped >= 0) return 1;
+  return Number(Math.pow(10, snapped / 20).toFixed(6));
+}
+
+export function formatTrackDb(db: number): string {
+  const snapped = snapTrackDb(db);
+  if (snapped <= TRACK_VOLUME_MIN_DB) return "-∞";
+  return snapped === 0 ? "0dB" : `${snapped}dB`;
+}
+
+export function parseTrackDbInput(raw: string): number | null {
+  const cleaned = raw.trim().replace(/\s+/g, "").replace(/db$/i, "").replace(",", ".");
+  if (!cleaned || cleaned === "-" || cleaned === "+" || cleaned === ".") return null;
+  const low = cleaned.toLowerCase();
+  if (low === "-inf" || low === "inf" || low === "-∞" || low === "∞" || low === "mudo" || low === "mute") {
+    return TRACK_VOLUME_MIN_DB;
+  }
+  const num = Number(cleaned);
+  if (!Number.isFinite(num)) return null;
+  // Attenuation-only: positive values clamp to 0 dB
+  return snapTrackDb(Math.min(0, num));
+}
+
 interface EditableSliderProps {
   value: number;
   min: number;

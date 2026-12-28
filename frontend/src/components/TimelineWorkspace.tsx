@@ -884,7 +884,7 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
               onChangeRegenciaSource={onChangeRegenciaSource}
               mix={
                 mixStates[tr.id] ?? {
-                  volume: tr.default_volume,
+                  volume: 1.0,
                   pan: tr.default_pan,
                   muted: false,
                   solo: false,

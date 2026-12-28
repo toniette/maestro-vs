@@ -137,7 +137,7 @@ class StemTrackInfo(BaseModel):
     filename: str
     category: str                       # "guide" | "stem"
     color: str
-    default_volume: float = 0.85
+    default_volume: float = 1.0
     default_pan: float = 0.0            # -1.0 (L) to +1.0 (R)
     muted: bool = False
     solo: bool = False
@@ -315,21 +315,23 @@ def migrate_project_map(raw: Dict[str, Any]) -> Dict[str, Any]:
 
     raw_tracks = data.get("tracks")
     if isinstance(raw_tracks, list):
+        legacy_track_names = {
+            ("click", "Click / Metrônomo"): "Click",
+            ("regencia", "Regência (Voz Guia)"): "Regência",
+            ("guitar", "Guitarra / Violão"): "Guitarra",
+            ("piano", "Teclado / Piano"): "Teclado",
+            ("other", "Synths / Metais / Outros"): "Outros",
+        }
         updated_tracks = []
         changed = False
         for tr in raw_tracks:
             if isinstance(tr, dict):
                 tid = tr.get("id")
                 tname = tr.get("name")
-                if tid == "other" and tname == "Synths / Metais / Outros":
+                short_name = legacy_track_names.get((tid, tname))
+                if short_name is not None:
                     tr_copy = dict(tr)
-                    tr_copy["name"] = "Outros"
-                    updated_tracks.append(tr_copy)
-                    changed = True
-                    continue
-                if tid == "regencia" and tname == "Regência (Voz Guia)":
-                    tr_copy = dict(tr)
-                    tr_copy["name"] = "Regência"
+                    tr_copy["name"] = short_name
                     updated_tracks.append(tr_copy)
                     changed = True
                     continue

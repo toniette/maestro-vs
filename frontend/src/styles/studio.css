@@ -664,18 +664,25 @@ button:disabled {
 .track-controls-row {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
 }
 
 .fader-wrap {
   flex: 1;
+  min-width: 0;
   display: flex;
   align-items: center;
   gap: 5px;
 }
 
+.fader-wrap .mini-label {
+  min-width: 34px;
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
 .pan-wrap {
-  width: 88px;
+  width: 82px;
   flex-shrink: 0;
   display: flex;
   align-items: center;

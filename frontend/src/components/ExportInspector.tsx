@@ -11,6 +11,7 @@ import type {
   TrimSettings,
 } from "../types";
 import { apiUrl } from "../api";
+import { getShortTrackName } from "../uiLabels";
 import { TrimPanel } from "./TrimPanel";
 
 interface ExportInspectorProps {
@@ -261,7 +262,7 @@ export const ExportInspector: React.FC<ExportInspectorProps> = ({
             <label key={tr.id} className="checkbox-row">
               <span style={{ display: "flex", alignItems: "center", gap: 7 }}>
                 <span className="dot" style={{ background: tr.color }} />
-                {tr.name}
+                {getShortTrackName(tr.id, tr.name)}
               </span>
               <input
                 type="checkbox"

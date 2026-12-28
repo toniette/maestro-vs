@@ -1,8 +1,19 @@
 import React from "react";
 import type { MultitrackAudioEngine } from "../audio/MultitrackAudioEngine";
 import type { AppMode, RegenciaSourceMode, StemTrackInfo, TrackMixState } from "../types";
-import { formatPanLabel } from "../uiLabels";
-import { EditableSlider, parsePanInput, parsePercentInput } from "./EditableSlider";
+import { formatPanLabel, getShortTrackName } from "../uiLabels";
+import {
+  EditableSlider,
+  formatTrackDb,
+  linearToTrackDb,
+  parsePanInput,
+  parseTrackDbInput,
+  snapTrackDb,
+  TRACK_VOLUME_MAX_DB,
+  TRACK_VOLUME_MIN_DB,
+  TRACK_VOLUME_STEP_DB,
+  trackDbToLinear,
+} from "./EditableSlider";
 import { TrackLevelMeter } from "./LevelMeter";
 
 interface TrackHeaderProps {
@@ -37,7 +48,8 @@ export const TrackHeader: React.FC<TrackHeaderProps> = ({
   const isShow = mode === "show";
   const hideSolo = isShow && isPlaying;
   const disableInlineEdit = isShow && isPlaying;
-  const displayName = track.id === "other" && /synths/i.test(track.name) ? "Outros" : track.name;
+  const displayName = getShortTrackName(track.id, track.name);
+  const volumeDb = linearToTrackDb(mix.volume);
 
   return (
     <div className={`track-header-card ${isShow ? "show-mode" : ""}`}>
@@ -107,20 +119,20 @@ export const TrackHeader: React.FC<TrackHeaderProps> = ({
             className="fader-wrap"
             sliderClassName={`studio-slider ${track.category === "guide" ? "amber" : ""}`}
             labelClassName="mini-label"
-            min={0}
-            max={1.3}
-            step={0.01}
-            value={mix.volume}
-            defaultValue={track.default_volume}
+            min={TRACK_VOLUME_MIN_DB}
+            max={TRACK_VOLUME_MAX_DB}
+            step={TRACK_VOLUME_STEP_DB}
+            value={volumeDb}
+            defaultValue={0}
             disableInlineEdit={disableInlineEdit}
             ariaLabel={`Volume de ${displayName}`}
-            title={`Volume: ${Math.round(mix.volume * 100)}%`}
-            formatDisplay={(v) => String(Math.round(v * 100))}
-            formatEditInitial={(v) => String(Math.round(v * 100))}
-            parseInput={(raw) => parsePercentInput(raw, 0, 1.3)}
+            title={`Volume: ${formatTrackDb(volumeDb)}`}
+            formatDisplay={formatTrackDb}
+            formatEditInitial={(db) => (db <= TRACK_VOLUME_MIN_DB ? "-inf" : String(snapTrackDb(db)))}
+            parseInput={parseTrackDbInput}
             onGestureStart={() => onMixGestureStart?.(`${track.id}:volume`)}
             onGestureEnd={() => onMixGestureEnd?.(`${track.id}:volume`, `Ajustar volume (${displayName})`)}
-            onChange={(val) => onChangeMix(track.id, { volume: val })}
+            onChange={(db) => onChangeMix(track.id, { volume: trackDbToLinear(db) })}
           />
 
           <EditableSlider

@@ -62,11 +62,27 @@ const ENGINE_LABELS: Record<string, string> = {
   none: "Sem separação",
 };
 
+export const SHORT_TRACK_LABELS: Record<string, string> = {
+  click: "Click",
+  regencia: "Regência",
+  music: "Música",
+  drums: "Bateria",
+  bass: "Baixo",
+  guitar: "Guitarra",
+  piano: "Teclado",
+  vocals: "Voz",
+  other: "Outros",
+};
+
+export function getShortTrackName(trackId: string, fallbackName?: string): string {
+  return SHORT_TRACK_LABELS[trackId] ?? fallbackName ?? trackId;
+}
+
 export const MULTITRACK_ROLE_LABELS: Record<string, string> = {
   drums: "Bateria",
   bass: "Baixo",
-  guitar: "Guitarra / Violão",
-  piano: "Teclado / Piano",
+  guitar: "Guitarra",
+  piano: "Teclado",
   vocals: "Voz",
   other: "Outros",
   regencia_original: "Regência Original",

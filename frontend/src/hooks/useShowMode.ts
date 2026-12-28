@@ -645,7 +645,7 @@ export function useShowMode(
           : null;
       const tr = currentProject.tracks.find((t) => t.id === trackId);
       const baseDef: ShowTrackMixDefaults = curShow?.default_mix[trackId] ?? {
-        volume: tr?.default_volume ?? 0.85,
+        volume: 1.0,
         pan: tr?.default_pan ?? 0,
         muted: tr?.muted ?? false,
       };
@@ -783,7 +783,7 @@ export function useShowMode(
                 const st = nextMix[tr.id];
                 if (!st) continue;
                 const baseDef = plan.default_mix[tr.id] ?? {
-                  volume: tr.default_volume,
+                  volume: 1.0,
                   pan: tr.default_pan,
                   muted: tr.muted ?? false,
                 };

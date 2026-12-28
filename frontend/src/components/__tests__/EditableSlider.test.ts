@@ -1,5 +1,16 @@
 import { describe, expect, it } from "vitest";
-import { parsePanInput, parsePercentInput } from "../EditableSlider";
+import {
+  formatTrackDb,
+  linearToTrackDb,
+  parsePanInput,
+  parsePercentInput,
+  parseTrackDbInput,
+  snapTrackDb,
+  TRACK_VOLUME_MAX_DB,
+  TRACK_VOLUME_MIN_DB,
+  TRACK_VOLUME_STEP_DB,
+  trackDbToLinear,
+} from "../EditableSlider";
 
 describe("EditableSlider parsers", () => {
   it("parsePanInput accepts canonical -100..+100 signed values and E/D/L/R/C notation", () => {
@@ -36,5 +47,41 @@ describe("EditableSlider parsers", () => {
     expect(parsePercentInput("5", 0.1, 0.95)).toBeCloseTo(0.1, 6);
     expect(parsePercentInput("", 0, 1.3)).toBeNull();
     expect(parsePercentInput("abc", 0, 1.3)).toBeNull();
+  });
+
+  it("handles attenuation-only 3 dB track volume helpers and roundtrips every notch", () => {
+    expect(snapTrackDb(0)).toBe(0);
+    expect(snapTrackDb(6)).toBe(0);
+    expect(snapTrackDb(-3)).toBe(-3);
+    expect(snapTrackDb(-4)).toBe(-3);
+    expect(snapTrackDb(-5)).toBe(-6);
+    expect(snapTrackDb(-75)).toBe(-60);
+
+    expect(formatTrackDb(0)).toBe("0dB");
+    expect(formatTrackDb(-3)).toBe("-3dB");
+    expect(formatTrackDb(-57)).toBe("-57dB");
+    expect(formatTrackDb(-60)).toBe("-∞");
+
+    expect(parseTrackDbInput("0dB")).toBe(0);
+    expect(parseTrackDbInput("-3")).toBe(-3);
+    expect(parseTrackDbInput("-4")).toBe(-3);
+    expect(parseTrackDbInput("-5")).toBe(-6);
+    expect(parseTrackDbInput("+6")).toBe(0);
+    expect(parseTrackDbInput("-60")).toBe(-60);
+    expect(parseTrackDbInput("-inf")).toBe(-60);
+    expect(parseTrackDbInput("mudo")).toBe(-60);
+    expect(parseTrackDbInput("abc")).toBeNull();
+    expect(parseTrackDbInput("")).toBeNull();
+
+    expect(trackDbToLinear(0)).toBe(1);
+    expect(trackDbToLinear(-60)).toBe(0);
+    expect(linearToTrackDb(1)).toBe(0);
+    expect(linearToTrackDb(1.3)).toBe(0);
+    expect(linearToTrackDb(0)).toBe(-60);
+
+    for (let db = TRACK_VOLUME_MIN_DB; db <= TRACK_VOLUME_MAX_DB; db += TRACK_VOLUME_STEP_DB) {
+      const lin = trackDbToLinear(db);
+      expect(linearToTrackDb(lin)).toBe(db);
+    }
   });
 });
