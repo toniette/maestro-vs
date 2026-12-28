@@ -26,6 +26,7 @@ import {
   COUNT_WORDS_PT,
 } from "./audio/regenciaScheduler";
 import { regionsTimingEqual } from "./utils/timelineGrid";
+import { buildFallbackAnchors, origSampleToQuantSec } from "./utils/trimCoords";
 import { BootScreen, EmptyWaitingWorkspace } from "./components/BootScreen";
 import { CueInspector, type CueEditMeta } from "./components/CueInspector";
 import { ExportInspector } from "./components/ExportInspector";
@@ -1854,20 +1855,91 @@ export const App: React.FC = () => {
     setIsSavingTrim(true);
     try {
       if (!(await flushRegenciaOrAbort("aplicar o corte"))) return;
-      if (clickDirty && draftClick) {
-        await updateClick(activeProject.project_id, draftClick);
-      }
-      const updated = await updateTrim(activeProject.project_id, draftTrim);
+      const updated = await updateTrim(
+        activeProject.project_id,
+        draftTrim,
+        clickDirty && draftClick ? draftClick : undefined
+      );
       bumpProjectVersion(updated.project_id);
       setProjects((prev) => prev.map((p) => (p.project_id === updated.project_id ? updated : p)));
       await openProjectIntoStudio(updated, Date.now(), true);
-      showToast("Corte de silêncio aplicado com sucesso!");
+      showToast("Corte aplicado com sucesso!");
     } catch (err) {
       showToast(getFriendlyErrorMessage(err), true);
     } finally {
       setIsSavingTrim(false);
     }
   };
+
+  const handleChangeTrim = useCallback(
+    (nextTrim: typeof draftTrim) => {
+      if (!activeProject) return;
+      const before = draftTrimRef.current;
+      draftTrimRef.current = nextTrim;
+      setDraftTrim(nextTrim);
+      setTrimDirty(!studioValuesEqual(nextTrim, activeProject.config.trim ?? DEFAULT_TRIM_OFF));
+      if (!studioHistoryRef.current.hasActiveGesture()) {
+        studioHistoryRef.current.recordTrimCoalesced(
+          "trim:edit",
+          "Ajustar corte",
+          before,
+          nextTrim
+        );
+      }
+    },
+    [activeProject]
+  );
+
+  const handleTrimGestureStart = useCallback((key: string) => {
+    studioHistoryRef.current.beginTrimGesture(key, draftTrimRef.current);
+  }, []);
+
+  const handleTrimGestureEnd = useCallback((key: string, label: string) => {
+    studioHistoryRef.current.commitTrimGesture(key, label, draftTrimRef.current);
+  }, []);
+
+  const handleDiscardTrim = useCallback(() => {
+    if (!activeProject) return;
+    const base = activeProject.config.trim ?? DEFAULT_TRIM_OFF;
+    draftTrimRef.current = base;
+    setDraftTrim(base);
+    setTrimDirty(false);
+    engineRef.current?.setPreviewTrimWindow(null, null, 0);
+    showToast("Ajustes de corte cancelados.");
+  }, [activeProject, showToast]);
+
+  // Live Web Audio preview window when draftTrim diverges from committed audio
+  useEffect(() => {
+    const engine = audioEngine;
+    if (!engine || !activeProject) return;
+    if (!trimDirty) {
+      engine.setPreviewTrimWindow(null, null, 0);
+      return;
+    }
+    const sr = activeProject.sample_rate || 44100;
+    const srcSamples = activeProject.source_num_samples || Math.max(sr, Math.round(activeProject.total_duration_sec * sr));
+    const anchors =
+      activeProject.orig_to_quant_anchors && activeProject.orig_to_quant_anchors.length >= 2
+        ? activeProject.orig_to_quant_anchors
+        : buildFallbackAnchors(srcSamples, activeProject.total_duration_sec, activeProject.count_in_duration_sec, sr);
+    const startS = draftTrim.enabled
+      ? draftTrim.mode === "manual"
+        ? draftTrim.start_sample
+        : (activeProject.trim_analysis?.auto_start_sample ?? 0)
+      : 0;
+    const endS = draftTrim.enabled
+      ? draftTrim.mode === "manual"
+        ? (draftTrim.end_sample ?? srcSamples)
+        : (activeProject.trim_analysis?.auto_end_sample ?? srcSamples)
+      : srcSamples;
+    const pStart = Math.max(0, origSampleToQuantSec(startS, anchors));
+    const pEnd = Math.min(activeProject.total_duration_sec, origSampleToQuantSec(endS, anchors));
+    engine.setPreviewTrimWindow(
+      pStart,
+      pEnd > pStart + 0.5 ? pEnd : null,
+      draftTrim.enabled ? draftTrim.tail_fade_out_ms : 0
+    );
+  }, [audioEngine, activeProject, draftTrim, trimDirty]);
 
   const handlePreviewVoice = async (text: string) => {
     if (!draftRegencia) return;
@@ -2221,6 +2293,14 @@ export const App: React.FC = () => {
             regionsDirty={regionsTimingDirty}
             onApplyRegions={() => void handleApplyQuantization()}
             onDiscardRegions={handleDiscardRegions}
+            trimSettings={draftTrim}
+            trimDirty={trimDirty}
+            isSavingTrim={isSavingTrim}
+            onChangeTrim={handleChangeTrim}
+            onTrimGestureStart={handleTrimGestureStart}
+            onTrimGestureEnd={handleTrimGestureEnd}
+            onApplyTrim={() => void handleApplyTrim()}
+            onDiscardTrim={handleDiscardTrim}
             canUndo={studioHistory.canUndo}
             canRedo={studioHistory.canRedo}
             undoLabel={studioHistory.undoLabel}
@@ -2413,17 +2493,9 @@ export const App: React.FC = () => {
                       setDraftClick(cs);
                       setClickDirty(!studioValuesEqual(cs, activeProject!.config.click));
                     }}
-                    onChangeTrimSettings={(ts) => {
-                      const before = draftTrimRef.current;
-                      studioHistoryRef.current.recordTrimCoalesced(
-                        "trim:edit",
-                        "Ajustar corte de silêncio",
-                        before,
-                        ts
-                      );
-                      setDraftTrim(ts);
-                      setTrimDirty(!studioValuesEqual(ts, activeProject!.config.trim ?? DEFAULT_TRIM_OFF));
-                    }}
+                    onChangeTrimSettings={handleChangeTrim}
+                    onTrimGestureStart={handleTrimGestureStart}
+                    onTrimGestureEnd={handleTrimGestureEnd}
                     onApplyClick={() => void handleApplyClick()}
                     onApplyTrim={() => void handleApplyTrim()}
                     onExport={(req) => void handleExport(req)}

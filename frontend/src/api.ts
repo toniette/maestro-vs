@@ -254,13 +254,15 @@ export async function updateClick(
 
 export async function updateTrim(
   projectId: string,
-  trim: TrimSettings
+  trim: TrimSettings,
+  click?: ClickSettings
 ): Promise<ProjectMap> {
+  const payload = click ? { trim, click } : trim;
   return handleJson<ProjectMap>(
     await fetch(apiUrl(`/api/projects/${projectId}/trim`), {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(trim),
+      body: JSON.stringify(payload),
     })
   );
 }

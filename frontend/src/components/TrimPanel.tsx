@@ -1,4 +1,4 @@
-import React, { useMemo } from "react";
+import React, { useMemo, useRef, useState } from "react";
 import { RefreshCw, RotateCcw, Scissors } from "lucide-react";
 import type { ClickSettings, ProjectMap, TrimSettings } from "../types";
 import { NumericInput } from "./NumericInput";
@@ -12,6 +12,8 @@ interface TrimPanelProps {
   readOnly?: boolean;
   onChangeTrim: (next: TrimSettings) => void;
   onChangeClickSettings: (next: ClickSettings) => void;
+  onTrimGestureStart?: (key: string) => void;
+  onTrimGestureEnd?: (key: string, label: string) => void;
   onApplyTrim: () => void;
 }
 
@@ -24,9 +26,14 @@ export const TrimPanel: React.FC<TrimPanelProps> = ({
   readOnly = false,
   onChangeTrim,
   onChangeClickSettings,
+  onTrimGestureStart,
+  onTrimGestureEnd,
   onApplyTrim,
 }) => {
   const sr = project.sample_rate || 44100;
+  const svgRef = useRef<SVGSVGElement | null>(null);
+  const [draggingHandle, setDraggingHandle] = useState<"start" | "end" | null>(null);
+
   const sourceSamples = useMemo(() => {
     if (project.source_num_samples && project.source_num_samples > 0) {
       return project.source_num_samples;
@@ -39,6 +46,7 @@ export const TrimPanel: React.FC<TrimPanelProps> = ({
   }, [project, sr]);
 
   const sourceDurSec = sourceSamples / sr;
+  const minSpanSamples = Math.min(Math.max(1, sourceSamples - 1), sr); // unified 1.0s minimum
   const firstBeatSec = project.beat_times_orig?.[0] ?? 0;
   const firstBeatSample = Math.max(0, Math.min(sourceSamples - 1, Math.round(firstBeatSec * sr)));
 
@@ -47,22 +55,77 @@ export const TrimPanel: React.FC<TrimPanelProps> = ({
   const autoEndSample = analysis?.auto_end_sample ?? sourceSamples;
 
   const effStartSample = trimSettings.enabled
-    ? Math.min(
-        firstBeatSample,
-        trimSettings.mode === "manual" ? trimSettings.start_sample : autoStartSample
-      )
+    ? trimSettings.mode === "manual"
+      ? Math.max(0, Math.min(sourceSamples - minSpanSamples, trimSettings.start_sample))
+      : Math.min(firstBeatSample, autoStartSample)
     : 0;
   const effEndSample = trimSettings.enabled
     ? Math.min(
         sourceSamples,
         Math.max(
-          effStartSample + 1,
+          effStartSample + minSpanSamples,
           trimSettings.mode === "manual"
             ? (trimSettings.end_sample ?? sourceSamples)
             : autoEndSample
         )
       )
     : sourceSamples;
+
+  const sampleFromClientX = (clientX: number): number => {
+    const svg = svgRef.current;
+    if (!svg) return 0;
+    const rect = svg.getBoundingClientRect();
+    const frac = Math.max(0, Math.min(1, (clientX - rect.left) / Math.max(1, rect.width)));
+    return Math.round(frac * sourceSamples);
+  };
+
+  const handleTrimPointerDown = (
+    e: React.PointerEvent<SVGGElement>,
+    side: "start" | "end"
+  ) => {
+    if (readOnly || e.button !== 0) return;
+    e.stopPropagation();
+    e.preventDefault();
+    e.currentTarget.setPointerCapture(e.pointerId);
+    setDraggingHandle(side);
+    onTrimGestureStart?.(`trim:${side}`);
+  };
+
+  const handleTrimPointerMove = (e: React.PointerEvent<SVGGElement>) => {
+    if (!draggingHandle) return;
+    const s = sampleFromClientX(e.clientX);
+    if (draggingHandle === "start") {
+      const nextStart = Math.max(0, Math.min(effEndSample - minSpanSamples, s));
+      onChangeTrim({
+        ...trimSettings,
+        enabled: true,
+        mode: "manual",
+        start_sample: nextStart,
+        end_sample: effEndSample,
+      });
+    } else {
+      const nextEnd = Math.min(sourceSamples, Math.max(effStartSample + minSpanSamples, s));
+      onChangeTrim({
+        ...trimSettings,
+        enabled: true,
+        mode: "manual",
+        start_sample: effStartSample,
+        end_sample: nextEnd,
+      });
+    }
+  };
+
+  const handleTrimPointerUp = (e: React.PointerEvent<SVGGElement>) => {
+    if (!draggingHandle) return;
+    try {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    } catch {
+      // ignore
+    }
+    const label = draggingHandle === "start" ? "Ajustar início do corte" : "Ajustar fim do corte";
+    onTrimGestureEnd?.(`trim:${draggingHandle}`, label);
+    setDraggingHandle(null);
+  };
 
   const peaks = project.source_peaks_db ?? [];
   const svgW = 280;
@@ -134,11 +197,12 @@ export const TrimPanel: React.FC<TrimPanelProps> = ({
           }}
         >
           <svg
+            ref={svgRef}
             viewBox={`0 0 ${svgW} ${svgH}`}
             width="100%"
             height={svgH}
-            style={{ display: "block" }}
-            aria-label="Visualização do áudio original"
+            style={{ display: "block", userSelect: "none", touchAction: "none" }}
+            aria-label="Visualização do áudio original com alças de corte"
           >
             <path d={wavePath} stroke="#64748b" strokeWidth={0.9} opacity={0.85} />
             {/* Shaded trimmed-out head & tail */}
@@ -179,7 +243,7 @@ export const TrimPanel: React.FC<TrimPanelProps> = ({
                 />
               </>
             )}
-            {/* Bar 1 limit line (OQ1 = A) */}
+            {/* Original Bar 1 reference line */}
             {firstBeatSample > 0 && (
               <line
                 x1={xOf(firstBeatSample)}
@@ -191,9 +255,32 @@ export const TrimPanel: React.FC<TrimPanelProps> = ({
                 opacity={0.85}
               />
             )}
-            {/* Active bounds */}
-            <line x1={xOf(effStartSample)} y1={0} x2={xOf(effStartSample)} y2={svgH} stroke="#10b981" strokeWidth={1.5} />
-            <line x1={xOf(effEndSample)} y1={0} x2={xOf(effEndSample)} y2={svgH} stroke="#10b981" strokeWidth={1.5} />
+            {/* Draggable Start handle */}
+            <g
+              className="trim-svg-handle"
+              style={{ cursor: readOnly ? "default" : "ew-resize" }}
+              onPointerDown={(e) => handleTrimPointerDown(e, "start")}
+              onPointerMove={handleTrimPointerMove}
+              onPointerUp={handleTrimPointerUp}
+              onPointerCancel={handleTrimPointerUp}
+            >
+              <rect x={xOf(effStartSample) - 7} y={0} width={14} height={svgH} fill="transparent" />
+              <line x1={xOf(effStartSample)} y1={0} x2={xOf(effStartSample)} y2={svgH} stroke="#10b981" strokeWidth={2} />
+              <rect x={xOf(effStartSample) - 3} y={0} width={6} height={11} rx={1.5} fill="#10b981" />
+            </g>
+            {/* Draggable End handle */}
+            <g
+              className="trim-svg-handle"
+              style={{ cursor: readOnly ? "default" : "ew-resize" }}
+              onPointerDown={(e) => handleTrimPointerDown(e, "end")}
+              onPointerMove={handleTrimPointerMove}
+              onPointerUp={handleTrimPointerUp}
+              onPointerCancel={handleTrimPointerUp}
+            >
+              <rect x={xOf(effEndSample) - 7} y={0} width={14} height={svgH} fill="transparent" />
+              <line x1={xOf(effEndSample)} y1={0} x2={xOf(effEndSample)} y2={svgH} stroke="#10b981" strokeWidth={2} />
+              <rect x={xOf(effEndSample) - 3} y={0} width={6} height={11} rx={1.5} fill="#10b981" />
+            </g>
           </svg>
           <div
             style={{
@@ -205,8 +292,8 @@ export const TrimPanel: React.FC<TrimPanelProps> = ({
               fontFamily: "var(--font-mono)",
             }}
           >
-            <span>Verde: corte atual</span>
-            <span style={{ color: "#38bdf8" }}>Azul: limite c.1 ({firstBeatSec.toFixed(2)}s)</span>
+            <span>Arraste as alças verdes</span>
+            <span style={{ color: "#38bdf8" }}>Azul: c.1 orig. ({firstBeatSec.toFixed(2)}s)</span>
           </div>
         </div>
       ) : (
@@ -217,11 +304,11 @@ export const TrimPanel: React.FC<TrimPanelProps> = ({
 
       <div className="field-grid">
         <div className="field">
-          <label>Início (s · máx c.1)</label>
+          <label>Início (s · livre)</label>
           <NumericInput
             className="input input-mono"
             min={0}
-            max={Number(firstBeatSec.toFixed(2))}
+            max={Number(Math.max(0, sourceDurSec - 1.0).toFixed(2))}
             step={0.05}
             decimals={2}
             value={Number((effStartSample / sr).toFixed(2))}
@@ -230,7 +317,7 @@ export const TrimPanel: React.FC<TrimPanelProps> = ({
                 ...trimSettings,
                 enabled: true,
                 mode: "manual",
-                start_sample: Math.round(sec * sr),
+                start_sample: Math.max(0, Math.min(effEndSample - minSpanSamples, Math.round(sec * sr))),
                 end_sample: effEndSample,
               })
             }
@@ -240,7 +327,7 @@ export const TrimPanel: React.FC<TrimPanelProps> = ({
           <label>Fim (s · orig {sourceDurSec.toFixed(1)}s)</label>
           <NumericInput
             className="input input-mono"
-            min={Number(Math.min(sourceDurSec, (effStartSample / sr) + 0.5).toFixed(2))}
+            min={Number(Math.min(sourceDurSec, (effStartSample / sr) + 1.0).toFixed(2))}
             max={Number(sourceDurSec.toFixed(2))}
             step={0.1}
             decimals={2}
@@ -251,7 +338,7 @@ export const TrimPanel: React.FC<TrimPanelProps> = ({
                 enabled: true,
                 mode: "manual",
                 start_sample: effStartSample,
-                end_sample: Math.round(sec * sr),
+                end_sample: Math.min(sourceSamples, Math.max(effStartSample + minSpanSamples, Math.round(sec * sr))),
               })
             }
           />

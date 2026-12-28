@@ -991,6 +991,148 @@ def project_orig_to_quant_samples(
     return max(0, int(round(last_q + extra_o * final_ratio)))
 
 
+def resolve_head_trim_bar_anchor(
+    eff_trim_start: int,
+    origin_sample: int,
+    analysis: TempoAnalysisResult,
+    sr: int,
+    bypass: bool,
+    final_ratio: float = 1.0,
+) -> Tuple[int, int, int]:
+    """
+    Resolve (trimmed_leading_bars, active_bar_quant_start_samples, cut_quant_rel_samples).
+    When eff_trim_start <= origin_sample, returns (0, 0, 0).
+    When eff_trim_start > origin_sample, anchors active playback on the first surviving
+    bar boundary >= cut point so Click stays 100% phase-locked to the band.
+    """
+    if int(eff_trim_start) <= int(origin_sample) or not analysis.bar_start_times_quant:
+        return 0, 0, 0
+    cut_q = project_orig_to_quant_samples(
+        orig_sample=int(eff_trim_start),
+        origin_sample=int(origin_sample),
+        timemap_pairs=analysis.timemap_pairs,
+        bypass=bypass,
+        final_ratio=final_ratio,
+    )
+    bar_rel_samples = [
+        max(0, int(round((float(t) - float(analysis.count_in_duration_sec)) * sr)))
+        for t in analysis.bar_start_times_quant
+    ]
+    tol = int(0.002 * sr)
+    for b_idx, bar_s in enumerate(bar_rel_samples):
+        if bar_s >= cut_q - tol:
+            return b_idx, int(bar_s), int(cut_q)
+    last_idx = max(0, len(bar_rel_samples) - 1)
+    return last_idx, int(bar_rel_samples[last_idx]), int(cut_q)
+
+
+def build_shifted_regions_for_trim(
+    regions: List[TempoRegion],
+    trimmed_leading_bars: int,
+    active_bar_quant_start_sec: float,
+    lead_in_sec: float,
+) -> List[TempoRegion]:
+    """Build shifted active TempoRegions view for Click/Regência synthesis without mutating originals."""
+    if trimmed_leading_bars <= 0:
+        return regions
+    first_active_bar = 1 + int(trimmed_leading_bars)
+    out: List[TempoRegion] = []
+    for r in regions:
+        if r.end_bar <= first_active_bar:
+            continue
+        new_start_bar = max(1, r.start_bar - trimmed_leading_bars)
+        new_end_bar = max(new_start_bar + 1, r.end_bar - trimmed_leading_bars)
+        new_start_t = round(max(lead_in_sec, r.start_time_quant - active_bar_quant_start_sec), 4)
+        new_end_t = round(max(new_start_t + 0.01, r.end_time_quant - active_bar_quant_start_sec), 4)
+        out.append(
+            r.model_copy(
+                update={
+                    "start_bar": new_start_bar,
+                    "end_bar": new_end_bar,
+                    "start_time_quant": new_start_t,
+                    "end_time_quant": new_end_t,
+                }
+            )
+        )
+    return out
+
+
+def build_orig_to_quant_anchors(
+    origin_sample: int,
+    source_num_samples: int,
+    timemap_pairs: List[Tuple[int, int]],
+    bypass: bool,
+    final_ratio: float,
+    lead_in_sec: float,
+    active_bar_quant_start_sec: float,
+    sr: int,
+) -> List[Tuple[int, float]]:
+    """
+    Build monotonic (orig_sample, active_timeline_sec) anchors for exact bidirectional
+    trim coordinate projection between TrimPanel (source samples) and TimelineWorkspace (quant sec).
+    """
+    sr_f = float(max(1, sr))
+    total_src = max(1, int(source_num_samples))
+    orig_s = max(0, min(total_src, int(origin_sample)))
+
+    def _body_to_sec(body_q_samples: float) -> float:
+        return round(lead_in_sec + (body_q_samples / sr_f) - active_bar_quant_start_sec, 5)
+
+    anchors: List[Tuple[int, float]] = []
+    if orig_s > 0:
+        anchors.append((0, _body_to_sec(-orig_s)))
+    anchors.append((orig_s, _body_to_sec(0.0)))
+
+    if not bypass and len(timemap_pairs) >= 2:
+        for o_off, q_off in timemap_pairs[1:]:
+            s = min(total_src, orig_s + int(o_off))
+            if s <= anchors[-1][0]:
+                continue
+            anchors.append((s, _body_to_sec(float(q_off))))
+
+    if anchors[-1][0] < total_src:
+        tail_q = project_orig_to_quant_samples(
+            orig_sample=total_src,
+            origin_sample=orig_s,
+            timemap_pairs=timemap_pairs,
+            bypass=bypass,
+            final_ratio=final_ratio,
+        )
+        anchors.append((total_src, _body_to_sec(float(tail_q))))
+    return anchors
+
+
+def project_orig_to_quant_sec(orig_sample: int, anchors: List[Tuple[int, float]]) -> float:
+    if not anchors:
+        return 0.0
+    s = float(orig_sample)
+    if s <= anchors[0][0]:
+        if len(anchors) >= 2 and anchors[1][0] > anchors[0][0]:
+            slope = (anchors[1][1] - anchors[0][1]) / float(anchors[1][0] - anchors[0][0])
+            return anchors[0][1] + (s - anchors[0][0]) * slope
+        return anchors[0][1]
+    for (s0, t0), (s1, t1) in zip(anchors[:-1], anchors[1:]):
+        if s <= s1:
+            span = max(1.0, float(s1 - s0))
+            return t0 + ((s - s0) / span) * (t1 - t0)
+    (s0, t0), (s1, t1) = anchors[-2], anchors[-1] if len(anchors) >= 2 else (anchors[0], anchors[0])
+    span = max(1.0, float(s1 - s0))
+    return t1 + ((s - s1) / span) * (t1 - t0)
+
+
+def project_quant_to_orig_sample(quant_sec: float, anchors: List[Tuple[int, float]]) -> int:
+    if not anchors:
+        return 0
+    t = float(quant_sec)
+    if t <= anchors[0][1]:
+        return int(anchors[0][0])
+    for (s0, t0), (s1, t1) in zip(anchors[:-1], anchors[1:]):
+        if t <= t1:
+            span = max(1e-6, t1 - t0)
+            return int(round(s0 + ((t - t0) / span) * (s1 - s0)))
+    return int(anchors[-1][0])
+
+
 def quantize_stems(
     stems: Dict[str, np.ndarray],
     analysis: TempoAnalysisResult,
@@ -1003,13 +1145,14 @@ def quantize_stems(
     total_target_samples: Optional[int] = None,
     tail_fade_out_ms: int = 0,
     source_num_samples: Optional[int] = None,
+    warped_cache: Optional[Dict[str, np.ndarray]] = None,
 ):
     """
     Quantize every stem identically using the exact same sample-level timemap (or skip RubberBand
     entirely via zero-warp identity bypass when steady drift <= 4 ms), then prepend exact lead-in
-    silence, splice pre-Bar-1 pickup clamped to trim_start_sample (preventing trimmed head noise
-    from leaking into count-in), slice/pad to one authoritative integer total_target_samples, and
-    apply identical raised-cosine fades across all musical stems when trimmed.
+    silence, support phase-locked free head trim past Bar 1 (splicing any sub-bar pickup with a
+    15ms fade-in inside the lead-in), slice/pad to total_target_samples, and apply raised-cosine
+    tail fades identically across all musical stems.
     """
     eff_lead_in_samples = (
         int(lead_in_samples)
@@ -1017,7 +1160,7 @@ def quantize_stems(
         else int(round(analysis.count_in_duration_sec * sr))
     )
     origin_sample = max(0, int(round(analysis.first_beat_orig_sec * sr)))
-    eff_trim_start = max(0, min(origin_sample, int(trim_start_sample)))
+    eff_trim_start = max(0, int(trim_start_sample))
 
     bypass, max_drift_ms = should_bypass_quantization(analysis, sr=sr, max_drift_ms=4.0)
     if bypass:
@@ -1033,6 +1176,15 @@ def quantize_stems(
         if last_reg.target_bpm > 0 and last_reg.original_bpm > 0:
             final_ratio = float(last_reg.original_bpm) / float(last_reg.target_bpm)
 
+    trimmed_leading_bars, active_bar_q_start_samples, cut_q_rel_samples = resolve_head_trim_bar_anchor(
+        eff_trim_start=eff_trim_start,
+        origin_sample=origin_sample,
+        analysis=analysis,
+        sr=sr,
+        bypass=bypass,
+        final_ratio=final_ratio,
+    )
+
     if total_target_samples is not None:
         eff_total_samples = max(1, int(total_target_samples))
     elif trim_end_sample is not None:
@@ -1043,9 +1195,9 @@ def quantize_stems(
             bypass=bypass,
             final_ratio=final_ratio,
         )
-        eff_total_samples = max(1, eff_lead_in_samples + tail_quant)
+        eff_total_samples = max(1, eff_lead_in_samples + max(0, tail_quant - active_bar_q_start_samples))
     else:
-        eff_total_samples = max(1, int(round(analysis.total_duration_quant * sr)))
+        eff_total_samples = max(1, int(round(analysis.total_duration_quant * sr)) - active_bar_q_start_samples)
 
     is_head_trimmed = eff_trim_start > 0
     is_tail_trimmed = (
@@ -1053,7 +1205,7 @@ def quantize_stems(
         and source_num_samples is not None
         and int(trim_end_sample) < int(source_num_samples)
     )
-    head_fade_samples = int(round(0.010 * sr)) if is_head_trimmed else int(round(0.010 * sr))
+    head_fade_samples = int(round(0.015 * sr))
     tail_fade_samples = int(round((max(0, int(tail_fade_out_ms)) / 1000.0) * sr)) if is_tail_trimmed else 0
 
     quantized: Dict[str, np.ndarray] = {}
@@ -1069,7 +1221,9 @@ def quantize_stems(
         stem = stems[key]
         use_origin = 0 < origin_sample < stem.shape[1] - 1024
         body = stem[:, origin_sample:] if use_origin else stem
-        if bypass:
+        if warped_cache is not None and key in warped_cache:
+            warped = warped_cache[key]
+        elif bypass:
             warped = body
         else:
             warped = _warp_audio_rubberband(
@@ -1078,21 +1232,38 @@ def quantize_stems(
                 timemap_pairs=analysis.timemap_pairs,
                 is_percussive=(key == "drums"),
             )
-        aligned = prepend_silence(warped, eff_lead_in_samples)
-        if use_origin and eff_lead_in_samples > 0:
-            available_pickup = max(0, origin_sample - eff_trim_start)
-            pickup_len = min(available_pickup, eff_lead_in_samples)
+            if warped_cache is not None:
+                warped_cache[key] = warped
+
+        if trimmed_leading_bars > 0 and active_bar_q_start_samples < warped.shape[1]:
+            active_body = warped[:, active_bar_q_start_samples:]
+            aligned = prepend_silence(active_body, eff_lead_in_samples)
+            sub_bar_len = max(0, active_bar_q_start_samples - cut_q_rel_samples)
+            max_pickup = max(0, eff_lead_in_samples - int(0.15 * sr))
+            pickup_len = min(sub_bar_len, max_pickup, active_bar_q_start_samples)
             if pickup_len > 0:
-                pickup = stem[:, origin_sample - pickup_len : origin_sample].copy()
+                pickup = warped[:, active_bar_q_start_samples - pickup_len : active_bar_q_start_samples].copy()
                 fade = min(head_fade_samples, pickup.shape[1] // 2)
                 if fade > 2:
                     pickup = apply_fade_in(pickup, fade)
                 aligned[:, eff_lead_in_samples - pickup_len : eff_lead_in_samples] = pickup
-        elif is_head_trimmed and head_fade_samples > 2:
-            # No pickup splice; fade-in at Bar 1 boundary when head was trimmed right up to origin_sample
-            body_part = aligned[:, eff_lead_in_samples:]
-            if body_part.shape[1] > head_fade_samples:
-                aligned[:, eff_lead_in_samples:] = apply_fade_in(body_part, head_fade_samples)
+            elif head_fade_samples > 2 and aligned.shape[1] > eff_lead_in_samples + head_fade_samples:
+                aligned[:, eff_lead_in_samples:] = apply_fade_in(aligned[:, eff_lead_in_samples:], head_fade_samples)
+        else:
+            aligned = prepend_silence(warped, eff_lead_in_samples)
+            if use_origin and eff_lead_in_samples > 0:
+                available_pickup = max(0, origin_sample - min(origin_sample, eff_trim_start))
+                pickup_len = min(available_pickup, eff_lead_in_samples)
+                if pickup_len > 0:
+                    pickup = stem[:, origin_sample - pickup_len : origin_sample].copy()
+                    fade = min(head_fade_samples, pickup.shape[1] // 2)
+                    if fade > 2:
+                        pickup = apply_fade_in(pickup, fade)
+                    aligned[:, eff_lead_in_samples - pickup_len : eff_lead_in_samples] = pickup
+            elif is_head_trimmed and head_fade_samples > 2:
+                body_part = aligned[:, eff_lead_in_samples:]
+                if body_part.shape[1] > head_fade_samples:
+                    aligned[:, eff_lead_in_samples:] = apply_fade_in(body_part, head_fade_samples)
 
         out = pad_or_trim(aligned, eff_total_samples)
         if tail_fade_samples > 2:

@@ -2,9 +2,14 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Activity, GripVertical, Headphones, Layers, Mic, Redo2, Undo2, ZoomIn, ZoomOut } from "lucide-react";
 import type { MultitrackAudioEngine } from "../audio/MultitrackAudioEngine";
 import type { RegenciaSaveStatus } from "../hooks/useRegenciaAutoSave";
-import type { AppMode, CueEvent, ProjectMap, TempoRegion, TrackMixState } from "../types";
+import type { AppMode, CueEvent, ProjectMap, TempoRegion, TrackMixState, TrimSettings } from "../types";
 import { TrackHeader } from "./TrackHeader";
 import { quantTimeToSnappedBarBeat } from "../utils/timelineGrid";
+import {
+  buildFallbackAnchors,
+  origSampleToQuantSec,
+  quantSecToOrigSample,
+} from "../utils/trimCoords";
 
 interface TimelineWorkspaceProps {
   mode: AppMode;
@@ -39,6 +44,14 @@ interface TimelineWorkspaceProps {
   regionsDirty?: boolean;
   onApplyRegions?: () => void;
   onDiscardRegions?: () => void;
+  trimSettings?: TrimSettings;
+  trimDirty?: boolean;
+  isSavingTrim?: boolean;
+  onChangeTrim?: (next: TrimSettings) => void;
+  onTrimGestureStart?: (key: string) => void;
+  onTrimGestureEnd?: (key: string, label: string) => void;
+  onApplyTrim?: () => void;
+  onDiscardTrim?: () => void;
   canUndo?: boolean;
   canRedo?: boolean;
   undoLabel?: string | null;
@@ -123,6 +136,14 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
   regionsDirty = false,
   onApplyRegions,
   onDiscardRegions,
+  trimSettings,
+  trimDirty = false,
+  isSavingTrim = false,
+  onChangeTrim,
+  onTrimGestureStart,
+  onTrimGestureEnd,
+  onApplyTrim,
+  onDiscardTrim,
   canUndo = false,
   canRedo = false,
   undoLabel = null,
@@ -136,9 +157,132 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
   const headersRef = useRef<HTMLDivElement | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const [drag, setDrag] = useState<DragState | null>(null);
+  const [trimDrag, setTrimDrag] = useState<{ side: "start" | "end"; pointerId: number; origBefore: TrimSettings } | null>(null);
 
-  const totalWidth = Math.max(920, Math.ceil(project.total_duration_sec * zoomPps) + 40);
+  const sr = project.sample_rate || 44100;
+  const sourceSamples = useMemo(() => {
+    if (project.source_num_samples && project.source_num_samples > 0) return project.source_num_samples;
+    return Math.max(sr, Math.round(project.total_duration_sec * sr));
+  }, [project.source_num_samples, project.total_duration_sec, sr]);
+  const minSpanSamples = Math.min(Math.max(1, sourceSamples - 1), sr);
+  const anchors = useMemo(() => {
+    if (project.orig_to_quant_anchors && project.orig_to_quant_anchors.length >= 2) {
+      return project.orig_to_quant_anchors;
+    }
+    return buildFallbackAnchors(sourceSamples, project.total_duration_sec, project.count_in_duration_sec, sr);
+  }, [project.orig_to_quant_anchors, sourceSamples, project.total_duration_sec, project.count_in_duration_sec, sr]);
+
+  const activeWidth = Math.max(920, Math.ceil(project.total_duration_sec * zoomPps) + 40);
+  const headOverhangSec = !isShow ? Math.max(0, project.head_overhang_sec ?? 0) : 0;
+  const tailOverhangSec = !isShow ? Math.max(0, project.tail_overhang_sec ?? 0) : 0;
+  const headOverhangPx = Math.round(headOverhangSec * zoomPps);
+  const tailOverhangPx = Math.round(tailOverhangSec * zoomPps);
+  const totalWidth = headOverhangPx + activeWidth + tailOverhangPx;
   const px = (sec: number) => sec * zoomPps;
+
+  // Auto-scroll to active start when opening a song with head overhang
+  const lastAutoScrollKeyRef = useRef("");
+  useEffect(() => {
+    if (!scrollRef.current || isShow) return;
+    const key = `${project.project_id}|${Math.round(headOverhangSec * 10)}`;
+    if (key !== lastAutoScrollKeyRef.current) {
+      lastAutoScrollKeyRef.current = key;
+      scrollRef.current.scrollLeft = headOverhangPx;
+    }
+  }, [project.project_id, headOverhangSec, headOverhangPx, isShow]);
+
+  const canDragTrim = !isShow && !regionsDirty && Boolean(trimSettings && onChangeTrim);
+  const effTrimStartSample = useMemo(() => {
+    if (!trimSettings || !trimSettings.enabled) return 0;
+    if (trimSettings.mode === "auto") {
+      return project.trim_analysis?.auto_start_sample ?? trimSettings.start_sample;
+    }
+    return Math.max(0, Math.min(sourceSamples - minSpanSamples, trimSettings.start_sample));
+  }, [trimSettings, project.trim_analysis, sourceSamples, minSpanSamples]);
+
+  const effTrimEndSample = useMemo(() => {
+    if (!trimSettings || !trimSettings.enabled) return sourceSamples;
+    if (trimSettings.mode === "auto") {
+      return project.trim_analysis?.auto_end_sample ?? sourceSamples;
+    }
+    return Math.min(sourceSamples, Math.max(effTrimStartSample + minSpanSamples, trimSettings.end_sample ?? sourceSamples));
+  }, [trimSettings, project.trim_analysis, sourceSamples, effTrimStartSample, minSpanSamples]);
+
+  const draftStartQuantSec = origSampleToQuantSec(effTrimStartSample, anchors);
+  const draftEndQuantSec = origSampleToQuantSec(effTrimEndSample, anchors);
+  const draftStartCanvasX = Math.max(0, Math.min(totalWidth, headOverhangPx + draftStartQuantSec * zoomPps));
+  const draftEndCanvasX = Math.max(draftStartCanvasX + 6, Math.min(totalWidth, headOverhangPx + draftEndQuantSec * zoomPps));
+
+  const formatSecShort = (sec: number) => {
+    const s = Math.max(0, sec);
+    const m = Math.floor(s / 60);
+    const rem = (s % 60).toFixed(2).padStart(5, "0");
+    return `${String(m).padStart(2, "0")}:${rem}`;
+  };
+
+  const handleTrimHandleDown = (e: React.PointerEvent<HTMLDivElement>, side: "start" | "end") => {
+    if (!canDragTrim || !trimSettings || e.button !== 0) return;
+    e.stopPropagation();
+    e.preventDefault();
+    e.currentTarget.setPointerCapture(e.pointerId);
+    onTrimGestureStart?.(`trim:${side}`);
+    setTrimDrag({ side, pointerId: e.pointerId, origBefore: trimSettings });
+  };
+
+  const handleTrimHandleMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!trimDrag || e.pointerId !== trimDrag.pointerId || !scrollRef.current || !trimSettings || !onChangeTrim) return;
+    e.stopPropagation();
+    const sc = scrollRef.current;
+    const rect = sc.getBoundingClientRect();
+    const canvasX = e.clientX - rect.left + sc.scrollLeft;
+    const quantSec = (canvasX - headOverhangPx) / zoomPps;
+    const nextSample = quantSecToOrigSample(quantSec, anchors);
+    if (trimDrag.side === "start") {
+      const clampedStart = Math.max(0, Math.min(effTrimEndSample - minSpanSamples, nextSample));
+      onChangeTrim({
+        ...trimSettings,
+        enabled: true,
+        mode: "manual",
+        start_sample: clampedStart,
+        end_sample: effTrimEndSample,
+      });
+    } else {
+      const clampedEnd = Math.min(sourceSamples, Math.max(effTrimStartSample + minSpanSamples, nextSample));
+      onChangeTrim({
+        ...trimSettings,
+        enabled: true,
+        mode: "manual",
+        start_sample: effTrimStartSample,
+        end_sample: clampedEnd,
+      });
+    }
+  };
+
+  const handleTrimHandleUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!trimDrag || e.pointerId !== trimDrag.pointerId) return;
+    e.stopPropagation();
+    try {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    } catch {
+      // ignore
+    }
+    const label = trimDrag.side === "start" ? "Ajustar início do corte" : "Ajustar fim do corte";
+    onTrimGestureEnd?.(`trim:${trimDrag.side}`, label);
+    setTrimDrag(null);
+  };
+
+  // Escape cancels active trim drag cleanly
+  useEffect(() => {
+    if (!trimDrag) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        onChangeTrim?.(trimDrag.origBefore);
+        setTrimDrag(null);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [trimDrag, onChangeTrim]);
 
   // Auto-follow playhead horizontally during playback (essential on stage in Show Mode)
   useEffect(() => {
@@ -238,7 +382,7 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
     e.stopPropagation();
     if (!canDragCues || e.button !== 0 || !scrollRef.current) return;
     const sc = scrollRef.current;
-    const canvasX = e.clientX - sc.getBoundingClientRect().left + sc.scrollLeft;
+    const canvasX = e.clientX - sc.getBoundingClientRect().left + sc.scrollLeft - headOverhangPx;
     e.currentTarget.setPointerCapture(e.pointerId);
     setDrag({
       cueId: cue.id,
@@ -267,7 +411,7 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
     if (!drag.moved && dx < 5) return;
 
     const rect = sc.getBoundingClientRect();
-    const canvasX = e.clientX - rect.left + sc.scrollLeft - drag.grabOffsetPx;
+    const canvasX = e.clientX - rect.left + sc.scrollLeft - headOverhangPx - drag.grabOffsetPx;
     const snapped = quantTimeToSnappedBarBeat(
       canvasX / zoomPps,
       project.regions,
@@ -277,7 +421,7 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
     const drawX = snapped.time_quant * zoomPps;
     const rowTop = drag.frozenRow === 0 ? 4 : drag.frozenRow === 1 ? 27 : 50;
     const cuesRowTop = rect.top + 130 - sc.scrollTop; // 30 ruler + 46 regions + 54 bpm
-    const hudLeft = Math.max(rect.left + 104, Math.min(rect.right - 104, rect.left + drawX - sc.scrollLeft));
+    const hudLeft = Math.max(rect.left + 104, Math.min(rect.right - 104, rect.left + headOverhangPx + drawX - sc.scrollLeft));
     const hudBelow = drag.frozenRow === 0 || cuesRowTop + rowTop - 8 < rect.top + 28;
     const hudTop = hudBelow ? cuesRowTop + rowTop + 24 : cuesRowTop + rowTop - 6;
 
@@ -393,6 +537,33 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
           )}
           {isLoadingAudio && (
             <span className="status-pill warn">Preparando áudio...</span>
+          )}
+          {!isShow && trimDirty && (
+            <div className="regions-lock-inline">
+              <span className="status-pill warn">Corte alterado</span>
+              {onApplyTrim && (
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  style={{ padding: "2px 8px", fontSize: 10.5 }}
+                  disabled={isSavingTrim}
+                  onClick={onApplyTrim}
+                >
+                  {isSavingTrim ? "Aplicando..." : "Aplicar corte"}
+                </button>
+              )}
+              {onDiscardTrim && (
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  style={{ padding: "2px 8px", fontSize: 10.5 }}
+                  disabled={isSavingTrim}
+                  onClick={onDiscardTrim}
+                >
+                  Cancelar
+                </button>
+              )}
+            </div>
           )}
           {!isShow && regenciaSaveStatus === "saving" && (
             <span className="status-pill warn">Salvando regência...</span>
@@ -538,11 +709,66 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
 
         <div className="timeline-scroll" ref={scrollRef} onScroll={handleTimelineScroll}>
           <div className="timeline-canvas-inner" style={{ width: totalWidth, height: totalCanvasHeight }}>
+            {/* Non-destructive dimmed head overhang & preview trim curtain */}
+            {draftStartCanvasX > 1 && (
+              <div
+                className="trim-curtain head"
+                style={{ left: 0, width: draftStartCanvasX, height: totalCanvasHeight }}
+              />
+            )}
+            {draftEndCanvasX < totalWidth - 1 && (
+              <div
+                className="trim-curtain tail"
+                style={{ left: draftEndCanvasX, width: Math.max(0, totalWidth - draftEndCanvasX), height: totalCanvasHeight }}
+              />
+            )}
+
+            {/* Draggable Start / End Trim Handles (hidden in Show Mode) */}
+            {canDragTrim && (
+              <>
+                <div
+                  className={`timeline-trim-handle start ${trimDrag?.side === "start" ? "dragging" : ""}`}
+                  style={{ left: draftStartCanvasX, height: totalCanvasHeight }}
+                  onPointerDown={(e) => handleTrimHandleDown(e, "start")}
+                  onPointerMove={handleTrimHandleMove}
+                  onPointerUp={handleTrimHandleUp}
+                  onPointerCancel={handleTrimHandleUp}
+                  onClick={(e) => e.stopPropagation()}
+                  title={`Arrastar início do corte (${formatSecShort(effTrimStartSample / sr)})`}
+                  role="slider"
+                  aria-label="Início do corte"
+                >
+                  <div className="trim-handle-grip">INÍCIO</div>
+                  {trimDrag?.side === "start" && (
+                    <div className="trim-handle-hud">Início: {formatSecShort(effTrimStartSample / sr)}</div>
+                  )}
+                </div>
+                <div
+                  className={`timeline-trim-handle end ${trimDrag?.side === "end" ? "dragging" : ""}`}
+                  style={{ left: draftEndCanvasX, height: totalCanvasHeight }}
+                  onPointerDown={(e) => handleTrimHandleDown(e, "end")}
+                  onPointerMove={handleTrimHandleMove}
+                  onPointerUp={handleTrimHandleUp}
+                  onPointerCancel={handleTrimHandleUp}
+                  onClick={(e) => e.stopPropagation()}
+                  title={`Arrastar fim do corte (${formatSecShort(effTrimEndSample / sr)})`}
+                  role="slider"
+                  aria-label="Fim do corte"
+                >
+                  <div className="trim-handle-grip">FIM</div>
+                  {trimDrag?.side === "end" && (
+                    <div className="trim-handle-hud">Fim: {formatSecShort(effTrimEndSample / sr)}</div>
+                  )}
+                </div>
+              </>
+            )}
+
+            <div style={{ position: "relative", marginLeft: headOverhangPx, width: activeWidth, height: totalCanvasHeight }}>
             {project.count_in_duration_sec > 0 && (
               <div className="count-in-shade" style={{ width: px(project.count_in_duration_sec) }} />
             )}
 
-            <svg className="timeline-grid-svg" width={totalWidth} height={totalCanvasHeight}>
+            <svg className="timeline-grid-svg" width={activeWidth} height={totalCanvasHeight}>
               {preRollBarTimes.map((bt, idx) => (
                 <line
                   key={`prebar-${idx}`}
@@ -710,7 +936,7 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
             </div>
 
             <div className={`lane-row bpm-row ${seekLocked ? "seek-locked" : ""}`} onClick={handleClickSeek}>
-              <svg width={totalWidth} height={54} style={{ display: "block" }}>
+              <svg width={activeWidth} height={54} style={{ display: "block" }}>
                 <path
                   d={bpmPlot.rawPath}
                   fill="none"
@@ -819,6 +1045,7 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
 
             <div className="playhead-line" style={{ transform: `translateX(${px(currentTime)}px)` }}>
               <div className="playhead-cap" />
+            </div>
             </div>
           </div>
         </div>

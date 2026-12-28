@@ -175,7 +175,11 @@ function estimateBufferBytes(buf: AudioBuffer): number {
 export class MultitrackAudioEngine {
   private ctx: AudioContext | null = null;
   private masterGain: GainNode | null = null;
+  private previewFadeGain: GainNode | null = null;
   private masterSafetyLimiter: DynamicsCompressorNode | null = null;
+  private previewStartSec: number | null = null;
+  private previewEndSec: number | null = null;
+  private previewTailFadeSec = 0;
   private silentSinkGain: GainNode | null = null;
   private masterMeterTap: MeterTap | null = null;
   private meterWorkletReady = false;
@@ -247,6 +251,11 @@ export class MultitrackAudioEngine {
       this.masterGain = this.ctx.createGain();
       this.masterGain.gain.value = this.masterVolume;
 
+      const previewGain = this.ctx.createGain();
+      previewGain.gain.value = 1.0;
+      this.masterGain.connect(previewGain);
+      this.previewFadeGain = previewGain;
+
       if (typeof this.ctx.createDynamicsCompressor === "function") {
         const limiter = this.ctx.createDynamicsCompressor();
         limiter.threshold.value = -0.5;
@@ -254,11 +263,11 @@ export class MultitrackAudioEngine {
         limiter.ratio.value = 20;
         limiter.attack.value = 0.001;
         limiter.release.value = 0.05;
-        this.masterGain.connect(limiter);
+        previewGain.connect(limiter);
         limiter.connect(this.ctx.destination);
         this.masterSafetyLimiter = limiter;
       } else {
-        this.masterGain.connect(this.ctx.destination);
+        previewGain.connect(this.ctx.destination);
       }
 
       this.silentSinkGain = this.ctx.createGain();
@@ -1131,6 +1140,19 @@ export class MultitrackAudioEngine {
     this.loopEndSec = Math.max(this.loopStartSec + 0.5, endSec);
   }
 
+  setPreviewTrimWindow(
+    startSec: number | null,
+    endSec: number | null,
+    tailFadeOutMs = 0
+  ): void {
+    this.previewStartSec = startSec !== null && Number.isFinite(startSec) ? Math.max(0, startSec) : null;
+    this.previewEndSec = endSec !== null && Number.isFinite(endSec) ? Math.max(0, endSec) : null;
+    this.previewTailFadeSec = Math.max(0, tailFadeOutMs) / 1000;
+    if (this.previewStartSec === null && this.previewEndSec === null && this.previewFadeGain && this.ctx) {
+      setParamSmooth(this.previewFadeGain.gain, 1.0, this.ctx, 0.01);
+    }
+  }
+
   private applyAllMixStates(): void {
     const ctx = this.ctx;
     if (!ctx) return;
@@ -1233,6 +1255,9 @@ export class MultitrackAudioEngine {
     this.isPlaying = false;
     this.currentTimeSec = 0;
     this.startOffsetSec = 0;
+    if (this.previewFadeGain && this.ctx) {
+      setParamSmooth(this.previewFadeGain.gain, 1.0, this.ctx, 0.01);
+    }
     this.stopLoopTicker();
     this.onTimeUpdate?.(0, false);
   }
@@ -1286,6 +1311,26 @@ export class MultitrackAudioEngine {
     const tick = () => {
       if (!this.isPlaying) return;
       const t = this.getCurrentTime();
+      if (this.previewEndSec !== null) {
+        if (t >= this.previewEndSec) {
+          if (this.loopEnabled) {
+            void this.play(this.previewStartSec ?? 0);
+            return;
+          }
+          this.stop();
+          this.onPlaybackEnded?.();
+          return;
+        }
+        if (this.previewFadeGain && this.ctx) {
+          const fadeStart = this.previewEndSec - this.previewTailFadeSec;
+          if (this.previewTailFadeSec > 0.01 && t >= fadeStart) {
+            const frac = Math.max(0, Math.min(1, (this.previewEndSec - t) / this.previewTailFadeSec));
+            this.previewFadeGain.gain.value = Math.cos((1 - frac) * 0.5 * Math.PI);
+          } else {
+            this.previewFadeGain.gain.value = 1.0;
+          }
+        }
+      }
       if (this.loopEnabled && this.loopEndSec > this.loopStartSec && t >= this.loopEndSec) {
         void this.play(this.loopStartSec);
         return;

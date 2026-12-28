@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from enum import Enum
-from typing import Any, Dict, List, Literal, Optional
+from typing import Any, Dict, List, Literal, Optional, Tuple
 from pydantic import BaseModel, Field
 
 from .stems_catalog import ALL_TRACK_IDS
@@ -42,6 +42,8 @@ class ProcessingTelemetry(BaseModel):
     total_num_samples: int = 0
     stage_timings_sec: Dict[str, float] = Field(default_factory=dict)
     warnings: List[str] = Field(default_factory=list)
+    trimmed_head_past_bar1: bool = False
+    shifted_bars: int = 0
 
 
 class TrimSettings(BaseModel):
@@ -211,6 +213,10 @@ class ProjectMap(BaseModel):
     beat_times_quant: List[float] = Field(default_factory=list)
     bar_start_times_quant: List[float] = Field(default_factory=list)
     regencia_wav_dirty: bool = False
+    trimmed_leading_bars: int = 0
+    head_overhang_sec: float = 0.0
+    tail_overhang_sec: float = 0.0
+    orig_to_quant_anchors: List[Tuple[int, float]] = Field(default_factory=list)
 
 
 def migrate_project_map(raw: Dict[str, Any]) -> Dict[str, Any]:
@@ -259,6 +265,10 @@ def migrate_project_map(raw: Dict[str, Any]) -> Dict[str, Any]:
         data.setdefault("click_stop_sample", None)
 
     data.setdefault("regencia_wav_dirty", False)
+    data.setdefault("trimmed_leading_bars", 0)
+    data.setdefault("head_overhang_sec", 0.0)
+    data.setdefault("tail_overhang_sec", 0.0)
+    data.setdefault("orig_to_quant_anchors", [])
 
     raw_tracks = data.get("tracks")
     if isinstance(raw_tracks, list):

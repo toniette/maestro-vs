@@ -654,15 +654,28 @@ def api_update_click(project_id: str, click_settings: ClickSettings):
             raise HTTPException(status_code=500, detail=str(exc))
 
 
+class UpdateTrimPayload(BaseModel):
+    trim: TrimSettings
+    click: Optional[ClickSettings] = None
+
+
 @app.put("/api/projects/{project_id}/trim", response_model=ProjectMap)
-def api_update_trim(project_id: str, trim_settings: TrimSettings):
+def api_update_trim(project_id: str, payload: dict = Body(...)):
     _ensure_project_not_busy(project_id)
+    if "trim" in payload and isinstance(payload["trim"], dict):
+        parsed = UpdateTrimPayload.model_validate(payload)
+        trim_settings = parsed.trim
+        click_settings = parsed.click
+    else:
+        trim_settings = TrimSettings.model_validate(payload)
+        click_settings = None
     with _get_project_lock(project_id):
         _ensure_project_not_busy(project_id)
         try:
             return rerender_trim_and_lead_in(
                 project_id=project_id,
                 trim_settings=trim_settings,
+                click_settings=click_settings,
                 base_dir=PROJECTS_BASE_DIR,
             )
         except FileNotFoundError:

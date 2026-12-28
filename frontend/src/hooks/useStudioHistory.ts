@@ -122,6 +122,22 @@ export function useStudioHistory(activeProjectId: string | null) {
         400
       );
     },
+    beginTrimGesture: (key: string, before: TrimSettings) => {
+      stack.beginGesture(key, {
+        domain: "trim",
+        trim: cloneStudioValue(before),
+      });
+    },
+    commitTrimGesture: (key: string, label: string, after: TrimSettings) => {
+      return stack.commitGesture(
+        key,
+        {
+          domain: "trim",
+          trim: cloneStudioValue(after),
+        },
+        label
+      );
+    },
     pushMix: (
       label: string,
       before: { mixStates: Record<string, TrackMixState>; masterVolume: number },

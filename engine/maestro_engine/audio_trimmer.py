@@ -18,6 +18,7 @@ TAIL_HOLD_MS = 400.0
 HEAD_PRE_PAD_MS = 150.0
 TAIL_POST_PAD_MS = 350.0
 MIN_SURVIVING_SEC = 2.0
+MIN_MANUAL_SURVIVING_SEC = 1.0
 MAX_REMOVED_RATIO = 0.90
 MIN_SNR_CONTRAST_DB = 10.0
 ANALYSIS_HPF_HZ = 45.0
@@ -230,10 +231,12 @@ def resolve_effective_trim(
     settings: TrimSettings,
     source_num_samples: int,
     first_beat_orig_sample: Optional[int] = None,
+    sr: int = 44100,
 ) -> Tuple[int, int]:
     """
     Resolve active (trim_start_sample, trim_end_sample) in immutable source sample coordinates.
-    Under OQ1 = A, manual/auto start_sample is clamped <= first_beat_orig_sample when provided.
+    - mode == "auto": start_sample stays clamped <= first_beat_orig_sample to protect Bar 1.
+    - mode == "manual": start_sample may move freely past Bar 1 (enforcing >= 1.0s surviving span).
     """
     total = max(1, int(source_num_samples))
     if not settings.enabled:
@@ -242,14 +245,17 @@ def resolve_effective_trim(
     if settings.mode == "manual":
         start = max(0, int(settings.start_sample))
         end = total if settings.end_sample is None else min(total, max(1, int(settings.end_sample)))
-    else:
-        start = int(analysis.auto_start_sample) if analysis else 0
-        end = (
-            int(analysis.auto_end_sample)
-            if (analysis and analysis.auto_end_sample is not None)
-            else total
-        )
+        min_span = min(max(1, total - 1), max(1, int(round(MIN_MANUAL_SURVIVING_SEC * max(1, int(sr))))))
+        start = max(0, min(total - min_span, start))
+        end = max(start + min_span, min(total, end))
+        return int(start), int(end)
 
+    start = int(analysis.auto_start_sample) if analysis else 0
+    end = (
+        int(analysis.auto_end_sample)
+        if (analysis and analysis.auto_end_sample is not None)
+        else total
+    )
     start = max(0, min(total - 1, start))
     if first_beat_orig_sample is not None:
         max_start = max(0, min(total - 1, int(first_beat_orig_sample)))

@@ -26,6 +26,8 @@ interface ExportInspectorProps {
   lastExport: ExportResponse | null;
   onChangeClickSettings: (s: ClickSettings) => void;
   onChangeTrimSettings: (t: TrimSettings) => void;
+  onTrimGestureStart?: (key: string) => void;
+  onTrimGestureEnd?: (key: string, label: string) => void;
   onApplyClick: () => void;
   onApplyTrim: () => void;
   onExport: (req: ExportRequest) => void;
@@ -44,6 +46,8 @@ export const ExportInspector: React.FC<ExportInspectorProps> = ({
   lastExport,
   onChangeClickSettings,
   onChangeTrimSettings,
+  onTrimGestureStart,
+  onTrimGestureEnd,
   onApplyClick,
   onApplyTrim,
   onExport,
@@ -188,8 +192,11 @@ export const ExportInspector: React.FC<ExportInspectorProps> = ({
         clickSettings={clickSettings}
         dirty={trimDirty}
         isSaving={isSavingTrim}
+        readOnly={readOnly}
         onChangeTrim={onChangeTrimSettings}
         onChangeClickSettings={onChangeClickSettings}
+        onTrimGestureStart={onTrimGestureStart}
+        onTrimGestureEnd={onTrimGestureEnd}
         onApplyTrim={onApplyTrim}
       />
 

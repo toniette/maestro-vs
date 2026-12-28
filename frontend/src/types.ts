@@ -49,6 +49,8 @@ export interface ProcessingTelemetry {
   total_num_samples?: number;
   stage_timings_sec: Record<string, number>;
   warnings: string[];
+  trimmed_head_past_bar1?: boolean;
+  shifted_bars?: number;
 }
 export type ClickPreset = "ableton_wood" | "digital_beep" | "rimshot" | "cowbell";
 export type ClickSubdivision = "1/4" | "1/8" | "1/16";
@@ -186,6 +188,11 @@ export interface ProjectMap {
   beat_times_orig: number[];
   beat_times_quant: number[];
   bar_start_times_quant: number[];
+  regencia_wav_dirty?: boolean;
+  trimmed_leading_bars?: number;
+  head_overhang_sec?: number;
+  tail_overhang_sec?: number;
+  orig_to_quant_anchors?: Array<[number, number]>;
 }
 
 export type BootStatus = "booting" | "ready" | "error";

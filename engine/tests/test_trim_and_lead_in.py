@@ -293,8 +293,15 @@ def test_non_destructive_trim_pickup_clamp_and_announcement_escalation(tmp_path:
 
     monkeypatch.setattr(pipeline, "separate_stems_with_result", _forbid_sep)
 
-    # OQ1 = A: manual start_sample past Bar 1 must clamp cleanly <= first_beat_orig_sample
+    # Auto mode stays clamped <= first_beat_orig_sample to protect Bar 1
     first_beat_sample = int(round(proj.beat_times_orig[0] * sr))
+    auto_past = TrimSettings(enabled=True, mode="auto", start_sample=first_beat_sample + sr * 2)
+    eff_auto_start, _ = resolve_effective_trim(
+        proj.trim_analysis, auto_past, proj.source_num_samples, first_beat_sample, sr=sr
+    )
+    assert eff_auto_start <= first_beat_sample
+
+    # Phase 3: Manual mode allows free head trim PAST Bar 1 (phase-locked non-destructive re-anchoring)
     manual_trim = TrimSettings(
         enabled=True,
         mode="manual",
@@ -302,8 +309,10 @@ def test_non_destructive_trim_pickup_clamp_and_announcement_escalation(tmp_path:
         end_sample=proj.source_num_samples - sr,
         tail_fade_out_ms=100,
     )
-    eff_start, _ = resolve_effective_trim(proj.trim_analysis, manual_trim, proj.source_num_samples, first_beat_sample)
-    assert eff_start == first_beat_sample
+    eff_start, _ = resolve_effective_trim(
+        proj.trim_analysis, manual_trim, proj.source_num_samples, first_beat_sample, sr=sr
+    )
+    assert eff_start == first_beat_sample + sr * 2
 
     trimmed_proj = pipeline.rerender_trim_and_lead_in(
         project_id=proj.project_id,
@@ -312,7 +321,28 @@ def test_non_destructive_trim_pickup_clamp_and_announcement_escalation(tmp_path:
     )
     assert trimmed_proj.regions[0].name == "Região Editada"
     assert any(c.id == "cue_custom" for c in trimmed_proj.cues)
-    assert trimmed_proj.processing_telemetry.head_trim_sec == pytest.approx(first_beat_sample / sr, abs=0.01)
+    assert trimmed_proj.trimmed_leading_bars >= 1
+    assert trimmed_proj.head_overhang_sec > 0.5
+    assert len(trimmed_proj.orig_to_quant_anchors) >= 2
+    assert trimmed_proj.processing_telemetry.trimmed_head_past_bar1 is True
+    assert trimmed_proj.processing_telemetry.shifted_bars == trimmed_proj.trimmed_leading_bars
+    assert trimmed_proj.processing_telemetry.head_trim_sec == pytest.approx(eff_start / sr, abs=0.01)
+
+    # Expanding start back to 0 restores all leading bars and cues non-destructively
+    restored_proj = pipeline.rerender_trim_and_lead_in(
+        project_id=proj.project_id,
+        trim_settings=TrimSettings(enabled=True, mode="manual", start_sample=0, end_sample=proj.source_num_samples, tail_fade_out_ms=100),
+        base_dir=projects_dir,
+    )
+    assert restored_proj.trimmed_leading_bars == 0
+    assert any(c.id == "cue_custom" for c in restored_proj.cues)
+
+    # Re-apply manual trim before checking announcement escalation parity
+    trimmed_proj = pipeline.rerender_trim_and_lead_in(
+        project_id=proj.project_id,
+        trim_settings=manual_trim,
+        base_dir=projects_dir,
+    )
 
     # Enable Track Name announcement on count_in_bars=1 -> escalates rerender_guides_only to 8-track rebuild
     new_reg = trimmed_proj.config.regencia.model_copy(
@@ -502,3 +532,54 @@ def test_v2_to_v3_migration_is_noop():
     assert migrated["config"]["regencia"]["announce_track_name"] is False
     assert migrated["config"]["click"]["stop_before_tail"] is False
     assert migrated["lead_in_bars"] == 2
+
+
+def test_put_trim_endpoint_accepts_wrapped_and_bare_payloads(monkeypatch):
+    from fastapi.testclient import TestClient
+    from maestro_engine import server
+
+    captured = []
+
+    def _fake_rerender(project_id, trim_settings, click_settings=None, base_dir=None):
+        captured.append((project_id, trim_settings, click_settings))
+        from maestro_engine.models import ProjectMap
+
+        return ProjectMap(
+            project_id=project_id,
+            title="Fake",
+            source_filename="s.wav",
+            created_at="2026-12-28T00:00:00Z",
+            sample_rate=44100,
+        )
+
+    monkeypatch.setattr(server, "rerender_trim_and_lead_in", _fake_rerender)
+    monkeypatch.setattr(server, "_ensure_project_not_busy", lambda _pid: None)
+
+    client = TestClient(server.app)
+
+    # 1) Unified wrapped payload { trim, click }
+    resp_wrapped = client.put(
+        "/api/projects/vs_test/trim",
+        json={
+            "trim": {"enabled": True, "mode": "manual", "start_sample": 1000, "end_sample": 50000, "tail_fade_out_ms": 80},
+            "click": {"count_in_bars": 2, "stop_before_tail": True},
+        },
+    )
+    assert resp_wrapped.status_code == 200
+    assert len(captured) == 1
+    assert captured[0][0] == "vs_test"
+    assert captured[0][1].start_sample == 1000
+    assert captured[0][1].mode == "manual"
+    assert captured[0][2] is not None
+    assert captured[0][2].count_in_bars == 2
+    assert captured[0][2].stop_before_tail is True
+
+    # 2) Backwards-compatible bare TrimSettings payload
+    resp_bare = client.put(
+        "/api/projects/vs_test/trim",
+        json={"enabled": True, "mode": "auto", "start_sample": 0, "tail_fade_out_ms": 120},
+    )
+    assert resp_bare.status_code == 200
+    assert len(captured) == 2
+    assert captured[1][1].mode == "auto"
+    assert captured[1][2] is None
