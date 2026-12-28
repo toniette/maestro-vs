@@ -111,9 +111,10 @@ export const ShowSetlistPanel: React.FC<ShowSetlistPanelProps> = ({
           </div>
         </div>
 
-        <div style={{ display: "flex", gap: 6 }}>
+        <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
           <select
             className="select"
+            style={{ flex: 1, minWidth: 0, height: 34 }}
             value={activeShow?.show_id ?? ""}
             onChange={(e) => showMode.selectShow(e.target.value)}
             aria-label="Selecionar plano de show"
@@ -127,6 +128,7 @@ export const ShowSetlistPanel: React.FC<ShowSetlistPanelProps> = ({
           </select>
           <button
             className="btn btn-secondary btn-icon"
+            style={{ width: 34, height: 34, flexShrink: 0 }}
             type="button"
             onClick={(e) => {
               e.currentTarget.blur();
@@ -139,6 +141,7 @@ export const ShowSetlistPanel: React.FC<ShowSetlistPanelProps> = ({
           </button>
           <button
             className={`btn btn-sm ${editing ? "btn-primary" : "btn-secondary"}`}
+            style={{ height: 34, flexShrink: 0 }}
             type="button"
             onClick={(e) => {
               e.currentTarget.blur();
@@ -183,6 +186,7 @@ export const ShowSetlistPanel: React.FC<ShowSetlistPanelProps> = ({
             />
             <button
               className="btn btn-danger btn-icon"
+              style={{ width: 34, height: 34, flexShrink: 0 }}
               type="button"
               onClick={() => void showMode.deleteActiveShow()}
               title="Excluir este plano de show"

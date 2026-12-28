@@ -1414,7 +1414,14 @@ def rerender_regions_and_quantization(
 
     source_num_samples = _ensure_source_metadata(project, pdir, raw_stems, sr)
     existing_raw_bpms = [pt.raw_bpm for pt in project.bpm_curve]
-    sorted_regs = sorted(new_regions, key=lambda r: r.start_bar)
+    sorted_regs = [
+        r.model_copy(
+            update={
+                "target_bpm": float(int(round(max(40.0, min(240.0, float(r.target_bpm)))))),
+            }
+        )
+        for r in sorted(new_regions, key=lambda r: r.start_bar)
+    ]
 
     lead_in_plan = _plan_project_lead_in(
         click_settings=project.config.click,

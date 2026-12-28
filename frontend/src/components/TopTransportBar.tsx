@@ -232,8 +232,10 @@ export const TopTransportBar: React.FC<TopTransportBarProps> = ({
                 {activeRegion
                   ? Number.isInteger(activeRegion.target_bpm)
                     ? activeRegion.target_bpm.toFixed(0)
-                    : activeRegion.target_bpm.toFixed(2).replace(/\.?0+$/, "")
-                  : activeProject.average_bpm.toFixed(1)}
+                    : Math.round(activeRegion.target_bpm).toFixed(0)
+                  : Number.isInteger(activeProject.average_bpm)
+                    ? activeProject.average_bpm.toFixed(0)
+                    : Math.round(activeProject.average_bpm).toFixed(0)}
               </span>
             </div>
             <div className="lcd-divider" />

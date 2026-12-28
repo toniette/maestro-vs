@@ -310,7 +310,7 @@ export const ImportModal: React.FC<ImportModalProps> = ({
     autoSeparate && (engine === "bs_roformer_cascade" || engine === "bs_roformer_sw");
 
   const content = (
-    <div className="welcome-card" style={{ maxWidth: importTab === "multitrack" ? 760 : 660 }}>
+    <div className="welcome-card" style={{ maxWidth: 700 }}>
       <div className="welcome-header">
         <div>
           <h1>Nova Música VS</h1>
@@ -351,25 +351,36 @@ export const ImportModal: React.FC<ImportModalProps> = ({
       </div>
 
       {/* Status strip (no technical names) */}
-      <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+      <div style={{ display: "flex", flexWrap: "nowrap", gap: 6, overflow: "hidden" }}>
         {importTab === "single" && autoSeparate && (
-          <span className={`status-pill ${roformerOk || health?.demucs_available ? "ok" : "warn"}`}>
+          <span
+            className={`status-pill ${roformerOk || health?.demucs_available ? "ok" : "warn"}`}
+            style={{ whiteSpace: "nowrap", flexShrink: 0 }}
+          >
             {roformerOk
-              ? "Separação: Qualidade de Estúdio"
+              ? "Separação: Estúdio"
               : health?.demucs_available
                 ? "Separação: Padrão"
-                : "Separação: Prévia Rápida"}
+                : "Separação: Rápida"}
           </span>
         )}
-        <span className={`status-pill ${health?.rubberband_available ? "ok" : "warn"}`}>
+        <span
+          className={`status-pill ${health?.rubberband_available ? "ok" : "warn"}`}
+          style={{ whiteSpace: "nowrap", flexShrink: 0 }}
+        >
           Andamento: {health?.rubberband_available ? "Alta precisão" : "Padrão"}
         </span>
-        <span className={`status-pill ${regenciaStatus.cls}`}>{regenciaStatus.label}</span>
+        <span className={`status-pill ${regenciaStatus.cls}`} style={{ whiteSpace: "nowrap", flexShrink: 0 }}>
+          {regenciaStatus.label}
+        </span>
         {importTab === "single" && autoSeparate && roformerOk && (
-          <span className={`status-pill ${cachedCount >= 2 ? "ok" : "warn"}`}>
+          <span
+            className={`status-pill ${cachedCount >= 2 ? "ok" : "warn"}`}
+            style={{ whiteSpace: "nowrap", flexShrink: 0 }}
+          >
             {cachedCount >= 2
-              ? "Pronto para usar sem internet"
-              : "Na primeira vez, prepara recursos pela internet"}
+              ? "Uso sem internet pronto"
+              : "1ª vez: usa internet"}
           </span>
         )}
       </div>
@@ -639,9 +650,10 @@ export const ImportModal: React.FC<ImportModalProps> = ({
 
         <div className="field">
           <label>Click & Contagem Inicial</label>
-          <div style={{ display: "flex", gap: 6 }}>
+          <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
             <select
               className="select"
+              style={{ flex: "1 1 0", minWidth: 0 }}
               value={clickPreset}
               onChange={(e) => setClickPreset(e.target.value as ClickPreset)}
             >
@@ -652,7 +664,7 @@ export const ImportModal: React.FC<ImportModalProps> = ({
             </select>
             <select
               className="select input-mono"
-              style={{ width: 84 }}
+              style={{ flex: "0 0 96px", width: 96 }}
               value={countInBars}
               onChange={(e) => setCountInBars(parseInt(e.target.value, 10))}
             >

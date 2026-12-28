@@ -55,6 +55,28 @@ class QuantizationReport:
     max_drift_ms: float
 
 
+def snap_target_bpm(
+    raw_bpm: float,
+    *,
+    step: int = 5,
+    tolerance: float = 1.5,
+    min_bpm: int = 40,
+    max_bpm: int = 240,
+) -> float:
+    """
+    Return an exact integer target BPM (no decimals).
+    Snaps to the nearest multiple of `step` (5 BPM) when within `tolerance` (+/-1.5 BPM),
+    otherwise rounds to the nearest exact integer BPM.
+    """
+    clamped = max(float(min_bpm), min(float(max_bpm), float(raw_bpm)))
+    nearest_step = round(clamped / float(step)) * step
+    if abs(clamped - float(nearest_step)) <= float(tolerance):
+        snapped = int(nearest_step)
+    else:
+        snapped = int(round(clamped))
+    return float(max(min_bpm, min(max_bpm, snapped)))
+
+
 def _build_rhythm_signal(stems: Dict[str, np.ndarray], full_audio: np.ndarray) -> np.ndarray:
     """Create a drum-and-bass focused mono track for rock-solid beat & tempo tracking."""
     parts = []
@@ -672,7 +694,7 @@ def analyze_tempo_regions(
                 start_bar=1,
                 end_bar=total_bars + 1,
                 original_bpm=round(float(np.median(bar_raw_bpms)), 1),
-                target_bpm=round(float(force_single_bpm), 1),
+                target_bpm=float(int(round(max(40.0, min(240.0, float(force_single_bpm)))))),
                 time_signature_num=beats_per_bar,
                 time_signature_den=4,
                 start_time_orig=0.0,
@@ -694,12 +716,12 @@ def analyze_tempo_regions(
 
         for idx, (b0, b1) in enumerate(zip(bar_boundaries[:-1], bar_boundaries[1:])):
             med_bpm = float(np.median(bar_raw_bpms[b0:b1]))
-            # Preserve native fractional BPM on steady single-region studio tracks (OQ2 = A)
+            # Opção C: snap target BPM to exact integer (multiple of 5 when within +/-1.5 BPM), preserving measured original_bpm
             if len(bar_boundaries) == 2 and steady_single_bpm is not None:
-                quant_bpm = round(float(steady_single_bpm), 2)
+                quant_bpm = snap_target_bpm(float(steady_single_bpm))
                 orig_bpm_val = round(float(steady_single_bpm), 2)
             else:
-                quant_bpm = float(round(med_bpm))
+                quant_bpm = snap_target_bpm(med_bpm)
                 orig_bpm_val = round(med_bpm, 1)
             t0_orig = 0.0 if idx == 0 else bar_start_orig[b0]
             t1_orig = duration_orig if idx == len(bar_boundaries) - 2 else bar_start_orig[b1]
@@ -879,6 +901,12 @@ def build_quantized_grid_from_regions(
     # Weighted average BPM across all regions
     total_beats_all = sum((r.end_bar - r.start_bar) * r.time_signature_num for r in regions)
     avg_bpm = (total_beats_all / max(1e-6, total_music_quant)) * 60.0
+    unique_bpms = {r.target_bpm for r in regions}
+    if len(unique_bpms) == 1:
+        only_bpm = next(iter(unique_bpms))
+        avg_bpm_out = float(int(round(only_bpm))) if float(only_bpm).is_integer() else round(float(only_bpm), 1)
+    else:
+        avg_bpm_out = round(avg_bpm, 1)
 
     # Quantized beat times in full export timeline (including count-in offset)
     beat_times_quant_full = [round(count_in_dur + t, 4) for t in beat_times_quant_music]
@@ -892,7 +920,7 @@ def build_quantized_grid_from_regions(
         count_in_duration_sec=round(count_in_dur, 4),
         total_bars=total_bars,
         total_duration_quant=round(total_duration_quant, 4),
-        average_bpm=round(avg_bpm, 1),
+        average_bpm=avg_bpm_out,
         timemap_pairs=timemap_pairs,
         first_beat_orig_sec=round(first_beat_orig_sec, 4),
     )

@@ -37,6 +37,7 @@ export const TrackHeader: React.FC<TrackHeaderProps> = ({
   const isShow = mode === "show";
   const hideSolo = isShow && isPlaying;
   const disableInlineEdit = isShow && isPlaying;
+  const displayName = track.id === "other" && /synths/i.test(track.name) ? "Outros" : track.name;
 
   return (
     <div className={`track-header-card ${isShow ? "show-mode" : ""}`}>
@@ -45,8 +46,8 @@ export const TrackHeader: React.FC<TrackHeaderProps> = ({
       <div className="track-header-main">
         <div className="track-header-top">
           <div className="track-name-wrap">
-            <span className="track-name" title={track.name}>
-              {track.name}
+            <span className="track-name" title={displayName}>
+              {displayName}
             </span>
             {hasOverride && <span className="override-dot" title="Ajuste próprio desta música" />}
             {track.id === "regencia" && hasOriginalRegencia && onChangeRegenciaSource ? (
@@ -112,13 +113,13 @@ export const TrackHeader: React.FC<TrackHeaderProps> = ({
             value={mix.volume}
             defaultValue={track.default_volume}
             disableInlineEdit={disableInlineEdit}
-            ariaLabel={`Volume de ${track.name}`}
+            ariaLabel={`Volume de ${displayName}`}
             title={`Volume: ${Math.round(mix.volume * 100)}%`}
             formatDisplay={(v) => String(Math.round(v * 100))}
             formatEditInitial={(v) => String(Math.round(v * 100))}
             parseInput={(raw) => parsePercentInput(raw, 0, 1.3)}
             onGestureStart={() => onMixGestureStart?.(`${track.id}:volume`)}
-            onGestureEnd={() => onMixGestureEnd?.(`${track.id}:volume`, `Ajustar volume (${track.name})`)}
+            onGestureEnd={() => onMixGestureEnd?.(`${track.id}:volume`, `Ajustar volume (${displayName})`)}
             onChange={(val) => onChangeMix(track.id, { volume: val })}
           />
 
@@ -132,13 +133,13 @@ export const TrackHeader: React.FC<TrackHeaderProps> = ({
             value={mix.pan}
             defaultValue={track.default_pan}
             disableInlineEdit={disableInlineEdit}
-            ariaLabel={`Balanço de ${track.name}`}
+            ariaLabel={`Balanço de ${displayName}`}
             title={`Balanço E/D: ${formatPanLabel(mix.pan)}`}
             formatDisplay={formatPanLabel}
             formatEditInitial={formatPanLabel}
             parseInput={parsePanInput}
             onGestureStart={() => onMixGestureStart?.(`${track.id}:pan`)}
-            onGestureEnd={() => onMixGestureEnd?.(`${track.id}:pan`, `Ajustar balanço (${track.name})`)}
+            onGestureEnd={() => onMixGestureEnd?.(`${track.id}:pan`, `Ajustar balanço (${displayName})`)}
             onChange={(val) => onChangeMix(track.id, { pan: val })}
           />
         </div>

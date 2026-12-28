@@ -421,11 +421,12 @@ export const CueInspector: React.FC<CueInspectorProps> = ({
       {/* Edit Selected Cue */}
       {selected && (
         <div className="inspector-section">
-          <div className="section-heading">
-            <span>Editar Aviso Selecionado</span>
-            <div style={{ display: "flex", gap: 6 }}>
+          <div className="section-heading" style={{ gap: 6, flexWrap: "nowrap" }}>
+            <span style={{ whiteSpace: "nowrap" }}>Editar Aviso</span>
+            <div style={{ display: "flex", gap: 6, flexShrink: 0, alignItems: "center" }}>
               <button
                 className="btn btn-secondary btn-sm"
+                style={{ height: 26, padding: "0 8px", flexShrink: 0 }}
                 onClick={() => onPreviewVoice(selected.text)}
                 title="Ouvir esta frase na voz selecionada"
               >
@@ -433,6 +434,7 @@ export const CueInspector: React.FC<CueInspectorProps> = ({
               </button>
               <button
                 className="btn btn-danger btn-sm"
+                style={{ width: 26, height: 26, padding: 0, flexShrink: 0 }}
                 onClick={removeSelected}
                 title="Remover aviso"
               >
@@ -572,36 +574,35 @@ export const CueInspector: React.FC<CueInspectorProps> = ({
 
       {/* Cue List */}
       <div className="inspector-section">
-        <div className="section-heading" style={{ gap: 6, flexWrap: "wrap" }}>
-          <span>Todos os Avisos ({sortedCues.length})</span>
-          <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
-            <button
-              id="btn-reset-cues"
-              type="button"
-              className="btn btn-secondary btn-sm"
-              style={{ padding: "2px 8px", fontSize: 10.5 }}
-              disabled={controlsDisabled || isResettingCues}
-              onClick={onRequestResetCues}
-              title="Restaurar os avisos detectados automaticamente mantendo voz e opções"
-            >
-              <RotateCcw size={11} />
-              {isResettingCues ? "Restaurando..." : "Restaurar avisos automáticos"}
-            </button>
-            <select
-              className="select"
-              style={{ width: 104, padding: "2px 6px", fontSize: 11 }}
-              value={filterCat}
-              onChange={(e) => setFilterCat(e.target.value)}
-            >
-              <option value="all">Todas</option>
-              {Object.entries(CATEGORY_LABELS).map(([k, lbl]) => (
-                <option key={k} value={k}>
-                  {lbl}
-                </option>
-              ))}
-            </select>
-          </div>
+        <div className="section-heading" style={{ gap: 6, flexWrap: "nowrap" }}>
+          <span style={{ whiteSpace: "nowrap" }}>Todos os Avisos ({sortedCues.length})</span>
+          <select
+            className="select"
+            style={{ width: 112, height: 26, padding: "0 22px 0 8px", fontSize: 11, flexShrink: 0 }}
+            value={filterCat}
+            onChange={(e) => setFilterCat(e.target.value)}
+          >
+            <option value="all">Todas</option>
+            {Object.entries(CATEGORY_LABELS).map(([k, lbl]) => (
+              <option key={k} value={k}>
+                {lbl}
+              </option>
+            ))}
+          </select>
         </div>
+
+        <button
+          id="btn-reset-cues"
+          type="button"
+          className="btn btn-secondary btn-sm"
+          style={{ width: "100%", height: 28 }}
+          disabled={controlsDisabled || isResettingCues}
+          onClick={onRequestResetCues}
+          title="Restaurar os avisos detectados automaticamente mantendo voz e opções"
+        >
+          <RotateCcw size={12} />
+          {isResettingCues ? "Restaurando..." : "Restaurar avisos automáticos"}
+        </button>
 
         <div className="item-list">
           {sortedCues.map((c) => (

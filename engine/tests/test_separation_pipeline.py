@@ -109,41 +109,79 @@ def test_alignment_lag_detection_and_correction():
     assert snr >= 90.0
 
 
+def test_snap_target_bpm_rule_c():
+    cases = [
+        (79.92, 80.0),
+        (120.4, 120.0),
+        (121.4, 120.0),
+        (121.5, 120.0),
+        (121.6, 122.0),
+        (122.0, 122.0),
+        (123.4, 123.0),
+        (123.5, 125.0),
+        (128.1, 128.0),
+        (133.9, 135.0),
+        (25.0, 40.0),
+        (300.0, 240.0),
+    ]
+    for raw, expected in cases:
+        out = tempo_quantizer.snap_target_bpm(raw)
+        assert out == expected, f"snap_target_bpm({raw}) -> {out}, expected {expected}"
+        assert out.is_integer()
+
+
 def test_steady_fractional_bpm_preserves_tempo_and_bypasses_rubberband(monkeypatch):
     sr = 44100
-    audio = _make_harmonic_song(sr=sr, bpm=120.4, duration_sec=28.0)
 
-    analysis = tempo_quantizer.analyze_tempo_regions(
-        stems={"drums": audio, "bass": np.zeros_like(audio)},
-        full_audio=audio,
+    # 1) Steady exact integer BPM (120.0) with exact beats hits bit-exact bypass_identity
+    exact_audio = _make_harmonic_song(sr=sr, bpm=120.0, duration_sec=28.0)
+    exact_oracle = [i * 0.5 for i in range(56)]
+    exact_analysis = tempo_quantizer.analyze_tempo_regions(
+        stems={"drums": exact_audio, "bass": np.zeros_like(exact_audio)},
+        full_audio=exact_audio,
         sr=sr,
         count_in_bars=1,
         tempo_change_sensitivity=0.6,
+        oracle_beats_orig=exact_oracle,
     )
-    assert len(analysis.regions) == 1
-    assert 120.2 <= analysis.regions[0].target_bpm <= 120.6, f"Got {analysis.regions[0].target_bpm}"
+    assert len(exact_analysis.regions) == 1
+    assert exact_analysis.regions[0].target_bpm == 120.0
 
-    can_bypass, max_drift_ms = tempo_quantizer.should_bypass_quantization(analysis, sr=sr, max_drift_ms=4.0)
+    can_bypass, max_drift_ms = tempo_quantizer.should_bypass_quantization(exact_analysis, sr=sr, max_drift_ms=4.0)
     assert can_bypass is True and max_drift_ms <= 4.0
 
     def _forbid_rb(*args, **kwargs):
-        raise AssertionError("RubberBand must be bypassed on steady track with drift <= 4 ms")
+        raise AssertionError("RubberBand must be bypassed on steady exact-BPM track with drift <= 4 ms")
 
     monkeypatch.setattr(tempo_quantizer, "_warp_audio_rubberband", _forbid_rb)
 
-    stems = {k: audio.copy() for k in CANONICAL_STEMS}
-    quantized, report = tempo_quantizer.quantize_stems(stems, analysis, sr=sr, return_report=True)
+    stems = {k: exact_audio.copy() for k in CANONICAL_STEMS}
+    quantized, report = tempo_quantizer.quantize_stems(stems, exact_analysis, sr=sr, return_report=True)
     assert report.mode == "bypass_identity"
     assert report.max_drift_ms <= 4.0
 
     # Null test against aligned body after count-in
-    origin = int(round(analysis.first_beat_orig_sec * sr))
-    count_in = int(round(analysis.count_in_duration_sec * sr))
-    body = audio[:, origin:]
+    origin = int(round(exact_analysis.first_beat_orig_sec * sr))
+    count_in = int(round(exact_analysis.count_in_duration_sec * sr))
+    body = exact_audio[:, origin:]
     q_body = quantized["drums"][:, count_in : count_in + body.shape[1]]
     n_cmp = min(body.shape[1], q_body.shape[1])
     max_err = float(np.max(np.abs(q_body[:, :n_cmp] - body[:, :n_cmp])))
     assert max_err < 1e-6  # <= -120 dBFS (bit-exact bypass)
+
+    # 2) Steady fractional track (120.4 BPM) snaps target_bpm to 120 (exact integer, 5-BPM rule C)
+    frac_audio = _make_harmonic_song(sr=sr, bpm=120.4, duration_sec=28.0)
+    frac_analysis = tempo_quantizer.analyze_tempo_regions(
+        stems={"drums": frac_audio, "bass": np.zeros_like(frac_audio)},
+        full_audio=frac_audio,
+        sr=sr,
+        count_in_bars=1,
+        tempo_change_sensitivity=0.6,
+    )
+    assert len(frac_analysis.regions) == 1
+    assert frac_analysis.regions[0].target_bpm == 120.0
+    assert frac_analysis.regions[0].target_bpm.is_integer()
+    assert 120.2 <= frac_analysis.regions[0].original_bpm <= 120.6
 
 
 def test_schema_v1_migration_in_list_and_load(tmp_path: Path):
@@ -166,9 +204,9 @@ def test_schema_v1_migration_in_list_and_load(tmp_path: Path):
     (proj_dir / "project.json").write_text(json.dumps(legacy), encoding="utf-8")
 
     migrated = migrate_project_map(legacy)
-    assert migrated["schema_version"] == 3
+    assert migrated["schema_version"] == 4
     loaded = pipeline.load_project_map("vs_legacy", base_dir=tmp_path / "projects")
-    assert loaded.schema_version == 3
+    assert loaded.schema_version == 4
     assert loaded.separation_engine_used == "htdemucs_6s"
     assert loaded.config.trim.enabled is False
     assert loaded.config.regencia.announce_track_name is False

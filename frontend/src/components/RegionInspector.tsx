@@ -21,7 +21,7 @@ interface RegionInspectorProps {
 const COLORS = ["#d97706", "#0284c7", "#059669", "#dc2626", "#0d9488", "#ca8a04", "#ea580c"];
 
 function formatBpm(bpm: number): string {
-  return Number.isInteger(bpm) ? bpm.toFixed(0) : bpm.toFixed(2).replace(/\.?0+$/, "");
+  return Number.isInteger(bpm) ? bpm.toFixed(0) : bpm.toFixed(1).replace(/\.0$/, "");
 }
 
 export const RegionInspector: React.FC<RegionInspectorProps> = ({
@@ -152,16 +152,16 @@ export const RegionInspector: React.FC<RegionInspectorProps> = ({
 
           <div className="field-grid">
             <div className="field">
-              <label>Andamento Desejado (BPM)</label>
+              <label>Andamento (BPM)</label>
               <NumericInput
                 id="input-region-bpm"
                 className="input input-mono"
                 min={40}
                 max={240}
-                step={0.5}
-                decimals={2}
+                step={1}
+                integer
                 value={selected.target_bpm}
-                onChange={(bpm) => updateSelected({ target_bpm: bpm })}
+                onChange={(bpm) => updateSelected({ target_bpm: Math.round(bpm) })}
               />
             </div>
 
