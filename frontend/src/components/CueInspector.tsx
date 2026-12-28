@@ -30,6 +30,7 @@ interface CueInspectorProps {
   leadInBarsTotal: number;
   reusedAnnouncementBars: number;
   extraAnnouncementBars: number;
+  extraHeadBeats?: number;
   regenciaSettings: RegenciaSettings;
   voices: VoiceOption[];
   autoSaveStatus: RegenciaSaveStatus;
@@ -93,6 +94,7 @@ export const CueInspector: React.FC<CueInspectorProps> = ({
   leadInBarsTotal,
   reusedAnnouncementBars,
   extraAnnouncementBars,
+  extraHeadBeats = 0,
   regenciaSettings,
   voices,
   autoSaveStatus,
@@ -386,7 +388,8 @@ export const CueInspector: React.FC<CueInspectorProps> = ({
               </div>
               <div style={{ fontSize: 10.5, color: "var(--text-muted)", fontFamily: "var(--font-mono)" }}>
                 Contagem: {countInBarsConfig} comp. · Reaproveita {reusedAnnouncementBars} · Adiciona{" "}
-                {extraAnnouncementBars} · Total: {leadInBarsTotal} comp.
+                {extraAnnouncementBars}
+                {extraHeadBeats > 0 ? ` · +${extraHeadBeats}t margem` : ""} · Total: {leadInBarsTotal} comp.
               </div>
             </>
           )}

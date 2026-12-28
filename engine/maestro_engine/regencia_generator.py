@@ -472,6 +472,12 @@ def generate_regencia_track(
     mono = np.zeros(total_samples, dtype=np.float32)
 
     effective_lead_in_bars = lead_in_plan.total_lead_in_bars if lead_in_plan is not None else count_in_bars
+    n_beats_first = int(regions[0].time_signature_num) if regions else 4
+    effective_lead_in_beats = (
+        lead_in_plan.total_lead_in_beats
+        if (lead_in_plan is not None and lead_in_plan.total_lead_in_beats > 0)
+        else int(effective_lead_in_bars) * n_beats_first
+    )
     count_in_bars_cfg = lead_in_plan.count_in_bars_config if lead_in_plan is not None else count_in_bars
     announcement_active = bool(lead_in_plan and lead_in_plan.announcement_active)
     announcement_text = lead_in_plan.announcement_text if (announcement_active and lead_in_plan is not None) else ""
@@ -505,7 +511,7 @@ def generate_regencia_track(
         _, ann_eng = _load(announcement_text, settings.speech_rate)
         announcement_is_beep = ann_eng == "beep_fallback"
 
-    if settings.include_count_in and count_in_bars_cfg >= 1 and effective_lead_in_bars >= 1 and regions:
+    if settings.include_count_in and effective_lead_in_beats >= n_beats_first and regions:
         n_beats = regions[0].time_signature_num
         for word in ["Um", "Dois", "Três", "Quatro", "Cinco", "Seis"][:n_beats]:
             _load(word, "+18%")
@@ -526,6 +532,7 @@ def generate_regencia_track(
         total_duration_sec=total_sec_limit,
         clip_durations=clip_durations,
         announcement_is_beep=announcement_is_beep,
+        total_lead_in_beats=effective_lead_in_beats,
     )
 
     for item in schedule:

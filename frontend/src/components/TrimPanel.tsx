@@ -47,6 +47,10 @@ export const TrimPanel: React.FC<TrimPanelProps> = ({
 
   const sourceDurSec = sourceSamples / sr;
   const minSpanSamples = Math.min(Math.max(1, sourceSamples - 1), sr); // unified 1.0s minimum
+  const firstReg = project.regions[0];
+  const nBeats = Math.max(1, firstReg?.time_signature_num ?? 4);
+  const firstBeatDur = firstReg ? 60 / Math.max(30, firstReg.target_bpm) : 0.5;
+  const maxExtraNegBeats = 2 * nBeats;
   const firstBeatSec = project.beat_times_orig?.[0] ?? 0;
   const firstBeatSample = Math.max(0, Math.min(sourceSamples - 1, Math.round(firstBeatSec * sr)));
 
@@ -54,9 +58,16 @@ export const TrimPanel: React.FC<TrimPanelProps> = ({
   const autoStartSample = analysis?.auto_start_sample ?? 0;
   const autoEndSample = analysis?.auto_end_sample ?? sourceSamples;
 
+  const extraHeadBeats =
+    trimSettings.enabled && trimSettings.mode === "manual"
+      ? Math.max(0, Math.min(maxExtraNegBeats, trimSettings.extra_head_beats ?? 0))
+      : 0;
+
   const effStartSample = trimSettings.enabled
     ? trimSettings.mode === "manual"
-      ? Math.max(0, Math.min(sourceSamples - minSpanSamples, trimSettings.start_sample))
+      ? extraHeadBeats > 0
+        ? 0
+        : Math.max(0, Math.min(sourceSamples - minSpanSamples, trimSettings.start_sample))
       : Math.min(firstBeatSample, autoStartSample)
     : 0;
   const effEndSample = trimSettings.enabled
@@ -71,13 +82,17 @@ export const TrimPanel: React.FC<TrimPanelProps> = ({
       )
     : sourceSamples;
 
-  const sampleFromClientX = (clientX: number): number => {
-    const svg = svgRef.current;
-    if (!svg) return 0;
-    const rect = svg.getBoundingClientRect();
-    const frac = Math.max(0, Math.min(1, (clientX - rect.left) / Math.max(1, rect.width)));
-    return Math.round(frac * sourceSamples);
-  };
+  const svgW = 280;
+  const svgH = 48;
+  const negW = 48;
+  const srcW = svgW - negW;
+
+  const xOf = (s: number) =>
+    negW + Math.max(0, Math.min(srcW, (s / Math.max(1, sourceSamples)) * srcW));
+  const startHandleX =
+    extraHeadBeats > 0
+      ? negW * (1 - extraHeadBeats / Math.max(1, maxExtraNegBeats))
+      : xOf(effStartSample);
 
   const handleTrimPointerDown = (
     e: React.PointerEvent<SVGGElement>,
@@ -92,24 +107,44 @@ export const TrimPanel: React.FC<TrimPanelProps> = ({
   };
 
   const handleTrimPointerMove = (e: React.PointerEvent<SVGGElement>) => {
-    if (!draggingHandle) return;
-    const s = sampleFromClientX(e.clientX);
+    if (!draggingHandle || !svgRef.current) return;
+    const rect = svgRef.current.getBoundingClientRect();
+    const localX = ((e.clientX - rect.left) / Math.max(1, rect.width)) * svgW;
     if (draggingHandle === "start") {
-      const nextStart = Math.max(0, Math.min(effEndSample - minSpanSamples, s));
-      onChangeTrim({
-        ...trimSettings,
-        enabled: true,
-        mode: "manual",
-        start_sample: nextStart,
-        end_sample: effEndSample,
-      });
+      if (localX < negW) {
+        const fracNeg = Math.max(0, Math.min(1, (negW - localX) / negW));
+        const nextBeats = Math.max(0, Math.min(maxExtraNegBeats, Math.round(fracNeg * maxExtraNegBeats)));
+        onChangeTrim({
+          ...trimSettings,
+          enabled: true,
+          mode: "manual",
+          start_sample: 0,
+          extra_head_beats: nextBeats,
+          end_sample: effEndSample,
+        });
+      } else {
+        const fracSrc = Math.max(0, Math.min(1, (localX - negW) / srcW));
+        const s = Math.round(fracSrc * sourceSamples);
+        const nextStart = Math.max(0, Math.min(effEndSample - minSpanSamples, s));
+        onChangeTrim({
+          ...trimSettings,
+          enabled: true,
+          mode: "manual",
+          start_sample: nextStart,
+          extra_head_beats: 0,
+          end_sample: effEndSample,
+        });
+      }
     } else {
+      const fracSrc = Math.max(0, Math.min(1, (localX - negW) / srcW));
+      const s = Math.round(fracSrc * sourceSamples);
       const nextEnd = Math.min(sourceSamples, Math.max(effStartSample + minSpanSamples, s));
       onChangeTrim({
         ...trimSettings,
         enabled: true,
         mode: "manual",
         start_sample: effStartSample,
+        extra_head_beats: extraHeadBeats,
         end_sample: nextEnd,
       });
     }
@@ -122,36 +157,50 @@ export const TrimPanel: React.FC<TrimPanelProps> = ({
     } catch {
       // ignore
     }
-    const label = draggingHandle === "start" ? "Ajustar início do corte" : "Ajustar fim do corte";
+    const label =
+      draggingHandle === "start"
+        ? extraHeadBeats > 0
+          ? "Ajustar margem inicial"
+          : "Ajustar início do corte"
+        : "Ajustar fim do corte";
     onTrimGestureEnd?.(`trim:${draggingHandle}`, label);
     setDraggingHandle(null);
   };
 
   const peaks = project.source_peaks_db ?? [];
-  const svgW = 280;
-  const svgH = 48;
 
   const wavePath = useMemo(() => {
     if (!peaks.length) return "";
-    const step = svgW / peaks.length;
+    const step = srcW / peaks.length;
     const mid = svgH / 2;
     const maxAmp = mid - 3;
     let d = "";
     for (let i = 0; i < peaks.length; i++) {
-      const x = (i * step).toFixed(1);
+      const x = (negW + i * step).toFixed(1);
       const amp = Math.max(0.6, peaks[i] * maxAmp);
       d += `M${x} ${(mid - amp).toFixed(1)}V${(mid + amp).toFixed(1)}`;
     }
     return d;
-  }, [peaks]);
+  }, [peaks, srcW]);
 
-  const xOf = (s: number) => Math.max(0, Math.min(svgW, (s / Math.max(1, sourceSamples)) * svgW));
+  const setExtraBeats = (next: number) => {
+    const clamped = Math.max(0, Math.min(maxExtraNegBeats, Math.round(next)));
+    onChangeTrim({
+      ...trimSettings,
+      enabled: true,
+      mode: "manual",
+      start_sample: 0,
+      extra_head_beats: clamped,
+      end_sample: effEndSample,
+    });
+  };
 
   const handleSetAuto = () => {
     onChangeTrim({
       enabled: true,
       mode: "auto",
       start_sample: autoStartSample,
+      extra_head_beats: 0,
       end_sample: autoEndSample,
       tail_fade_out_ms: trimSettings.tail_fade_out_ms > 0 ? trimSettings.tail_fade_out_ms : 120,
     });
@@ -162,6 +211,7 @@ export const TrimPanel: React.FC<TrimPanelProps> = ({
       enabled: false,
       mode: "manual",
       start_sample: 0,
+      extra_head_beats: 0,
       end_sample: sourceSamples,
       tail_fade_out_ms: 0,
     });
@@ -179,14 +229,14 @@ export const TrimPanel: React.FC<TrimPanelProps> = ({
     <div className="inspector-section">
       <div className="section-heading">
         <span style={{ display: "flex", alignItems: "center", gap: 6 }}>
-          <Scissors size={12} color="#f59e0b" /> Corte de Silêncio (Início / Fim)
+          <Scissors size={12} color="#f59e0b" /> Início e Fim (Corte e Margem)
         </span>
         <span style={{ fontSize: 10, color: "var(--text-muted)", fontFamily: "var(--font-mono)" }}>
           {trimSettings.enabled ? (trimSettings.mode === "manual" ? "Manual" : "Auto") : "Original"}
         </span>
       </div>
 
-      {/* Compact dB-compressed source waveform (OQ3 = A) */}
+      {/* Piecewise SVG: dedicated negative margin runway (0..48px) + source waveform (48..280px) */}
       {peaks.length > 0 ? (
         <div
           style={{
@@ -202,12 +252,50 @@ export const TrimPanel: React.FC<TrimPanelProps> = ({
             width="100%"
             height={svgH}
             style={{ display: "block", userSelect: "none", touchAction: "none" }}
-            aria-label="Visualização do áudio original com alças de corte"
+            aria-label="Visualização do áudio original com margem extra e alças de corte"
           >
+            {/* Negative extra margin zone */}
+            <rect x={0} y={0} width={negW} height={svgH} fill="rgba(16, 185, 129, 0.08)" />
+            {Array.from({ length: maxExtraNegBeats + 1 }, (_, idx) => {
+              const bx = negW * (1 - idx / Math.max(1, maxExtraNegBeats));
+              const isBar = idx > 0 && idx % nBeats === 0;
+              return (
+                <line
+                  key={`neg-tick-${idx}`}
+                  x1={bx}
+                  y1={isBar ? 0 : svgH * 0.25}
+                  x2={bx}
+                  y2={isBar ? svgH : svgH * 0.75}
+                  stroke={isBar ? "rgba(16, 185, 129, 0.45)" : "rgba(16, 185, 129, 0.18)"}
+                  strokeWidth={isBar ? 1 : 0.7}
+                />
+              );
+            })}
+            {extraHeadBeats > 0 && (
+              <rect
+                x={startHandleX}
+                y={0}
+                width={Math.max(0, negW - startHandleX)}
+                height={svgH}
+                fill="rgba(16, 185, 129, 0.24)"
+              />
+            )}
+            <line x1={negW} y1={0} x2={negW} y2={svgH} stroke="rgba(148, 163, 184, 0.45)" strokeWidth={1} />
+            <text
+              x={negW + 3}
+              y={9}
+              fill="#cbd5e1"
+              fontSize="7.5"
+              fontFamily="monospace"
+              fontWeight="700"
+              style={{ pointerEvents: "none", paintOrder: "stroke", stroke: "rgba(15, 23, 42, 0.9)", strokeWidth: 2 }}
+            >
+              0s
+            </text>
             <path d={wavePath} stroke="#64748b" strokeWidth={0.9} opacity={0.85} />
             {/* Shaded trimmed-out head & tail */}
             {effStartSample > 0 && (
-              <rect x={0} y={0} width={xOf(effStartSample)} height={svgH} fill="rgba(2, 6, 23, 0.74)" />
+              <rect x={negW} y={0} width={Math.max(0, xOf(effStartSample) - negW)} height={svgH} fill="rgba(2, 6, 23, 0.74)" />
             )}
             {effEndSample < sourceSamples && (
               <rect
@@ -264,9 +352,9 @@ export const TrimPanel: React.FC<TrimPanelProps> = ({
               onPointerUp={handleTrimPointerUp}
               onPointerCancel={handleTrimPointerUp}
             >
-              <rect x={xOf(effStartSample) - 7} y={0} width={14} height={svgH} fill="transparent" />
-              <line x1={xOf(effStartSample)} y1={0} x2={xOf(effStartSample)} y2={svgH} stroke="#10b981" strokeWidth={2} />
-              <rect x={xOf(effStartSample) - 3} y={0} width={6} height={11} rx={1.5} fill="#10b981" />
+              <rect x={startHandleX - 7} y={0} width={14} height={svgH} fill="transparent" />
+              <line x1={startHandleX} y1={0} x2={startHandleX} y2={svgH} stroke="#10b981" strokeWidth={2} />
+              <rect x={startHandleX - 3} y={0} width={6} height={11} rx={1.5} fill="#10b981" />
             </g>
             {/* Draggable End handle */}
             <g
@@ -292,19 +380,49 @@ export const TrimPanel: React.FC<TrimPanelProps> = ({
               fontFamily: "var(--font-mono)",
             }}
           >
-            <span>Arraste as alças verdes</span>
+            <span style={{ color: "#6ee7b7" }}>← Margem extra (até 2c)</span>
             <span style={{ color: "#38bdf8" }}>Azul: c.1 orig. ({firstBeatSec.toFixed(2)}s)</span>
           </div>
         </div>
       ) : (
         <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
-          Prévia visual indisponível para esta música (controles numéricos ativos).
+          Prévia visual indisponível para esta música (controles abaixo ativos).
         </div>
       )}
 
+      {/* Beat-snapped extra negative margin stepper */}
+      <div className="field">
+        <label>Margem inicial extra (encaixada no tempo)</label>
+        <div className="trim-neg-stepper">
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm"
+            disabled={readOnly || extraHeadBeats <= 0}
+            onClick={() => setExtraBeats(extraHeadBeats - 1)}
+            aria-label="Remover 1 tempo de margem"
+          >
+            −
+          </button>
+          <span className="trim-neg-readout">
+            {extraHeadBeats === 0
+              ? `0 tempos (máx. ${maxExtraNegBeats}t / 2c)`
+              : `+${extraHeadBeats} tempo${extraHeadBeats === 1 ? "" : "s"} (-${(extraHeadBeats * firstBeatDur).toFixed(2).replace(".", ",")}s)`}
+          </span>
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm"
+            disabled={readOnly || extraHeadBeats >= maxExtraNegBeats}
+            onClick={() => setExtraBeats(extraHeadBeats + 1)}
+            aria-label="Adicionar 1 tempo de margem"
+          >
+            +
+          </button>
+        </div>
+      </div>
+
       <div className="field-grid">
         <div className="field">
-          <label>Início (s · livre)</label>
+          <label>Corte inicial (s)</label>
           <NumericInput
             className="input input-mono"
             min={0}
@@ -318,6 +436,7 @@ export const TrimPanel: React.FC<TrimPanelProps> = ({
                 enabled: true,
                 mode: "manual",
                 start_sample: Math.max(0, Math.min(effEndSample - minSpanSamples, Math.round(sec * sr))),
+                extra_head_beats: 0,
                 end_sample: effEndSample,
               })
             }
@@ -338,6 +457,7 @@ export const TrimPanel: React.FC<TrimPanelProps> = ({
                 enabled: true,
                 mode: "manual",
                 start_sample: effStartSample,
+                extra_head_beats: extraHeadBeats,
                 end_sample: Math.min(sourceSamples, Math.max(effStartSample + minSpanSamples, Math.round(sec * sr))),
               })
             }
@@ -442,10 +562,22 @@ export const TrimPanel: React.FC<TrimPanelProps> = ({
       )}
 
       <div style={{ display: "flex", gap: 6 }}>
-        <button className="btn btn-secondary btn-sm" style={{ flex: 1 }} onClick={handleSetAuto} type="button">
+        <button
+          className="btn btn-secondary btn-sm"
+          style={{ flex: 1 }}
+          onClick={handleSetAuto}
+          type="button"
+          title="Detecta silêncio no início e fim (zera margem extra)"
+        >
           <RotateCcw size={12} /> Auto
         </button>
-        <button className="btn btn-secondary btn-sm" style={{ flex: 1 }} onClick={handleSetOriginal} type="button">
+        <button
+          className="btn btn-secondary btn-sm"
+          style={{ flex: 1 }}
+          onClick={handleSetOriginal}
+          type="button"
+          title="Restaura início e fim originais (sem corte e sem margem extra)"
+        >
           Original (sem corte)
         </button>
       </div>
@@ -461,7 +593,7 @@ export const TrimPanel: React.FC<TrimPanelProps> = ({
         onClick={onApplyTrim}
       >
         <RefreshCw size={14} />
-        {isSaving ? "Aplicando corte..." : dirty ? "Aplicar Corte de Silêncio" : "Reaplicar Corte"}
+        {isSaving ? "Aplicando..." : dirty ? "Aplicar Início e Fim" : "Reaplicar Início e Fim"}
       </button>
     </div>
     </fieldset>

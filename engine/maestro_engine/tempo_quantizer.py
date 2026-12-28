@@ -749,6 +749,7 @@ def build_quantized_grid_from_regions(
     duration_orig: float,
     sr: int,
     count_in_bars: int = 1,
+    lead_in_beats: Optional[int] = None,
 ) -> TempoAnalysisResult:
     """
     Given a list of TempoRegions (either auto-detected or user-edited with custom BPM/meter/splits),
@@ -759,7 +760,11 @@ def build_quantized_grid_from_regions(
     total_bars = max(r.end_bar - 1 for r in regions)
 
     first_reg = regions[0]
-    count_in_beats = count_in_bars * first_reg.time_signature_num
+    count_in_beats = (
+        max(0, int(lead_in_beats))
+        if lead_in_beats is not None
+        else max(0, int(count_in_bars)) * first_reg.time_signature_num
+    )
     count_in_dur = count_in_beats * (60.0 / first_reg.target_bpm)
 
     # Walk bar-by-bar, assigning exact quantized times starting at t=0 (music space) and t=count_in_dur (export space)
@@ -1303,13 +1308,27 @@ def quantize_stems(
     return quantized
 
 
+def beats_before_bar1_to_bar_beat(beats_before: int, time_signature_num: int) -> Tuple[int, int]:
+    """
+    Zero-less negative bar/beat conversion (..., -3, -2, -1, 1, 2, ... — no Bar 0).
+    Example (4/4): beats_before=1 -> (-1, 4), beats_before=4 -> (-1, 1), beats_before=6 -> (-2, 3).
+    """
+    import math
+
+    n = max(1, int(time_signature_num))
+    b = max(1, int(beats_before))
+    bar = -int(math.ceil(b / float(n)))
+    beat = ((n - (b % n)) % n) + 1
+    return bar, beat
+
+
 def bar_beat_to_quant_time(
     bar: int,
     beat: float,
     regions: List[TempoRegion],
     count_in_duration_sec: float,
 ) -> float:
-    """Convert a musical position (1-indexed bar, 1-indexed float beat) to quantized seconds (incl. count-in)."""
+    """Convert a musical position (zero-less 1-indexed bar, 1-indexed float beat) to quantized seconds."""
     for reg in regions:
         if reg.start_bar <= bar < reg.end_bar:
             bar_offset = bar - reg.start_bar
@@ -1317,11 +1336,14 @@ def bar_beat_to_quant_time(
             beats_into_reg = bar_offset * reg.time_signature_num + (beat - 1.0)
             return reg.start_time_quant + beats_into_reg * beat_dur
 
-    # Handle positions before bar 1 (count-in) or after last bar
+    # Handle positions before bar 1 (count-in / negative bars, zero-less) or after last bar
     first = regions[0]
     if bar < first.start_bar:
         beat_dur = 60.0 / max(30.0, first.target_bpm)
-        beats_before = (first.start_bar - bar) * first.time_signature_num - (beat - 1.0)
+        if bar < 0:
+            beats_before = (-bar) * first.time_signature_num - (beat - 1.0)
+        else:
+            beats_before = (first.start_bar - bar) * first.time_signature_num - (beat - 1.0)
         return max(0.0, first.start_time_quant - beats_before * beat_dur)
 
     last = regions[-1]

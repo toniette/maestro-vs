@@ -2,7 +2,9 @@ import { describe, expect, it } from "vitest";
 import type { TempoRegion } from "../types";
 import {
   barBeatToQuantTime,
+  beatsBeforeBar1ToBarBeat,
   computeCueTimes,
+  formatNegativeBarBeat,
   quantTimeToSnappedBarBeat,
   regionsTimingEqual,
 } from "../utils/timelineGrid";
@@ -143,5 +145,27 @@ describe("timelineGrid", () => {
     expect(regionsTimingEqual(MULTI_REGIONS, meterChanged)).toBe(false);
 
     expect(regionsTimingEqual(MULTI_REGIONS, MULTI_REGIONS.slice(0, 2))).toBe(false);
+  });
+
+  it("maps zero-less negative bars and beats across 4/4, 3/4, and 6/8", () => {
+    expect(beatsBeforeBar1ToBarBeat(1, 4)).toEqual({ bar: -1, beat: 4 });
+    expect(beatsBeforeBar1ToBarBeat(4, 4)).toEqual({ bar: -1, beat: 1 });
+    expect(beatsBeforeBar1ToBarBeat(5, 4)).toEqual({ bar: -2, beat: 4 });
+    expect(beatsBeforeBar1ToBarBeat(6, 4)).toEqual({ bar: -2, beat: 3 });
+    expect(beatsBeforeBar1ToBarBeat(8, 4)).toEqual({ bar: -2, beat: 1 });
+
+    expect(beatsBeforeBar1ToBarBeat(1, 3)).toEqual({ bar: -1, beat: 3 });
+    expect(beatsBeforeBar1ToBarBeat(3, 3)).toEqual({ bar: -1, beat: 1 });
+    expect(beatsBeforeBar1ToBarBeat(4, 3)).toEqual({ bar: -2, beat: 3 });
+
+    expect(beatsBeforeBar1ToBarBeat(1, 6)).toEqual({ bar: -1, beat: 6 });
+    expect(beatsBeforeBar1ToBarBeat(6, 6)).toEqual({ bar: -1, beat: 1 });
+    expect(beatsBeforeBar1ToBarBeat(7, 6)).toEqual({ bar: -2, beat: 6 });
+
+    expect(formatNegativeBarBeat(-2, 3)).toBe("-2:3");
+
+    // In MULTI_REGIONS, r1 starts at t=2.0s (4/4 @ 120 BPM, 0.5s/beat)
+    expect(barBeatToQuantTime(-1, 4, MULTI_REGIONS)).toBeCloseTo(1.5, 4);
+    expect(barBeatToQuantTime(-1, 1, MULTI_REGIONS)).toBeCloseTo(0.0, 4);
   });
 });

@@ -45,6 +45,9 @@ class ProcessingTelemetry(BaseModel):
     warnings: List[str] = Field(default_factory=list)
     trimmed_head_past_bar1: bool = False
     shifted_bars: int = 0
+    extra_head_beats: int = 0
+    total_lead_in_beats: int = 0
+    count_in_start_sec: float = 0.0
     import_mode: str = "single_separated"
     channel_mode: str = "stereo"
     has_original_regencia: bool = False
@@ -58,6 +61,7 @@ class TrimSettings(BaseModel):
     start_sample: int = Field(default=0, ge=0)
     end_sample: Optional[int] = Field(default=None, ge=1)
     tail_fade_out_ms: int = Field(default=120, ge=0, le=1000)
+    extra_head_beats: int = Field(default=0, ge=0, le=12)
 
 
 class TrimAnalysis(BaseModel):
@@ -223,6 +227,9 @@ class ProjectMap(BaseModel):
     head_overhang_sec: float = 0.0
     tail_overhang_sec: float = 0.0
     orig_to_quant_anchors: List[Tuple[int, float]] = Field(default_factory=list)
+    lead_in_beats: int = 0
+    extra_head_beats: int = 0
+    count_in_start_sec: float = 0.0
     import_mode: Literal["single_separated", "single_unseparated", "multitrack"] = "single_separated"
     source_channel_mode: Literal["stereo", "mono"] = "stereo"
     split_channel_music_side: Optional[Literal["left", "right"]] = None
@@ -290,6 +297,15 @@ def migrate_project_map(raw: Dict[str, Any]) -> Dict[str, Any]:
     data.setdefault("head_overhang_sec", 0.0)
     data.setdefault("tail_overhang_sec", 0.0)
     data.setdefault("orig_to_quant_anchors", [])
+    data.setdefault("extra_head_beats", 0)
+    data.setdefault("lead_in_beats", 0)
+    data.setdefault("count_in_start_sec", 0.0)
+    cfg_norm = dict(data.get("config") or {})
+    trim_norm = dict(cfg_norm.get("trim") or {})
+    if trim_norm:
+        trim_norm.setdefault("extra_head_beats", 0)
+        cfg_norm["trim"] = trim_norm
+        data["config"] = cfg_norm
     data.setdefault("import_mode", "single_separated")
     data.setdefault("source_channel_mode", "stereo")
     data.setdefault("split_channel_music_side", None)

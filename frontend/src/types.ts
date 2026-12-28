@@ -39,6 +39,7 @@ export interface TrimSettings {
   start_sample: number;
   end_sample?: number | null;
   tail_fade_out_ms: number;
+  extra_head_beats?: number;
 }
 
 export interface TrimAnalysis {
@@ -79,6 +80,9 @@ export interface ProcessingTelemetry {
   warnings: string[];
   trimmed_head_past_bar1?: boolean;
   shifted_bars?: number;
+  extra_head_beats?: number;
+  total_lead_in_beats?: number;
+  count_in_start_sec?: number;
   import_mode?: ImportMode;
   channel_mode?: SourceChannelMode;
   has_original_regencia?: boolean;
@@ -226,6 +230,9 @@ export interface ProjectMap {
   head_overhang_sec?: number;
   tail_overhang_sec?: number;
   orig_to_quant_anchors?: Array<[number, number]>;
+  lead_in_beats?: number;
+  extra_head_beats?: number;
+  count_in_start_sec?: number;
   import_mode?: ImportMode;
   source_channel_mode?: SourceChannelMode;
   split_channel_music_side?: SplitChannelSide | null;

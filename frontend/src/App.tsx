@@ -29,7 +29,7 @@ import {
   composeRegenciaPeaks,
   COUNT_WORDS_PT,
 } from "./audio/regenciaScheduler";
-import { regionsTimingEqual } from "./utils/timelineGrid";
+import { beatsBeforeBar1ToBarBeat, regionsTimingEqual } from "./utils/timelineGrid";
 import { buildFallbackAnchors, origSampleToQuantSec } from "./utils/trimCoords";
 import { BootScreen, EmptyWaitingWorkspace } from "./components/BootScreen";
 import { CueInspector, type CueEditMeta } from "./components/CueInspector";
@@ -77,7 +77,20 @@ const DEFAULT_TRIM_OFF: TrimSettings = {
   start_sample: 0,
   end_sample: null,
   tail_fade_out_ms: 0,
+  extra_head_beats: 0,
 };
+
+function normalizeTrimSettings(t?: TrimSettings | null): TrimSettings {
+  if (!t) return DEFAULT_TRIM_OFF;
+  return {
+    enabled: Boolean(t.enabled),
+    mode: t.mode === "manual" ? "manual" : "auto",
+    start_sample: Math.max(0, Math.round(t.start_sample ?? 0)),
+    end_sample: t.end_sample ?? null,
+    tail_fade_out_ms: Math.max(0, Math.round(t.tail_fade_out_ms ?? 0)),
+    extra_head_beats: Math.max(0, Math.round(t.extra_head_beats ?? 0)),
+  };
+}
 
 type InspectorTab = "regions" | "cues" | "export";
 
@@ -349,7 +362,7 @@ export const App: React.FC = () => {
         setDraftClick(updated.config.click);
       }
       if (!trimDirtyRef.current) {
-        setDraftTrim(updated.config.trim ?? DEFAULT_TRIM_OFF);
+        setDraftTrim(normalizeTrimSettings(updated.config.trim));
       }
 
       const engine = engineRef.current;
@@ -476,7 +489,7 @@ export const App: React.FC = () => {
       setDraftRegencia(proj.config.regencia);
       setDraftClick(proj.config.click);
       setClickDirty(false);
-      setDraftTrim(proj.config.trim ?? DEFAULT_TRIM_OFF);
+      setDraftTrim(normalizeTrimSettings(proj.config.trim));
       setTrimDirty(false);
       setSelectedRegionId(proj.regions[0]?.id ?? null);
       setSelectedCueId(proj.cues[0]?.id ?? null);
@@ -1024,7 +1037,7 @@ export const App: React.FC = () => {
       setDraftCues(current.cues);
       setDraftClick(current.config.click);
       setDraftRegencia(current.config.regencia);
-      setDraftTrim(current.config.trim ?? DEFAULT_TRIM_OFF);
+      setDraftTrim(normalizeTrimSettings(current.config.trim));
       showToast("Alterações salvas!");
       await executePendingGuardAction(action);
     } catch (err) {
@@ -1057,7 +1070,7 @@ export const App: React.FC = () => {
     setDraftRegencia(activeProject.config.regencia);
     setDraftClick(activeProject.config.click);
     setClickDirty(false);
-    setDraftTrim(activeProject.config.trim ?? DEFAULT_TRIM_OFF);
+    setDraftTrim(normalizeTrimSettings(activeProject.config.trim));
     setTrimDirty(false);
     await executePendingGuardAction(action);
   }, [pendingGuardAction, activeProject, executePendingGuardAction]);
@@ -1119,14 +1132,12 @@ export const App: React.FC = () => {
     if (!activeProject) return { bar: 1, beat: 1, isCountIn: false };
     if (currentTime < activeProject.count_in_duration_sec - 0.01) {
       const firstReg = activeProject.regions[0];
-      const beatsPerBar = firstReg?.time_signature_num ?? 4;
-      const leadInBars = Math.max(1, activeProject.lead_in_bars ?? activeProject.count_in_bars);
-      const barDur = activeProject.count_in_duration_sec / leadInBars;
-      const beatDur = barDur / beatsPerBar;
-      const absBeat = Math.max(0, Math.floor(currentTime / Math.max(1e-4, beatDur)));
-      const barOffset = Math.min(leadInBars - 1, Math.floor(absBeat / beatsPerBar));
-      const beat = (absBeat % beatsPerBar) + 1;
-      return { bar: barOffset - leadInBars, beat, isCountIn: true };
+      const beatsPerBar = Math.max(1, firstReg?.time_signature_num ?? 4);
+      const beatDur = firstReg ? 60 / Math.max(30, firstReg.target_bpm) : 0.5;
+      const bar1Sec = activeProject.count_in_duration_sec;
+      const beatsBeforeBar1 = Math.max(1, Math.ceil((bar1Sec - currentTime) / Math.max(1e-4, beatDur)));
+      const { bar, beat } = beatsBeforeBar1ToBarBeat(beatsBeforeBar1, beatsPerBar);
+      return { bar, beat, isCountIn: true };
     }
     for (const reg of activeProject.regions) {
       if (currentTime >= reg.start_time_quant - 0.01 && currentTime < reg.end_time_quant) {
@@ -2028,7 +2039,9 @@ export const App: React.FC = () => {
         : buildFallbackAnchors(srcSamples, activeProject.total_duration_sec, activeProject.count_in_duration_sec, sr);
     const startS = draftTrim.enabled
       ? draftTrim.mode === "manual"
-        ? draftTrim.start_sample
+        ? (draftTrim.extra_head_beats ?? 0) > 0
+          ? 0
+          : draftTrim.start_sample
         : (activeProject.trim_analysis?.auto_start_sample ?? 0)
       : 0;
     const endS = draftTrim.enabled
@@ -2036,7 +2049,10 @@ export const App: React.FC = () => {
         ? (draftTrim.end_sample ?? srcSamples)
         : (activeProject.trim_analysis?.auto_end_sample ?? srcSamples)
       : srcSamples;
-    const pStart = Math.max(0, origSampleToQuantSec(startS, anchors));
+    const pStart =
+      startS <= 0 || (draftTrim.extra_head_beats ?? 0) > 0
+        ? 0
+        : Math.max(0, origSampleToQuantSec(startS, anchors));
     const pEnd = Math.min(activeProject.total_duration_sec, origSampleToQuantSec(endS, anchors));
     engine.setPreviewTrimWindow(
       pStart,
@@ -2159,6 +2175,8 @@ export const App: React.FC = () => {
     activeProject?.project_id,
     activeProject?.sample_rate,
     activeProject?.lead_in_bars,
+    activeProject?.lead_in_beats,
+    activeProject?.count_in_duration_sec,
     activeProject?.count_in_bars,
     draftRegencia?.voice,
     draftRegencia?.speech_rate,
@@ -2190,20 +2208,27 @@ export const App: React.FC = () => {
       const announceBars = activeProject.announcement_bars ?? 0;
       const countInCfg = activeProject.config.click.count_in_bars;
       const firstReg = activeProject.regions[0];
+      const nBeatsFirst = Math.max(1, firstReg?.time_signature_num ?? 4);
+      const firstBeatDur = firstReg ? 60 / Math.max(30, firstReg.target_bpm) : 0.5;
+      const totalLeadInBeats =
+        activeProject.lead_in_beats && activeProject.lead_in_beats > 0
+          ? activeProject.lead_in_beats
+          : leadInBars * nBeatsFirst;
       const countInStartSec =
-        firstReg && leadInBars >= 1
-          ? (leadInBars - 1) * firstReg.time_signature_num * (60 / Math.max(30, firstReg.target_bpm))
-          : 0;
+        activeProject.count_in_start_sec !== undefined && activeProject.count_in_start_sec !== null && activeProject.count_in_start_sec >= 0 && activeProject.lead_in_beats
+          ? activeProject.count_in_start_sec
+          : Math.max(0, activeProject.count_in_duration_sec - nBeatsFirst * firstBeatDur);
       return buildRegenciaSchedule({
         cues: cuesList,
         regions: activeProject.regions,
         settings: draftRegencia,
         lead_in_bars: leadInBars,
+        total_lead_in_beats: totalLeadInBeats,
         count_in_bars_config: countInCfg,
         announcement_active:
           Boolean(draftRegencia.announce_track_name && (draftRegencia.track_name_text || "").trim()) &&
           announceBars >= 0 &&
-          leadInBars >= 1,
+          totalLeadInBeats >= nBeatsFirst,
         announcement_text: draftRegencia.track_name_text || "",
         count_in_start_sec: countInStartSec,
         total_duration_sec: activeProject.total_duration_sec,
@@ -2568,6 +2593,7 @@ export const App: React.FC = () => {
                     leadInBarsTotal={activeProject!.lead_in_bars ?? activeProject!.count_in_bars}
                     reusedAnnouncementBars={activeProject!.reused_announcement_bars ?? 0}
                     extraAnnouncementBars={activeProject!.extra_announcement_bars ?? 0}
+                    extraHeadBeats={activeProject!.extra_head_beats ?? 0}
                     regenciaSettings={draftRegencia}
                     voices={health?.voices ?? []}
                     autoSaveStatus={regenciaAutoSave.status}

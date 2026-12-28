@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Dict, List, Sequence
+from typing import Dict, List, Optional, Sequence
 
 from .models import CueEvent, RegenciaSettings, TempoRegion
 
@@ -34,6 +34,7 @@ def build_regencia_schedule(
     total_duration_sec: float,
     clip_durations: Dict[str, float],
     announcement_is_beep: bool = False,
+    total_lead_in_beats: Optional[int] = None,
 ) -> List[ScheduledRegenciaClip]:
     """
     Pure deterministic cue placement schedule mirrored 1:1 in frontend regenciaScheduler.ts.
@@ -69,12 +70,17 @@ def build_regencia_schedule(
             )
             announcement_end_sec = 0.05 + min(dur, max_dur)
 
-    # 1) Beat-synced spoken Count-In during the final pre-Bar-1 bar
+    # 1) Beat-synced spoken Count-In during the final pre-Bar-1 bar (auto-activates when total >= 1 bar)
     occupied_until_sec = announcement_end_sec
+    n_beats_first = int(regions[0].time_signature_num) if regions else 4
+    eff_lead_in_beats = (
+        int(total_lead_in_beats)
+        if total_lead_in_beats is not None
+        else int(lead_in_bars) * n_beats_first
+    )
     has_spoken_count_in = (
         bool(settings.include_count_in)
-        and int(count_in_bars_config) >= 1
-        and int(lead_in_bars) >= 1
+        and eff_lead_in_beats >= n_beats_first
         and len(regions) > 0
     )
     if has_spoken_count_in:
@@ -82,7 +88,7 @@ def build_regencia_schedule(
         beat_dur = 60.0 / max(30.0, float(first_reg.target_bpm))
         n_beats = int(first_reg.time_signature_num)
         count_words = COUNT_WORDS_PT[:n_beats]
-        bar_start_sec = (int(lead_in_bars) - 1) * n_beats * beat_dur
+        bar_start_sec = max(0.0, float(count_in_start_sec))
         for b_idx, word in enumerate(count_words):
             start_sec = bar_start_sec + b_idx * beat_dur
             if start_sec >= total_limit:
@@ -133,10 +139,11 @@ def build_regencia_schedule(
                     continue
             elif has_spoken_count_in:
                 cat_val = cue.category.value if hasattr(cue.category, "value") else str(cue.category)
-                if int(lead_in_bars) == 1 and cat_val == "estrutura":
+                free_before_count_in = float(count_in_start_sec)
+                if free_before_count_in < 0.45 and cat_val == "estrutura":
                     continue
                 if t_speak < occupied_until_sec:
-                    if int(lead_in_bars) >= 2 and not announcement_active:
+                    if free_before_count_in >= 0.45 and not announcement_active:
                         t_speak = 0.05
                     else:
                         continue

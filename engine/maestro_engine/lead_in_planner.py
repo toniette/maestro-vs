@@ -28,6 +28,9 @@ class LeadInPlan:
     announcement_window_end_sec: float
     count_in_start_sec: float
     count_in_start_sample: int
+    extra_head_beats: int = 0
+    total_lead_in_beats: int = 0
+    spoken_count_in_active: bool = False
     warnings: List[str] = field(default_factory=list)
 
 
@@ -37,6 +40,7 @@ def plan_lead_in(
     first_reg: Optional[TempoRegion],
     sr: int,
     measure_tts_fn: Optional[MeasureTtsFn] = None,
+    extra_head_beats: int = 0,
 ) -> LeadInPlan:
     """
     Pure lead-in planner implementing OQ2 = C:
@@ -63,11 +67,16 @@ def plan_lead_in(
             announcement_window_end_sec=0.0,
             count_in_start_sec=0.0,
             count_in_start_sample=0,
+            extra_head_beats=0,
+            total_lead_in_beats=0,
+            spoken_count_in_active=False,
             warnings=[],
         )
 
+    n_beats = max(1, int(first_reg.time_signature_num))
+    extra_beats = max(0, min(2 * n_beats, int(extra_head_beats or 0)))
     beat_dur = 60.0 / max(30.0, float(first_reg.target_bpm))
-    bar_dur = first_reg.time_signature_num * beat_dur
+    bar_dur = n_beats * beat_dur
     warnings: List[str] = []
 
     raw_text = (regencia_settings.track_name_text or "").strip()
@@ -117,7 +126,10 @@ def plan_lead_in(
             else:
                 needed_bars = raw_needed
 
-    spoken_count_in_reserved = 1 if (regencia_settings.include_count_in and base_count_in >= 1) else 0
+    spoken_requested = bool(regencia_settings.include_count_in) and (
+        base_count_in >= 1 or extra_beats >= n_beats
+    )
+    spoken_count_in_reserved = 1 if (spoken_requested and base_count_in >= 1) else 0
     free_existing_bars = max(0, base_count_in - spoken_count_in_reserved)
 
     if announcement_active:
@@ -129,13 +141,17 @@ def plan_lead_in(
         extra_bars = 0
         announcement_bars = 0
 
-    total_lead_in_bars = base_count_in + extra_bars
-    lead_in_samples = int(round(total_lead_in_bars * bar_dur * sr))
+    base_bars = base_count_in + extra_bars
+    total_lead_in_beats = base_bars * n_beats + extra_beats
+    lead_in_sec = total_lead_in_beats * beat_dur
+    lead_in_samples = int(round(lead_in_sec * sr))
+    total_lead_in_bars = int(math.ceil(total_lead_in_beats / float(n_beats))) if total_lead_in_beats > 0 else 0
 
-    if spoken_count_in_reserved == 1:
-        count_in_start_sec = (total_lead_in_bars - 1) * bar_dur
+    spoken_count_in_active = bool(regencia_settings.include_count_in) and total_lead_in_beats >= n_beats
+    if spoken_count_in_active:
+        count_in_start_sec = max(0.0, lead_in_sec - bar_dur)
     else:
-        count_in_start_sec = total_lead_in_bars * bar_dur
+        count_in_start_sec = lead_in_sec
     count_in_start_sample = int(round(count_in_start_sec * sr))
 
     announcement_window_end_sec = (
@@ -158,5 +174,8 @@ def plan_lead_in(
         announcement_window_end_sec=round(float(announcement_window_end_sec), 4),
         count_in_start_sec=round(float(count_in_start_sec), 4),
         count_in_start_sample=count_in_start_sample,
+        extra_head_beats=extra_beats,
+        total_lead_in_beats=total_lead_in_beats,
+        spoken_count_in_active=spoken_count_in_active,
         warnings=warnings,
     )

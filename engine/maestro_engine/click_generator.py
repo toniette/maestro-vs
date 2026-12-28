@@ -64,10 +64,12 @@ def generate_click_track(
     settings: ClickSettings,
     total_target_samples: Optional[int] = None,
     click_stop_sample: Optional[int] = None,
+    lead_in_beats: Optional[int] = None,
 ) -> np.ndarray:
     """
     Generate a zero-drift stereo click track following every tempo region & time signature,
-    running continuously from t=0 across the full pre-roll (count_in_bars = total_lead_in_bars)
+    running continuously from t=0 across the full beat-accurate lead-in (downbeat accents
+    anchored backwards from Bar 1 Beat 1 so partial leading bars stay strictly phase-locked)
     and optionally stopping cleanly at click_stop_sample before a reverb decay tail while
     padding digital silence to exact total_target_samples.
     """
@@ -102,17 +104,25 @@ def generate_click_track(
     if not regions:
         return np.stack([mono, mono], axis=0)
 
-    # 1) Full pre-roll lead-in bars at first region's BPM & meter (continuous from t=0)
+    # 1) Full beat-accurate lead-in at first region's BPM & meter (continuous from t=0),
+    # downbeat accents anchored backwards from Bar 1 Beat 1 so partial leading bars stay phase-locked.
     first_reg = regions[0]
     first_beat_dur = 60.0 / max(30.0, first_reg.target_bpm)
+    n_beats = max(1, int(first_reg.time_signature_num))
+    total_pre_beats = (
+        max(0, int(lead_in_beats))
+        if lead_in_beats is not None
+        else max(0, int(count_in_bars)) * n_beats
+    )
     t = 0.0
-    for _bar in range(count_in_bars):
-        for b in range(first_reg.time_signature_num):
-            place_hit(int(round(t * sr)), hi_hit if b == 0 else lo_hit)
-            for s in range(1, sub_div):
-                st = t + (s / sub_div) * first_beat_dur
-                place_hit(int(round(st * sr)), sub_hit)
-            t += first_beat_dur
+    for k in range(total_pre_beats):
+        beats_before_bar1 = total_pre_beats - k
+        is_downbeat = (beats_before_bar1 % n_beats) == 0
+        place_hit(int(round(t * sr)), hi_hit if is_downbeat else lo_hit)
+        for s in range(1, sub_div):
+            st = t + (s / sub_div) * first_beat_dur
+            place_hit(int(round(st * sr)), sub_hit)
+        t += first_beat_dur
 
     # 2) All Tempo Regions sequentially (exact quantized beat grid), stopped at click_stop_sample
     for reg in regions:

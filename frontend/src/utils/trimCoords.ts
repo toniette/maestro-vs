@@ -8,15 +8,16 @@ export function buildFallbackAnchors(
   sourceNumSamples: number,
   totalDurationSec: number,
   countInDurationSec: number,
-  sampleRate: number
+  sampleRate: number,
+  firstBeatOrigSec = 0
 ): TrimAnchor[] {
   const sr = Math.max(1, sampleRate);
   const srcTotal = Math.max(1, sourceNumSamples);
-  const activeStartSec = Math.max(0, countInDurationSec);
+  const activeStartSec = Math.max(0, countInDurationSec - Math.max(0, firstBeatOrigSec));
   const activeDurSec = Math.max(0.5, totalDurationSec - activeStartSec);
   const tailSec = activeStartSec + Math.max(activeDurSec, srcTotal / sr);
   return [
-    [0, activeStartSec],
+    [0, Number(activeStartSec.toFixed(5))],
     [srcTotal, Number(tailSec.toFixed(5))],
   ];
 }

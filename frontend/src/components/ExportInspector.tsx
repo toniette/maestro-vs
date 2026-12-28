@@ -220,7 +220,8 @@ export const ExportInspector: React.FC<ExportInspectorProps> = ({
 
         <div style={{ fontSize: 10.5, color: "var(--text-muted)", fontFamily: "var(--font-mono)", lineHeight: 1.45 }}>
           Entrada: {project.lead_in_bars ?? project.count_in_bars} comp. (
-          {project.announcement_bars ?? 0} anúncio + {project.config.click.count_in_bars} cont.) ·
+          {project.announcement_bars ?? 0} anúncio + {project.config.click.count_in_bars} cont.
+          {(project.extra_head_beats ?? 0) > 0 ? ` + ${project.extra_head_beats}t margem` : ""}) ·
           Duração final: {project.total_duration_sec.toFixed(1)}s
           {project.click_stop_sample != null && (
             <> · Click até {(project.click_stop_sample / (project.sample_rate || 44100)).toFixed(1)}s</>

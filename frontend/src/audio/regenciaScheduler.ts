@@ -23,6 +23,7 @@ export interface RegenciaScheduleInput {
   total_duration_sec: number;
   clip_durations: Record<string, number>;
   announcement_is_beep?: boolean;
+  total_lead_in_beats?: number;
 }
 
 export function normalizePhraseKey(rate: string, text: string): string {
@@ -50,6 +51,7 @@ export function buildRegenciaSchedule(input: RegenciaScheduleInput): ScheduledRe
     total_duration_sec,
     clip_durations,
     announcement_is_beep = false,
+    total_lead_in_beats,
   } = input;
 
   const totalLimit = Math.max(0, total_duration_sec);
@@ -78,12 +80,16 @@ export function buildRegenciaSchedule(input: RegenciaScheduleInput): ScheduledRe
     }
   }
 
-  // 1) Beat-synced spoken Count-In during the final pre-Bar-1 bar
+  // 1) Beat-synced spoken Count-In during the final pre-Bar-1 bar (auto-activates when total >= 1 bar)
   let occupiedUntilSec = announcementEndSec;
+  const nBeatsFirst = regions.length > 0 ? regions[0].time_signature_num : 4;
+  const effLeadInBeats =
+    total_lead_in_beats !== undefined && total_lead_in_beats !== null
+      ? Math.max(0, Math.round(total_lead_in_beats))
+      : lead_in_bars * nBeatsFirst;
   const hasSpokenCountIn =
     Boolean(settings.include_count_in) &&
-    count_in_bars_config >= 1 &&
-    lead_in_bars >= 1 &&
+    effLeadInBeats >= nBeatsFirst &&
     regions.length > 0;
 
   if (hasSpokenCountIn) {
@@ -91,7 +97,7 @@ export function buildRegenciaSchedule(input: RegenciaScheduleInput): ScheduledRe
     const beatDur = 60 / Math.max(30, firstReg.target_bpm);
     const nBeats = firstReg.time_signature_num;
     const words = COUNT_WORDS_PT.slice(0, nBeats);
-    const barStartSec = (lead_in_bars - 1) * nBeats * beatDur;
+    const barStartSec = Math.max(0, count_in_start_sec);
     for (let bIdx = 0; bIdx < words.length; bIdx++) {
       const startSec = barStartSec + bIdx * beatDur;
       if (startSec >= totalLimit) continue;
@@ -142,11 +148,12 @@ export function buildRegenciaSchedule(input: RegenciaScheduleInput): ScheduledRe
           continue;
         }
       } else if (hasSpokenCountIn) {
-        if (lead_in_bars === 1 && cue.category === "estrutura") {
+        const freeBeforeCountIn = count_in_start_sec;
+        if (freeBeforeCountIn < 0.45 && cue.category === "estrutura") {
           continue;
         }
         if (tSpeak < occupiedUntilSec) {
-          if (lead_in_bars >= 2 && !announcement_active) {
+          if (freeBeforeCountIn >= 0.45 && !announcement_active) {
             tSpeak = 0.05;
           } else {
             continue;

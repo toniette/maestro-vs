@@ -226,6 +226,21 @@ def detect_conservative_trim_bounds(full_audio: np.ndarray, sr: int) -> TrimAnal
     )
 
 
+def resolve_extra_head_beats(
+    settings: Optional[TrimSettings],
+    time_signature_num: int = 4,
+) -> int:
+    """
+    Resolve beat-snapped negative head margin in [0 .. 2 * time_signature_num].
+    Only active in manual enabled mode; clamped cleanly when meter shrinks.
+    """
+    if settings is None or not settings.enabled or settings.mode != "manual":
+        return 0
+    n_beats = max(1, int(time_signature_num))
+    raw = int(getattr(settings, "extra_head_beats", 0) or 0)
+    return max(0, min(2 * n_beats, raw))
+
+
 def resolve_effective_trim(
     analysis: Optional[TrimAnalysis],
     settings: TrimSettings,
@@ -237,13 +252,17 @@ def resolve_effective_trim(
     Resolve active (trim_start_sample, trim_end_sample) in immutable source sample coordinates.
     - mode == "auto": start_sample stays clamped <= first_beat_orig_sample to protect Bar 1.
     - mode == "manual": start_sample may move freely past Bar 1 (enforcing >= 1.0s surviving span).
+      When extra_head_beats > 0, start_sample is forced to 0 (mutual exclusion).
     """
     total = max(1, int(source_num_samples))
     if not settings.enabled:
         return 0, total
 
     if settings.mode == "manual":
-        start = max(0, int(settings.start_sample))
+        if int(getattr(settings, "extra_head_beats", 0) or 0) > 0:
+            start = 0
+        else:
+            start = max(0, int(settings.start_sample))
         end = total if settings.end_sample is None else min(total, max(1, int(settings.end_sample)))
         min_span = min(max(1, total - 1), max(1, int(round(MIN_MANUAL_SURVIVING_SEC * max(1, int(sr))))))
         start = max(0, min(total - min_span, start))

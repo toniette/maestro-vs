@@ -26,6 +26,7 @@ from .audio_trimmer import (
     detect_conservative_trim_bounds,
     detect_tail_click_stop_sample,
     resolve_effective_trim,
+    resolve_extra_head_beats,
 )
 from .click_generator import generate_click_track
 from .lead_in_planner import LeadInPlan, plan_lead_in
@@ -334,6 +335,25 @@ def _resolve_click_stop_sample(
     return None
 
 
+def _plan_project_lead_in(
+    click_settings: ClickSettings,
+    regencia_settings: RegenciaSettings,
+    trim_settings: Optional[TrimSettings],
+    first_reg: Optional[TempoRegion],
+    sr: int,
+) -> LeadInPlan:
+    n_beats = int(first_reg.time_signature_num) if first_reg is not None else 4
+    extra_beats = resolve_extra_head_beats(trim_settings, n_beats)
+    return plan_lead_in(
+        click_settings=click_settings,
+        regencia_settings=regencia_settings,
+        first_reg=first_reg,
+        sr=sr,
+        measure_tts_fn=measure_cue_phrase_duration,
+        extra_head_beats=extra_beats,
+    )
+
+
 def _render_tracks_to_dir(
     tracks_dir: Path,
     raw_stems: Dict[str, np.ndarray],
@@ -358,12 +378,12 @@ def _render_tracks_to_dir(
     across all 8 WAVs, and optionally commits via atomic staging swap.
     """
     eff_trim_cfg = trim_settings or TrimSettings(enabled=False, tail_fade_out_ms=0)
-    eff_lead_in = lead_in_plan or plan_lead_in(
+    eff_lead_in = lead_in_plan or _plan_project_lead_in(
         click_settings=click_settings,
         regencia_settings=regencia_settings,
+        trim_settings=eff_trim_cfg,
         first_reg=tempo_res.regions[0] if tempo_res.regions else None,
         sr=sr,
-        measure_tts_fn=measure_cue_phrase_duration,
     )
     eff_lead_in_samples = eff_lead_in.lead_in_samples
     lead_in_sec = eff_lead_in_samples / float(sr)
@@ -493,6 +513,11 @@ def _render_tracks_to_dir(
         sr=sr,
     )
 
+    if active_regions:
+        assert abs(float(active_regions[0].start_time_quant) - (eff_lead_in_samples / float(sr))) <= 0.002, (
+            f"Bar 1 start_time_quant misaligned: {active_regions[0].start_time_quant} vs {eff_lead_in_samples / float(sr)}"
+        )
+
     click_audio = generate_click_track(
         regions=active_regions,
         total_duration_sec=total_dur_sec,
@@ -501,6 +526,7 @@ def _render_tracks_to_dir(
         settings=click_settings,
         total_target_samples=total_target_samples,
         click_stop_sample=click_stop_sample,
+        lead_in_beats=eff_lead_in.total_lead_in_beats,
     )
     regencia_audio = generate_regencia_track(
         cues=active_cues,
@@ -761,14 +787,15 @@ def run_full_pipeline(
         )
 
         # Plan lead-in (OQ2 = C) and rebuild grid if extra announcement bars are needed
-        lead_in_plan = plan_lead_in(
+        lead_in_plan = _plan_project_lead_in(
             click_settings=config.click,
             regencia_settings=config.regencia,
+            trim_settings=config.trim,
             first_reg=tempo_res.regions[0] if tempo_res.regions else None,
             sr=sr,
-            measure_tts_fn=measure_cue_phrase_duration,
         )
-        if lead_in_plan.total_lead_in_bars != config.click.count_in_bars:
+        first_n_beats = int(tempo_res.regions[0].time_signature_num) if tempo_res.regions else 4
+        if lead_in_plan.total_lead_in_beats != config.click.count_in_bars * first_n_beats:
             existing_raw_bpms = [pt.raw_bpm for pt in tempo_res.bpm_curve]
             tempo_res = build_quantized_grid_from_regions(
                 regions=tempo_res.regions,
@@ -777,6 +804,7 @@ def run_full_pipeline(
                 duration_orig=source_num_samples / float(sr),
                 sr=sr,
                 count_in_bars=lead_in_plan.total_lead_in_bars,
+                lead_in_beats=lead_in_plan.total_lead_in_beats,
             )
 
         total_preview_samples = _compute_total_target_samples(
@@ -871,6 +899,9 @@ def run_full_pipeline(
             announcement_duration_sec=lead_in_plan.announcement_sec,
             announcement_bars=lead_in_plan.announcement_bars,
             lead_in_bars=lead_in_plan.total_lead_in_bars,
+            extra_head_beats=lead_in_plan.extra_head_beats,
+            total_lead_in_beats=lead_in_plan.total_lead_in_beats,
+            count_in_start_sec=lead_in_plan.count_in_start_sec,
             total_num_samples=total_samples,
             stage_timings_sec={
                 "trim_sec": trim_sec,
@@ -899,6 +930,9 @@ def run_full_pipeline(
             reused_announcement_bars=lead_in_plan.reused_bars,
             extra_announcement_bars=lead_in_plan.extra_announcement_bars,
             lead_in_bars=lead_in_plan.total_lead_in_bars,
+            lead_in_beats=lead_in_plan.total_lead_in_beats,
+            extra_head_beats=lead_in_plan.extra_head_beats,
+            count_in_start_sec=lead_in_plan.count_in_start_sec,
             announcement_duration_sec=lead_in_plan.announcement_sec,
             total_bars=tempo_res.total_bars,
             total_duration_sec=round(total_samples / float(sr), 4),
@@ -1049,14 +1083,15 @@ def run_multitrack_pipeline(
             sr=sr,
         )
 
-        lead_in_plan = plan_lead_in(
+        lead_in_plan = _plan_project_lead_in(
             click_settings=config.click,
             regencia_settings=config.regencia,
+            trim_settings=config.trim,
             first_reg=tempo_res.regions[0] if tempo_res.regions else None,
             sr=sr,
-            measure_tts_fn=measure_cue_phrase_duration,
         )
-        if lead_in_plan.total_lead_in_bars != config.click.count_in_bars:
+        first_n_beats = int(tempo_res.regions[0].time_signature_num) if tempo_res.regions else 4
+        if lead_in_plan.total_lead_in_beats != config.click.count_in_bars * first_n_beats:
             existing_raw_bpms = [pt.raw_bpm for pt in tempo_res.bpm_curve]
             tempo_res = build_quantized_grid_from_regions(
                 regions=tempo_res.regions,
@@ -1065,6 +1100,7 @@ def run_multitrack_pipeline(
                 duration_orig=source_num_samples / float(sr),
                 sr=sr,
                 count_in_bars=lead_in_plan.total_lead_in_bars,
+                lead_in_beats=lead_in_plan.total_lead_in_beats,
             )
 
         total_preview_samples = _compute_total_target_samples(
@@ -1141,6 +1177,9 @@ def run_multitrack_pipeline(
             announcement_duration_sec=lead_in_plan.announcement_sec,
             announcement_bars=lead_in_plan.announcement_bars,
             lead_in_bars=lead_in_plan.total_lead_in_bars,
+            extra_head_beats=lead_in_plan.extra_head_beats,
+            total_lead_in_beats=lead_in_plan.total_lead_in_beats,
+            count_in_start_sec=lead_in_plan.count_in_start_sec,
             total_num_samples=total_samples,
             stage_timings_sec={
                 "ingest_sec": ingest_sec,
@@ -1170,6 +1209,9 @@ def run_multitrack_pipeline(
             reused_announcement_bars=lead_in_plan.reused_bars,
             extra_announcement_bars=lead_in_plan.extra_announcement_bars,
             lead_in_bars=lead_in_plan.total_lead_in_bars,
+            lead_in_beats=lead_in_plan.total_lead_in_beats,
+            extra_head_beats=lead_in_plan.extra_head_beats,
+            count_in_start_sec=lead_in_plan.count_in_start_sec,
             announcement_duration_sec=lead_in_plan.announcement_sec,
             total_bars=tempo_res.total_bars,
             total_duration_sec=round(total_samples / float(sr), 4),
@@ -1282,6 +1324,9 @@ def _apply_render_metadata(
     tel.announcement_duration_sec = lead_in_plan.announcement_sec
     tel.announcement_bars = lead_in_plan.announcement_bars
     tel.lead_in_bars = lead_in_plan.total_lead_in_bars
+    tel.extra_head_beats = lead_in_plan.extra_head_beats
+    tel.total_lead_in_beats = lead_in_plan.total_lead_in_beats
+    tel.count_in_start_sec = lead_in_plan.count_in_start_sec
     tel.total_num_samples = total_samples
     tel.stage_timings_sec["quantize_sec"] = float(rendered["quant_sec"])
     trimmed_leading = int(rendered.get("trimmed_leading_bars", 0))
@@ -1308,6 +1353,9 @@ def _apply_render_metadata(
     project.reused_announcement_bars = lead_in_plan.reused_bars
     project.extra_announcement_bars = lead_in_plan.extra_announcement_bars
     project.lead_in_bars = lead_in_plan.total_lead_in_bars
+    project.lead_in_beats = lead_in_plan.total_lead_in_beats
+    project.extra_head_beats = lead_in_plan.extra_head_beats
+    project.count_in_start_sec = lead_in_plan.count_in_start_sec
     project.announcement_duration_sec = lead_in_plan.announcement_sec
     project.total_bars = max(1, tempo_res.total_bars - trimmed_leading) if trimmed_leading > 0 else tempo_res.total_bars
     project.total_duration_sec = round(total_samples / float(sr), 4)
@@ -1349,8 +1397,6 @@ def rerender_regions_and_quantization(
     and committing via atomic staging swap.
     """
     project = load_project_map(project_id, base_dir=base_dir)
-    if project.import_mode == "multitrack":
-        raise ValueError("Projetos importados em multipista já estão separados.")
     pdir = get_project_dir(project_id, base_dir)
     raw_stems_dir = pdir / "raw_stems"
     tracks_dir = pdir / "tracks"
@@ -1370,12 +1416,12 @@ def rerender_regions_and_quantization(
     existing_raw_bpms = [pt.raw_bpm for pt in project.bpm_curve]
     sorted_regs = sorted(new_regions, key=lambda r: r.start_bar)
 
-    lead_in_plan = plan_lead_in(
+    lead_in_plan = _plan_project_lead_in(
         click_settings=project.config.click,
         regencia_settings=project.config.regencia,
+        trim_settings=project.config.trim,
         first_reg=sorted_regs[0] if sorted_regs else None,
         sr=sr,
-        measure_tts_fn=measure_cue_phrase_duration,
     )
     tempo_res = build_quantized_grid_from_regions(
         regions=sorted_regs,
@@ -1384,6 +1430,7 @@ def rerender_regions_and_quantization(
         duration_orig=duration_orig or (source_num_samples / float(sr)),
         sr=sr,
         count_in_bars=lead_in_plan.total_lead_in_bars,
+        lead_in_beats=lead_in_plan.total_lead_in_beats,
     )
 
     first_beat_sample = int(round(tempo_res.first_beat_orig_sec * sr))
@@ -1522,12 +1569,12 @@ def reseparate_project(
         duration_orig = target_len / float(sr)
         existing_raw_bpms = [pt.raw_bpm for pt in project.bpm_curve]
         sorted_regs = sorted(project.regions, key=lambda r: r.start_bar)
-        lead_in_plan = plan_lead_in(
+        lead_in_plan = _plan_project_lead_in(
             click_settings=project.config.click,
             regencia_settings=project.config.regencia,
+            trim_settings=project.config.trim,
             first_reg=sorted_regs[0] if sorted_regs else None,
             sr=sr,
-            measure_tts_fn=measure_cue_phrase_duration,
         )
         tempo_res = build_quantized_grid_from_regions(
             regions=sorted_regs,
@@ -1536,6 +1583,7 @@ def reseparate_project(
             duration_orig=duration_orig,
             sr=sr,
             count_in_bars=lead_in_plan.total_lead_in_bars,
+            lead_in_beats=lead_in_plan.total_lead_in_beats,
         )
         first_beat_sample = int(round(tempo_res.first_beat_orig_sec * sr))
         eff_trim_start, eff_trim_end = resolve_effective_trim(
@@ -1618,8 +1666,6 @@ def reanalyze_project_from_raw_stems(
     reusing already-separated raw_stems/ (skips neural separation).
     """
     project = load_project_map(project_id, base_dir=base_dir)
-    if project.import_mode == "multitrack":
-        raise ValueError("Projetos importados em multipista já estão separados.")
     pdir = get_project_dir(project_id, base_dir)
     raw_stems_dir = pdir / "raw_stems"
     tracks_dir = pdir / "tracks"
@@ -1672,14 +1718,15 @@ def reanalyze_project_from_raw_stems(
         first_beat_orig_sample=first_beat_sample,
         sr=sr,
     )
-    lead_in_plan = plan_lead_in(
+    lead_in_plan = _plan_project_lead_in(
         click_settings=project.config.click,
         regencia_settings=project.config.regencia,
+        trim_settings=project.config.trim,
         first_reg=tempo_res.regions[0] if tempo_res.regions else None,
         sr=sr,
-        measure_tts_fn=measure_cue_phrase_duration,
     )
-    if lead_in_plan.total_lead_in_bars != project.config.click.count_in_bars:
+    first_n_beats = int(tempo_res.regions[0].time_signature_num) if tempo_res.regions else 4
+    if lead_in_plan.total_lead_in_beats != project.config.click.count_in_bars * first_n_beats:
         existing_raw_bpms = [pt.raw_bpm for pt in tempo_res.bpm_curve]
         tempo_res = build_quantized_grid_from_regions(
             regions=tempo_res.regions,
@@ -1688,6 +1735,7 @@ def reanalyze_project_from_raw_stems(
             duration_orig=source_num_samples / float(sr),
             sr=sr,
             count_in_bars=lead_in_plan.total_lead_in_bars,
+            lead_in_beats=lead_in_plan.total_lead_in_beats,
         )
 
     total_preview_samples = _compute_total_target_samples(
@@ -1783,8 +1831,6 @@ def ensure_regencia_wav_materialized(
 ) -> ProjectMap:
     """Materialize tracks/regencia.wav atomically if deferred cue edits marked it dirty."""
     project = load_project_map(project_id, base_dir=base_dir)
-    if project.import_mode == "multitrack":
-        raise ValueError("Projetos importados em multipista já estão separados.")
     pdir = get_project_dir(project_id, base_dir)
     tracks_dir = pdir / "tracks"
     reg_wav_path = tracks_dir / "regencia.wav"
@@ -1797,12 +1843,12 @@ def ensure_regencia_wav_materialized(
         if project.total_num_samples > 0
         else max(1, int(round(project.total_duration_sec * sr)))
     )
-    lead_in_plan = plan_lead_in(
+    lead_in_plan = _plan_project_lead_in(
         click_settings=project.config.click,
         regencia_settings=project.config.regencia,
+        trim_settings=project.config.trim,
         first_reg=project.regions[0] if project.regions else None,
         sr=sr,
-        measure_tts_fn=measure_cue_phrase_duration,
     )
     active_regs_mat, active_cues_mat = _active_view_for_project(project, lead_in_plan.lead_in_samples / float(sr))
     regencia_audio = generate_regencia_track(
@@ -1849,8 +1895,6 @@ def rerender_guides_only(
     re-alignment whenever lead_in_bars/samples or Track Name announcement geometry changes.
     """
     project = load_project_map(project_id, base_dir=base_dir)
-    if project.import_mode == "multitrack":
-        raise ValueError("Projetos importados em multipista já estão separados.")
     pdir = get_project_dir(project_id, base_dir)
     tracks_dir = pdir / "tracks"
     sr = project.sample_rate
@@ -1859,18 +1903,23 @@ def rerender_guides_only(
     eff_click = click_settings if click_settings is not None else prev_click
     eff_reg = regencia_settings if regencia_settings is not None else project.config.regencia
 
-    new_plan = plan_lead_in(
+    new_plan = _plan_project_lead_in(
         click_settings=eff_click,
         regencia_settings=eff_reg,
+        trim_settings=project.config.trim,
         first_reg=project.regions[0] if project.regions else None,
         sr=sr,
-        measure_tts_fn=measure_cue_phrase_duration,
     )
-    prev_lead_in_bars = project.lead_in_bars if project.lead_in_bars > 0 else project.count_in_bars
+    first_n_beats = int(project.regions[0].time_signature_num) if project.regions else 4
+    prev_lead_in_beats = (
+        int(project.lead_in_beats)
+        if getattr(project, "lead_in_beats", 0) > 0
+        else (project.lead_in_bars if project.lead_in_bars > 0 else project.count_in_bars) * first_n_beats
+    )
     prev_lead_in_samples = int(round(project.count_in_duration_sec * sr))
     lead_in_tol_samples = max(2, int(0.001 * sr))
     needs_full_realign = (
-        new_plan.total_lead_in_bars != prev_lead_in_bars
+        new_plan.total_lead_in_beats != prev_lead_in_beats
         or abs(new_plan.lead_in_samples - prev_lead_in_samples) > lead_in_tol_samples
         or (click_settings is not None and click_settings.stop_before_tail != prev_click.stop_before_tail)
         or (click_settings is not None and click_settings.manual_stop_bar != prev_click.manual_stop_bar)
@@ -1923,6 +1972,7 @@ def rerender_guides_only(
             settings=project.config.click,
             total_target_samples=total_target_samples,
             click_stop_sample=click_stop_sample,
+            lead_in_beats=new_plan.total_lead_in_beats,
         )
         click_audio = pad_or_trim(click_audio, total_target_samples)
         parity_map["click"] = click_audio
@@ -1948,13 +1998,13 @@ def rerender_guides_only(
 
         if new_plan.announcement_active and ann_text.strip():
             ann_is_beep = _meta(ann_text, project.config.regencia.speech_rate) == "beep_fallback"
+        n_beats_first = project.regions[0].time_signature_num if project.regions else 4
         if (
             project.config.regencia.include_count_in
-            and new_plan.count_in_bars_config >= 1
-            and new_plan.total_lead_in_bars >= 1
+            and new_plan.total_lead_in_beats >= n_beats_first
             and project.regions
         ):
-            for word in ("Um", "Dois", "Três", "Quatro", "Cinco", "Seis")[: project.regions[0].time_signature_num]:
+            for word in ("Um", "Dois", "Três", "Quatro", "Cinco", "Seis")[:n_beats_first]:
                 _meta(word, "+18%")
         total_sec_limit = total_target_samples / float(max(1, sr))
         for c in active_cues_g:
@@ -1973,6 +2023,7 @@ def rerender_guides_only(
             total_duration_sec=total_sec_limit,
             clip_durations=clip_durations,
             announcement_is_beep=ann_is_beep,
+            total_lead_in_beats=new_plan.total_lead_in_beats,
         )
         fast_peaks = compose_regencia_peaks_from_schedule(
             schedule=schedule,
@@ -2080,8 +2131,6 @@ def reset_cues_from_current_regions(
     changes lead-in geometry.
     """
     project = load_project_map(project_id, base_dir=base_dir)
-    if project.import_mode == "multitrack":
-        raise ValueError("Projetos importados em multipista já estão separados.")
     pdir = get_project_dir(project_id, base_dir)
     tracks_dir = pdir / "tracks"
     sr = project.sample_rate
@@ -2129,6 +2178,7 @@ def reset_cues_from_current_regions(
             duration_orig=duration_orig,
             sr=sr,
             count_in_bars=project.lead_in_bars if project.lead_in_bars > 0 else project.count_in_bars,
+            lead_in_beats=project.lead_in_beats if getattr(project, "lead_in_beats", 0) > 0 else None,
         )
         quantized_stems, _ = quantize_stems(raw_stems, tempo_res, sr=sr, return_report=True)
 
@@ -2138,18 +2188,23 @@ def reset_cues_from_current_regions(
         else max(1, int(round(project.total_duration_sec * sr)))
     )
 
-    new_plan = plan_lead_in(
+    new_plan = _plan_project_lead_in(
         click_settings=project.config.click,
         regencia_settings=eff_reg,
+        trim_settings=project.config.trim,
         first_reg=project.regions[0] if project.regions else None,
         sr=sr,
-        measure_tts_fn=measure_cue_phrase_duration,
     )
-    prev_lead_in_bars = project.lead_in_bars if project.lead_in_bars > 0 else project.count_in_bars
+    first_n_beats = int(project.regions[0].time_signature_num) if project.regions else 4
+    prev_lead_in_beats = (
+        int(project.lead_in_beats)
+        if getattr(project, "lead_in_beats", 0) > 0
+        else (project.lead_in_bars if project.lead_in_bars > 0 else project.count_in_bars) * first_n_beats
+    )
     prev_lead_in_samples = int(round(project.count_in_duration_sec * sr))
     lead_in_tol_samples = max(2, int(0.001 * sr))
     geometry_changed = (
-        new_plan.total_lead_in_bars != prev_lead_in_bars
+        new_plan.total_lead_in_beats != prev_lead_in_beats
         or abs(new_plan.lead_in_samples - prev_lead_in_samples) > lead_in_tol_samples
     )
 

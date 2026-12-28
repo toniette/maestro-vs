@@ -329,3 +329,78 @@ def test_defer_wav_skips_write_and_materializes_on_track_get(tmp_path: Path):
             mat = pipeline_mod.ensure_regencia_wav_materialized(pid, base_dir=tmp_path)
             assert mat.regencia_wav_dirty is False
             assert reg_wav.stat().st_mtime > old_mtime + 1.0
+
+
+def test_golden_negative_bar_extra_head_beats_cases():
+    settings_no_ann = RegenciaSettings(
+        voice="pt-BR-AntonioNeural",
+        speech_rate="+10%",
+        include_count_in=True,
+        announce_track_name=False,
+        volume=0.95,
+    )
+    settings_ann = settings_no_ann.model_copy(
+        update={"announce_track_name": True, "track_name_text": "Minha Música"}
+    )
+    durations = {
+        normalize_phrase_key("+10%", "Minha Música"): 1.2,
+        normalize_phrase_key("+18%", "Um"): 0.22,
+        normalize_phrase_key("+18%", "Dois"): 0.24,
+        normalize_phrase_key("+18%", "Três"): 0.24,
+        normalize_phrase_key("+18%", "Quatro"): 0.26,
+        normalize_phrase_key("+10%", "Intro"): 0.45,
+    }
+
+    # Case A: extra_head_beats = 2 (< 1 full bar, count_in_bars=0) -> Click-only (no spoken count-in)
+    reg_2 = [_golden_regions()[0].model_copy(update={"start_time_quant": 1.0, "end_time_quant": 17.0})]
+    sched_2 = build_regencia_schedule(
+        cues=[],
+        regions=reg_2,
+        settings=settings_no_ann,
+        lead_in_bars=1,
+        count_in_bars_config=0,
+        announcement_active=False,
+        announcement_text="",
+        count_in_start_sec=0.0,
+        total_duration_sec=17.0,
+        clip_durations=durations,
+        total_lead_in_beats=2,
+    )
+    assert sched_2 == []
+
+    # Case B: extra_head_beats = 4 (== 1 full bar, count_in_bars=0) -> spoken count-in auto-activates at -1:1 (0.0s)
+    reg_4 = [_golden_regions()[0].model_copy(update={"start_time_quant": 2.0, "end_time_quant": 18.0})]
+    sched_4 = build_regencia_schedule(
+        cues=[],
+        regions=reg_4,
+        settings=settings_no_ann,
+        lead_in_bars=1,
+        count_in_bars_config=0,
+        announcement_active=False,
+        announcement_text="",
+        count_in_start_sec=0.0,
+        total_duration_sec=18.0,
+        clip_durations=durations,
+        total_lead_in_beats=4,
+    )
+    assert [s.text for s in sched_4] == ["Um", "Dois", "Três", "Quatro"]
+    assert [s.start_sec for s in sched_4] == [0.0, 0.5, 1.0, 1.5]
+
+    # Case C: extra_head_beats = 8 (count_in_bars=0) + announcement fixed at 0.05s, count-in anchored at -1:1 (2.0s)
+    sched_8 = build_regencia_schedule(
+        cues=[_golden_cues()[0]],
+        regions=_golden_regions(),
+        settings=settings_ann,
+        lead_in_bars=2,
+        count_in_bars_config=0,
+        announcement_active=True,
+        announcement_text="Minha Música",
+        count_in_start_sec=2.0,
+        total_duration_sec=20.0,
+        clip_durations=durations,
+        total_lead_in_beats=8,
+    )
+    assert [s.text for s in sched_8] == ["Minha Música", "Um", "Dois", "Três", "Quatro", "Intro"]
+    assert sched_8[0].start_sec == 0.05
+    assert [s.start_sec for s in sched_8[1:5]] == [2.0, 2.5, 3.0, 3.5]
+    assert abs(sched_8[5].start_sec - 1.4) < 1e-6

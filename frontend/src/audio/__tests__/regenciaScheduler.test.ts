@@ -201,4 +201,94 @@ describe("regenciaScheduler (golden parity with Python)", () => {
     expect(peaks[50]).toBe(0.4);
     expect(peaks[99]).toBe(0);
   });
+
+  it("matches backend negative-bar extra_head_beats parity (2, 4, 8 beats)", () => {
+    const settingsNoAnn: RegenciaSettings = {
+      voice: "pt-BR-AntonioNeural",
+      speech_rate: "+10%",
+      volume: 0.95,
+      include_count_in: true,
+      announce_track_name: false,
+      track_name_text: "",
+      include_structure: true,
+      include_entrances: true,
+      include_solos: true,
+      include_fills: true,
+      include_phrases: true,
+      include_breaks: true,
+      include_tempo_changes: true,
+    };
+    const settingsAnn: RegenciaSettings = {
+      ...settingsNoAnn,
+      announce_track_name: true,
+      track_name_text: "Minha Música",
+    };
+    const durations: Record<string, number> = {
+      [normalizePhraseKey("+10%", "Minha Música")]: 1.2,
+      [normalizePhraseKey("+18%", "Um")]: 0.22,
+      [normalizePhraseKey("+18%", "Dois")]: 0.24,
+      [normalizePhraseKey("+18%", "Três")]: 0.24,
+      [normalizePhraseKey("+18%", "Quatro")]: 0.26,
+      [normalizePhraseKey("+10%", "Intro")]: 0.45,
+    };
+
+    // Case A: 2 extra beats (< 1 full bar) -> Click-only
+    const sched2 = buildRegenciaSchedule({
+      cues: [],
+      regions: [{ ...GOLDEN_REGIONS[0], start_time_quant: 1.0, end_time_quant: 17.0 }],
+      settings: settingsNoAnn,
+      lead_in_bars: 1,
+      count_in_bars_config: 0,
+      announcement_active: false,
+      announcement_text: "",
+      count_in_start_sec: 0.0,
+      total_duration_sec: 17.0,
+      clip_durations: durations,
+      total_lead_in_beats: 2,
+    });
+    expect(sched2).toEqual([]);
+
+    // Case B: 4 extra beats (== 1 full bar, count_in_bars=0) -> spoken count-in auto-activates at -1:1 (0.0s)
+    const sched4 = buildRegenciaSchedule({
+      cues: [],
+      regions: [{ ...GOLDEN_REGIONS[0], start_time_quant: 2.0, end_time_quant: 18.0 }],
+      settings: settingsNoAnn,
+      lead_in_bars: 1,
+      count_in_bars_config: 0,
+      announcement_active: false,
+      announcement_text: "",
+      count_in_start_sec: 0.0,
+      total_duration_sec: 18.0,
+      clip_durations: durations,
+      total_lead_in_beats: 4,
+    });
+    expect(sched4.map((s) => s.text)).toEqual(["Um", "Dois", "Três", "Quatro"]);
+    expect(sched4.map((s) => s.start_sec)).toEqual([0.0, 0.5, 1.0, 1.5]);
+
+    // Case C: 8 extra beats (count_in_bars=0) + announcement fixed at 0.05s, count-in anchored at -1:1 (2.0s)
+    const sched8 = buildRegenciaSchedule({
+      cues: [GOLDEN_CUES[0]],
+      regions: GOLDEN_REGIONS,
+      settings: settingsAnn,
+      lead_in_bars: 2,
+      count_in_bars_config: 0,
+      announcement_active: true,
+      announcement_text: "Minha Música",
+      count_in_start_sec: 2.0,
+      total_duration_sec: 20.0,
+      clip_durations: durations,
+      total_lead_in_beats: 8,
+    });
+    expect(sched8.map((s) => s.text)).toEqual([
+      "Minha Música",
+      "Um",
+      "Dois",
+      "Três",
+      "Quatro",
+      "Intro",
+    ]);
+    expect(sched8[0].start_sec).toBe(0.05);
+    expect(sched8.slice(1, 5).map((s) => s.start_sec)).toEqual([2.0, 2.5, 3.0, 3.5]);
+    expect(sched8[5].start_sec).toBeCloseTo(1.4, 6);
+  });
 });

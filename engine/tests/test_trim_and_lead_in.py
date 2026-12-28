@@ -529,6 +529,7 @@ def test_v2_to_v3_migration_is_noop():
     migrated = migrate_project_map(v2)
     assert migrated["schema_version"] == 4
     assert migrated["config"]["trim"]["enabled"] is False
+    assert migrated["config"]["trim"]["extra_head_beats"] == 0
     assert migrated["config"]["regencia"]["announce_track_name"] is False
     assert migrated["config"]["click"]["stop_before_tail"] is False
     assert migrated["lead_in_bars"] == 2
@@ -565,7 +566,7 @@ def test_put_trim_endpoint_accepts_wrapped_and_bare_payloads(monkeypatch):
     resp_wrapped = client.put(
         "/api/projects/vs_test/trim",
         json={
-            "trim": {"enabled": True, "mode": "manual", "start_sample": 1000, "end_sample": 50000, "tail_fade_out_ms": 80},
+            "trim": {"enabled": True, "mode": "manual", "start_sample": 1000, "end_sample": 50000, "tail_fade_out_ms": 80, "extra_head_beats": 4},
             "click": {"count_in_bars": 2, "stop_before_tail": True},
         },
     )
@@ -573,6 +574,7 @@ def test_put_trim_endpoint_accepts_wrapped_and_bare_payloads(monkeypatch):
     assert len(captured) == 1
     assert captured[0][0] == "vs_test"
     assert captured[0][1].start_sample == 1000
+    assert captured[0][1].extra_head_beats == 4
     assert captured[0][1].mode == "manual"
     assert captured[0][2] is not None
     assert captured[0][2].count_in_bars == 2
@@ -587,3 +589,209 @@ def test_put_trim_endpoint_accepts_wrapped_and_bare_payloads(monkeypatch):
     assert len(captured) == 2
     assert captured[1][1].mode == "auto"
     assert captured[1][2] is None
+
+
+def test_extra_head_beats_meters_clamp_auto_countin_and_announcement():
+    sr = 44100
+
+    # Clamp at 2 * time_signature_num across 4/4, 3/4, 6/8
+    for ts_num, ts_den in ((4, 4), (3, 4), (6, 8)):
+        reg = TempoRegion(
+            id=f"r_{ts_num}_{ts_den}",
+            name="Intro",
+            start_bar=1,
+            end_bar=5,
+            original_bpm=120.0,
+            target_bpm=120.0,
+            time_signature_num=ts_num,
+            time_signature_den=ts_den,
+        )
+        p_clamped = plan_lead_in(
+            ClickSettings(count_in_bars=0),
+            RegenciaSettings(include_count_in=True, announce_track_name=False),
+            reg,
+            sr,
+            extra_head_beats=99,
+        )
+        assert p_clamped.extra_head_beats == 2 * ts_num
+        assert p_clamped.total_lead_in_beats == 2 * ts_num
+        assert p_clamped.spoken_count_in_active is True
+        beat_dur = 60.0 / 120.0
+        bar_dur = ts_num * beat_dur
+        lead_in_sec = p_clamped.lead_in_samples / float(sr)
+        assert p_clamped.count_in_start_sec == pytest.approx(lead_in_sec - bar_dur, abs=0.002)
+
+    reg_44 = TempoRegion(
+        id="r44",
+        name="Intro",
+        start_bar=1,
+        end_bar=5,
+        original_bpm=120.0,
+        target_bpm=120.0,
+        time_signature_num=4,
+        time_signature_den=4,
+    )
+
+    # count_in_bars=0 + 2 extra beats (< 1 full bar) -> Click-only (no spoken count-in)
+    p_partial = plan_lead_in(
+        ClickSettings(count_in_bars=0),
+        RegenciaSettings(include_count_in=True, announce_track_name=False),
+        reg_44,
+        sr,
+        extra_head_beats=2,
+    )
+    assert p_partial.total_lead_in_beats == 2
+    assert p_partial.spoken_count_in_active is False
+    assert p_partial.lead_in_samples == int(round(1.0 * sr))
+
+    # count_in_bars=0 + 4 extra beats (== 1 full bar) -> auto-activates spoken count-in on -1:1 (0.0s)
+    p_one_bar = plan_lead_in(
+        ClickSettings(count_in_bars=0),
+        RegenciaSettings(include_count_in=True, announce_track_name=False),
+        reg_44,
+        sr,
+        extra_head_beats=4,
+    )
+    assert p_one_bar.total_lead_in_beats == 4
+    assert p_one_bar.spoken_count_in_active is True
+    assert p_one_bar.count_in_start_sec == pytest.approx(0.0, abs=1e-4)
+
+    # count_in_bars=0 + 6 extra beats + announcement -> count-in anchored at -1:1, announcement fixed at 0.05s
+    p_ann = plan_lead_in(
+        ClickSettings(count_in_bars=0),
+        RegenciaSettings(include_count_in=True, announce_track_name=True, track_name_text="Então Foge"),
+        reg_44,
+        sr,
+        measure_tts_fn=lambda *_: (0.9, "edge-tts"),
+        extra_head_beats=6,
+    )
+    assert p_ann.spoken_count_in_active is True
+    assert p_ann.extra_head_beats == 6
+    assert p_ann.total_lead_in_beats == 10  # 1 bar announcement (4) + 6 extra beats
+    lead_in_sec = p_ann.lead_in_samples / float(sr)
+    assert p_ann.count_in_start_sec == pytest.approx(lead_in_sec - 2.0, abs=0.002)
+    assert p_ann.announcement_window_end_sec < p_ann.count_in_start_sec
+
+
+def test_click_backward_anchored_accent_partial_negative_bar():
+    sr = 44100
+    beat_dur = 0.5  # 120 BPM
+    lead_in_beats = 6  # -2:3, -2:4, -1:1 (accent), -1:2, -1:3, -1:4, then 1:1 (accent) at 3.0s
+    lead_in_sec = lead_in_beats * beat_dur
+    reg = TempoRegion(
+        id="r1",
+        name="R1",
+        start_bar=1,
+        end_bar=3,
+        original_bpm=120.0,
+        target_bpm=120.0,
+        time_signature_num=4,
+        time_signature_den=4,
+        start_time_quant=lead_in_sec,
+        end_time_quant=lead_in_sec + 4.0,
+    )
+    total_samples = int(round((lead_in_sec + 4.0) * sr))
+    click = generate_click_track(
+        regions=[reg],
+        total_duration_sec=total_samples / float(sr),
+        count_in_bars=2,
+        sr=sr,
+        settings=ClickSettings(count_in_bars=0),
+        total_target_samples=total_samples,
+        lead_in_beats=lead_in_beats,
+    )
+
+    def _beat_peak(t_sec: float) -> float:
+        s0 = max(0, int(round(t_sec * sr)))
+        s1 = min(total_samples, s0 + int(0.05 * sr))
+        return float(np.max(np.abs(click[:, s0:s1])))
+
+    p_neg2_3 = _beat_peak(0.0)
+    p_neg2_4 = _beat_peak(0.5)
+    p_neg1_1 = _beat_peak(1.0)
+    p_bar1_1 = _beat_peak(3.0)
+
+    assert p_neg2_3 > 0.1
+    assert p_neg2_4 > 0.1
+    # Downbeats (-1:1 and 1:1) carry hi_hit accent and exceed non-downbeats (-2:3, -2:4)
+    assert p_neg1_1 > p_neg2_3 + 0.05
+    assert p_neg1_1 > p_neg2_4 + 0.05
+    assert p_neg1_1 == pytest.approx(p_bar1_1, abs=0.05)
+
+
+def test_extra_head_beats_pipeline_parity_and_mutual_exclusion(tmp_path: Path, monkeypatch):
+    sr = 44100
+    song = _make_pulsed_song(sr=sr, bpm=120.0, duration_sec=10.0)
+    src_wav = tmp_path / "song_neg.wav"
+    audio_io.save_audio_wav(src_wav, song, sr=sr, bit_depth=24, peak_limit=False)
+    projects_dir = tmp_path / "projects"
+
+    def _fake_synth_meta(text: str, voice: str, rate: str, _sr: int, cache_dir=None):
+        ln = int(0.35 * _sr)
+        t = np.arange(ln, dtype=np.float32) / float(_sr)
+        return (0.25 * np.sin(2.0 * np.pi * 240.0 * t)).astype(np.float32), "edge-tts", 0.35
+
+    monkeypatch.setattr(regencia_generator, "synthesize_cue_phrase_with_meta", _fake_synth_meta)
+    monkeypatch.setattr(pipeline, "measure_cue_phrase_duration", lambda text, v, r, s: (0.35, "edge-tts"))
+
+    proj = pipeline.run_full_pipeline(
+        source_audio_path=src_wav,
+        title="Neg Bar Test",
+        config=ProcessingConfig(
+            separation_engine=SeparationEngine.FAST_DSP,
+            click=ClickSettings(count_in_bars=0),
+            regencia=RegenciaSettings(voice="pt-BR-AntonioNeural", include_count_in=True),
+            trim=TrimSettings(enabled=False, mode="auto"),
+        ),
+        base_dir=projects_dir,
+    )
+
+    # Mutual exclusion: extra_head_beats > 0 forces effective start_sample == 0
+    neg_trim = TrimSettings(
+        enabled=True,
+        mode="manual",
+        start_sample=50000,
+        end_sample=proj.source_num_samples,
+        tail_fade_out_ms=0,
+        extra_head_beats=6,
+    )
+    eff_start, _ = resolve_effective_trim(
+        proj.trim_analysis, neg_trim, proj.source_num_samples, 0, sr=sr
+    )
+    assert eff_start == 0
+
+    trimmed = pipeline.rerender_trim_and_lead_in(
+        project_id=proj.project_id,
+        trim_settings=neg_trim,
+        base_dir=projects_dir,
+    )
+    assert trimmed.extra_head_beats == 6
+    assert trimmed.lead_in_beats == 6
+    assert trimmed.regions[0].start_bar == 1
+    first_bar_dur = trimmed.regions[0].time_signature_num * (60.0 / trimmed.regions[0].target_bpm)
+    assert trimmed.count_in_start_sec == pytest.approx(
+        trimmed.count_in_duration_sec - first_bar_dur, abs=0.002
+    )
+
+    pdir = projects_dir / trimmed.project_id
+    studio_frames = {tr.filename: sf.info(str(pdir / "tracks" / tr.filename)).frames for tr in trimmed.tracks}
+    assert len(set(studio_frames.values())) == 1
+
+    # Secondary guides re-render keeps 0-sample parity
+    guides_proj = pipeline.rerender_guides_only(
+        project_id=trimmed.project_id,
+        cues=trimmed.cues,
+        base_dir=projects_dir,
+    )
+    guides_frames = {tr.filename: sf.info(str(pdir / "tracks" / tr.filename)).frames for tr in guides_proj.tracks}
+    assert len(set(guides_frames.values())) == 1
+
+    # Export keeps 0-sample parity
+    exp_dir = tmp_path / "exp_neg"
+    _, files = export_project_multitrack(
+        project_dir=pdir,
+        project_map=guides_proj,
+        request=ExportRequest(output_dir=str(exp_dir), sample_rate=44100, bit_depth=24, as_zip=False),
+    )
+    exp_frames = {f: sf.info(str(exp_dir / f)).frames for f in files if f.endswith(".wav")}
+    assert len(set(exp_frames.values())) == 1

@@ -8,8 +8,27 @@ export interface SnappedBarBeat {
 }
 
 /**
+ * Zero-less negative bar/beat conversion (..., -3, -2, -1, 1, 2, ... — no Bar 0).
+ * Example (4/4): beatsBefore=1 -> { bar: -1, beat: 4 }, beatsBefore=4 -> { bar: -1, beat: 1 }, beatsBefore=6 -> { bar: -2, beat: 3 }.
+ */
+export function beatsBeforeBar1ToBarBeat(
+  beatsBefore: number,
+  timeSignatureNum: number
+): { bar: number; beat: number } {
+  const n = Math.max(1, Math.round(timeSignatureNum));
+  const b = Math.max(1, Math.round(beatsBefore));
+  const bar = -Math.ceil(b / n);
+  const beat = ((n - (b % n)) % n) + 1;
+  return { bar, beat };
+}
+
+export function formatNegativeBarBeat(bar: number, beat: number): string {
+  return `${bar}:${beat}`;
+}
+
+/**
  * Pure mirror of backend `tempo_quantizer.py:bar_beat_to_quant_time`.
- * Regions use half-open 1-indexed bars [start_bar, end_bar).
+ * Regions use half-open 1-indexed bars [start_bar, end_bar). Zero-less for bar < 0.
  */
 export function barBeatToQuantTime(
   bar: number,
@@ -29,7 +48,10 @@ export function barBeatToQuantTime(
   const first = regions[0];
   if (bar < first.start_bar) {
     const beatDur = 60 / Math.max(30, first.target_bpm);
-    const beatsBefore = (first.start_bar - bar) * first.time_signature_num - (beat - 1);
+    const beatsBefore =
+      bar < 0
+        ? (-bar) * first.time_signature_num - (beat - 1)
+        : (first.start_bar - bar) * first.time_signature_num - (beat - 1);
     return Number(Math.max(0, first.start_time_quant - beatsBefore * beatDur).toFixed(4));
   }
 

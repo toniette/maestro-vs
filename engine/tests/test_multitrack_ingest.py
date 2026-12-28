@@ -238,6 +238,45 @@ def test_multitrack_pipeline_omit_empty_stems_click_oracle_and_regencia_toggle(t
     reg_gen_data, _ = sf.read(str(exp_gen / "02_Regencia.wav"), dtype="float32")
     assert not np.allclose(reg_orig_data, reg_gen_data)
 
+    # Non-separation operations (trim with negative margin, guides, materialize, export) MUST succeed on multitrack
+    proj_neg = pipeline.rerender_trim_and_lead_in(
+        project_id=proj.project_id,
+        trim_settings=TrimSettings(
+            enabled=True,
+            mode="manual",
+            start_sample=0,
+            end_sample=proj.source_num_samples,
+            tail_fade_out_ms=80,
+            extra_head_beats=2,
+        ),
+        base_dir=projects_dir,
+    )
+    assert proj_neg.extra_head_beats == 2
+    lengths_neg = {p.name: sf.info(str(p)).frames for p in (pdir / "tracks").glob("*.wav")}
+    assert len(set(lengths_neg.values())) == 1
+    assert "regencia_original.wav" in lengths_neg
+
+    proj_guides = pipeline.rerender_guides_only(
+        project_id=proj.project_id,
+        cues=proj_neg.cues,
+        base_dir=projects_dir,
+        defer_regencia_wav=True,
+    )
+    assert proj_guides.regencia_wav_dirty is True
+    proj_mat = pipeline.ensure_regencia_wav_materialized(proj.project_id, base_dir=projects_dir)
+    assert proj_mat.regencia_wav_dirty is False
+    lengths_mat = {p.name: sf.info(str(p)).frames for p in (pdir / "tracks").glob("*.wav")}
+    assert len(set(lengths_mat.values())) == 1
+
+    exp_neg = tmp_path / "exp_mt_neg"
+    _, files_mt_neg = export_project_multitrack(
+        project_dir=pdir,
+        project_map=proj_mat,
+        request=ExportRequest(output_dir=str(exp_neg), include_tracks=track_ids, as_zip=False),
+    )
+    exp_mt_lengths = {f: sf.info(str(exp_neg / f)).frames for f in files_mt_neg if f.endswith(".wav")}
+    assert len(set(exp_mt_lengths.values())) == 1
+
     # Reseparate on multitrack must fail cleanly
     with pytest.raises(ValueError, match="multipista"):
         pipeline.reseparate_project(proj.project_id, SeparationEngine.FAST_DSP, base_dir=projects_dir)

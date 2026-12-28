@@ -33,5 +33,8 @@ describe("trimCoords", () => {
     expect(origSampleToQuantSec(0, anchors)).toBeCloseTo(2.0, 4);
     expect(origSampleToQuantSec(44100 * 20, anchors)).toBeCloseTo(22.0, 4);
     expect(quantSecToOrigSample(12.0, anchors)).toBeCloseTo(44100 * 10, -1);
+
+    const anchorsPickup = buildFallbackAnchors(44100 * 20, 22.0, 2.0, 44100, 0.75);
+    expect(origSampleToQuantSec(0, anchorsPickup)).toBeCloseTo(1.25, 4);
   });
 });
