@@ -795,3 +795,61 @@ def test_extra_head_beats_pipeline_parity_and_mutual_exclusion(tmp_path: Path, m
     )
     exp_frames = {f: sf.info(str(exp_dir / f)).frames for f in files if f.endswith(".wav")}
     assert len(set(exp_frames.values())) == 1
+
+
+def test_fast_manual_click_stop_skips_stem_rewrite_and_silences_tail(tmp_path: Path, monkeypatch):
+    sr = 44100
+    song = _make_pulsed_song(sr=sr, bpm=120.0, duration_sec=12.0)
+    src_wav = tmp_path / "song_click_stop.wav"
+    audio_io.save_audio_wav(src_wav, song, sr=sr, bit_depth=24, peak_limit=False)
+    projects_dir = tmp_path / "projects"
+
+    proj = pipeline.run_full_pipeline(
+        source_audio_path=src_wav,
+        title="Click Stop Test",
+        config=ProcessingConfig(
+            separation_engine=SeparationEngine.FAST_DSP,
+            click=ClickSettings(count_in_bars=1, stop_before_tail=False),
+            regencia=RegenciaSettings(voice="offline-espeak-pt-br"),
+            trim=TrimSettings(enabled=False, mode="auto"),
+        ),
+        base_dir=projects_dir,
+    )
+    pdir = projects_dir / proj.project_id
+    stem_hashes_before = {
+        tr.filename: _sha256(pdir / "tracks" / tr.filename)
+        for tr in proj.tracks
+        if tr.id not in ("click", "regencia")
+    }
+
+    # Verify guides default centered pan (0.0) and single-tempo region name is "-"
+    for tr in proj.tracks:
+        if tr.id in ("click", "regencia"):
+            assert tr.default_pan == 0.0
+    if len(proj.regions) == 1:
+        assert proj.regions[0].name == "-"
+
+    # Fast manual click stop at Bar 3 Beat 2
+    stop_click = proj.config.click.model_copy(
+        update={"stop_before_tail": True, "manual_stop_bar": 3, "manual_stop_beat": 2}
+    )
+    updated = pipeline.rerender_guides_only(
+        project_id=proj.project_id,
+        click_settings=stop_click,
+        base_dir=projects_dir,
+    )
+    assert updated.click_stop_sample is not None
+    # Verify exact 0-sample parity and stem WAVs untouched
+    lengths = {tr.filename: sf.info(str(pdir / "tracks" / tr.filename)).frames for tr in updated.tracks}
+    assert len(set(lengths.values())) == 1
+    stem_hashes_after = {
+        tr.filename: _sha256(pdir / "tracks" / tr.filename)
+        for tr in updated.tracks
+        if tr.id not in ("click", "regencia")
+    }
+    assert stem_hashes_after == stem_hashes_before
+
+    # Click track must be silent past click_stop_sample + 100ms hit decay
+    click_data, _ = audio_io.load_audio_stereo(pdir / "tracks" / "click.wav", sr=sr)
+    tail_after = click_data[:, updated.click_stop_sample + int(0.1 * sr) :]
+    assert float(np.max(np.abs(tail_after))) == 0.0

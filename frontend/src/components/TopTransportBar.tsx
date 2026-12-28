@@ -2,6 +2,7 @@ import React from "react";
 import {
   Download,
   FolderPlus,
+  Keyboard,
   ListMusic,
   Pause,
   Play,
@@ -28,6 +29,7 @@ interface TopTransportBarProps {
   onOpenImport: () => void;
   onOpenReseparate: () => void;
   onOpenExportTab: () => void;
+  onOpenShortcuts?: () => void;
   isPlaying: boolean;
   isLoadingAudio: boolean;
   audioLoadProgress?: { loaded: number; total: number } | null;
@@ -65,6 +67,7 @@ export const TopTransportBar: React.FC<TopTransportBarProps> = ({
   onOpenImport,
   onOpenReseparate,
   onOpenExportTab,
+  onOpenShortcuts,
   isPlaying,
   isLoadingAudio,
   audioLoadProgress = null,
@@ -259,6 +262,22 @@ export const TopTransportBar: React.FC<TopTransportBarProps> = ({
       )}
 
       <div className="transport-right">
+        {onOpenShortcuts && (
+          <button
+            id="btn-shortcuts-help"
+            type="button"
+            className="btn btn-secondary btn-icon"
+            style={{ width: 32, height: 32 }}
+            onClick={(e) => {
+              e.currentTarget.blur();
+              onOpenShortcuts();
+            }}
+            title="Atalhos de teclado (? ou F1)"
+            aria-label="Atalhos de teclado"
+          >
+            <Keyboard size={14} />
+          </button>
+        )}
         {jobsPopoverSlot}
         {activeProject && (
           <>

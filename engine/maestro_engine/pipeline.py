@@ -1925,12 +1925,14 @@ def rerender_guides_only(
     )
     prev_lead_in_samples = int(round(project.count_in_duration_sec * sr))
     lead_in_tol_samples = max(2, int(0.001 * sr))
+    click_stop_changed = click_settings is not None and (
+        click_settings.stop_before_tail != prev_click.stop_before_tail
+        or click_settings.manual_stop_bar != prev_click.manual_stop_bar
+        or click_settings.manual_stop_beat != prev_click.manual_stop_beat
+    )
     needs_full_realign = (
         new_plan.total_lead_in_beats != prev_lead_in_beats
         or abs(new_plan.lead_in_samples - prev_lead_in_samples) > lead_in_tol_samples
-        or (click_settings is not None and click_settings.stop_before_tail != prev_click.stop_before_tail)
-        or (click_settings is not None and click_settings.manual_stop_bar != prev_click.manual_stop_bar)
-        or (click_settings is not None and click_settings.manual_stop_beat != prev_click.manual_stop_beat)
     )
 
     if needs_full_realign:
@@ -1969,6 +1971,40 @@ def rerender_guides_only(
     parity_map: Dict[str, np.ndarray] = {}
 
     active_regs_g, active_cues_g = _active_view_for_project(project, new_plan.lead_in_samples / float(sr))
+
+    if click_stop_changed:
+        lead_in_samples_g = int(new_plan.lead_in_samples)
+        if eff_click.manual_stop_bar is not None:
+            stop_beat = float(eff_click.manual_stop_beat or 1.0)
+            stop_sec = bar_beat_to_quant_time(
+                bar=int(eff_click.manual_stop_bar),
+                beat=stop_beat,
+                regions=active_regs_g,
+                count_in_duration_sec=lead_in_samples_g / float(sr),
+            )
+            click_stop_sample = max(0, min(total_target_samples, int(round(stop_sec * sr)) + int(0.06 * sr)))
+        elif eff_click.stop_before_tail:
+            present_musical = {}
+            for tr in project.tracks:
+                if tr.id in MUSICAL_TRACK_IDS:
+                    wp = tracks_dir / tr.filename
+                    if wp.exists():
+                        arr, _ = load_audio_stereo(wp, sr=sr)
+                        present_musical[tr.id] = arr
+            click_stop_sample = detect_tail_click_stop_sample(
+                quantized_stems=present_musical,
+                regions=active_regs_g,
+                lead_in_samples=lead_in_samples_g,
+                total_target_samples=total_target_samples,
+                sr=sr,
+            )
+        else:
+            click_stop_sample = None
+        project.click_stop_sample = click_stop_sample
+        if project.processing_telemetry is not None:
+            project.processing_telemetry.click_stop_sec = (
+                round(click_stop_sample / float(sr), 4) if click_stop_sample is not None else None
+            )
 
     if update_click:
         click_audio = generate_click_track(

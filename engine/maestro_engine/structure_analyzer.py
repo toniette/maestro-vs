@@ -388,15 +388,18 @@ def analyze_structure_and_cues(
         regions=regions,
     )
 
-    # Also enrich TempoRegion names with the dominant section label starting in each region
-    for reg in regions:
-        matching = [lbl for (b0, b1, lbl, _) in sections if b0 == reg.start_bar]
-        if matching:
-            reg.name = matching[0]
-        else:
-            overlapping = [lbl for (b0, b1, lbl, _) in sections if b0 <= reg.start_bar < b1]
-            if overlapping:
-                reg.name = overlapping[0]
+    # Single-tempo songs display "-" as the region name; multi-region songs use section labels
+    if len(regions) == 1:
+        regions[0].name = "-"
+    else:
+        for reg in regions:
+            matching = [lbl for (b0, b1, lbl, _) in sections if b0 == reg.start_bar]
+            if matching:
+                reg.name = matching[0]
+            else:
+                overlapping = [lbl for (b0, b1, lbl, _) in sections if b0 <= reg.start_bar < b1]
+                if overlapping:
+                    reg.name = overlapping[0]
 
     if regencia_settings.include_structure:
         for b0, b1, label, sec_type in sections:

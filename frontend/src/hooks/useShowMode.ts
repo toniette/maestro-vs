@@ -646,7 +646,7 @@ export function useShowMode(
       const tr = currentProject.tracks.find((t) => t.id === trackId);
       const baseDef: ShowTrackMixDefaults = curShow?.default_mix[trackId] ?? {
         volume: 1.0,
-        pan: tr?.default_pan ?? 0,
+        pan: 0,
         muted: tr?.muted ?? false,
       };
       const resolvedBefore = resolveShowTrackMix(
@@ -784,7 +784,7 @@ export function useShowMode(
                 if (!st) continue;
                 const baseDef = plan.default_mix[tr.id] ?? {
                   volume: 1.0,
-                  pan: tr.default_pan,
+                  pan: 0,
                   muted: tr.muted ?? false,
                 };
                 const p = computeTrackOverridePatch(

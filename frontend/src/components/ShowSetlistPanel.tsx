@@ -5,6 +5,8 @@ import {
   Copy,
   Edit3,
   ListMusic,
+  PanelLeft,
+  PanelRight,
   Plus,
   Redo2,
   RotateCcw,
@@ -29,6 +31,8 @@ interface ShowSetlistPanelProps {
   onPromoteMixToShow: () => void;
   onUndoShow?: () => void;
   onRedoShow?: () => void;
+  sidebarSide?: "left" | "right";
+  onToggleSidebarSide?: () => void;
 }
 
 export const ShowSetlistPanel: React.FC<ShowSetlistPanelProps> = ({
@@ -44,6 +48,8 @@ export const ShowSetlistPanel: React.FC<ShowSetlistPanelProps> = ({
   onPromoteMixToShow,
   onUndoShow,
   onRedoShow,
+  sidebarSide = "right",
+  onToggleSidebarSide,
 }) => {
   const [editing, setEditing] = useState(false);
   const [newShowName, setNewShowName] = useState("");
@@ -62,7 +68,7 @@ export const ShowSetlistPanel: React.FC<ShowSetlistPanelProps> = ({
   };
 
   return (
-    <aside className="inspector-panel show-panel">
+    <aside className={`inspector-panel show-panel ${sidebarSide === "left" ? "side-left" : ""}`}>
       <div className="show-panel-header">
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
           <span style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 700, fontSize: 13 }}>
@@ -78,6 +84,21 @@ export const ShowSetlistPanel: React.FC<ShowSetlistPanelProps> = ({
                     ? "Erro ao salvar"
                     : ""}
             </span>
+            {onToggleSidebarSide && (
+              <button
+                type="button"
+                className="btn btn-secondary btn-icon"
+                style={{ width: 24, height: 24 }}
+                onClick={(e) => {
+                  e.currentTarget.blur();
+                  onToggleSidebarSide();
+                }}
+                title={sidebarSide === "right" ? "Mover painel para a esquerda" : "Mover painel para a direita"}
+                aria-label="Trocar lado da barra lateral"
+              >
+                {sidebarSide === "right" ? <PanelLeft size={12} /> : <PanelRight size={12} />}
+              </button>
+            )}
             <div className="history-btn-group">
               <button
                 id="btn-show-undo"

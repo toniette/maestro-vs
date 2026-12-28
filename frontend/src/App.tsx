@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Download, Layers, Mic, RefreshCw, VolumeX } from "lucide-react";
+import { Download, Layers, Mic, PanelLeft, PanelRight, RefreshCw, VolumeX } from "lucide-react";
 import {
   createDemoProject,
   exportMultitrack,
@@ -29,7 +29,7 @@ import {
   composeRegenciaPeaks,
   COUNT_WORDS_PT,
 } from "./audio/regenciaScheduler";
-import { beatsBeforeBar1ToBarBeat, regionsTimingEqual } from "./utils/timelineGrid";
+import { beatsBeforeBar1ToBarBeat, computeCueTimes, regionsTimingEqual } from "./utils/timelineGrid";
 import { buildFallbackAnchors, origSampleToQuantSec } from "./utils/trimCoords";
 import { BootScreen, EmptyWaitingWorkspace } from "./components/BootScreen";
 import { CueInspector, type CueEditMeta } from "./components/CueInspector";
@@ -38,6 +38,7 @@ import { ImportModal } from "./components/ImportModal";
 import { JobsPopover } from "./components/JobsPopover";
 import { RegionInspector } from "./components/RegionInspector";
 import { ShowSetlistPanel } from "./components/ShowSetlistPanel";
+import { ShortcutsModal } from "./components/ShortcutsModal";
 import { TimelineWorkspace } from "./components/TimelineWorkspace";
 import { TopTransportBar } from "./components/TopTransportBar";
 import { useBackgroundJobs } from "./hooks/useBackgroundJobs";
@@ -105,7 +106,7 @@ function defaultMixStates(project: ProjectMap): Record<string, TrackMixState> {
   project.tracks.forEach((tr) => {
     map[tr.id] = {
       volume: 1.0,
-      pan: tr.default_pan,
+      pan: 0.0,
       muted: Boolean(tr.muted),
       solo: false,
     };
@@ -161,7 +162,54 @@ export const App: React.FC = () => {
   const [resepEngine, setResepEngine] = useState<SeparationEngine>("bs_roformer_cascade");
   const [isStartingResep, setIsStartingResep] = useState(false);
   const [showResetCuesConfirmModal, setShowResetCuesConfirmModal] = useState(false);
+  const [showShortcutsModal, setShowShortcutsModal] = useState(false);
   const resetCancelBtnRef = useRef<HTMLButtonElement | null>(null);
+
+  // Persisted UI layout & global per-track gain trim (-6 dB default, applied per track, not master)
+  const [globalTrackTrimDb, setGlobalTrackTrimDb] = useState<number>(() => {
+    try {
+      const raw = window.localStorage.getItem("maestro_vs_global_track_trim_db");
+      if (raw !== null) {
+        const parsed = parseInt(raw, 10);
+        if (Number.isFinite(parsed)) {
+          return Math.max(-24, Math.min(0, Math.round(parsed / 3) * 3));
+        }
+      }
+    } catch {
+      // ignore
+    }
+    return -6;
+  });
+  const [trackHeaderWidth, setTrackHeaderWidth] = useState<number>(() => {
+    try {
+      const raw = Number(window.localStorage.getItem("maestro_vs_track_header_width"));
+      if (Number.isFinite(raw) && raw >= 180 && raw <= 420) return Math.round(raw);
+    } catch {
+      // ignore
+    }
+    return 248;
+  });
+  const [inspectorWidth, setInspectorWidth] = useState<number>(() => {
+    try {
+      const raw = Number(window.localStorage.getItem("maestro_vs_inspector_width"));
+      if (Number.isFinite(raw) && raw >= 260 && raw <= 520) return Math.round(raw);
+    } catch {
+      // ignore
+    }
+    return 344;
+  });
+  const [sidebarSide, setSidebarSide] = useState<"left" | "right">(() => {
+    try {
+      return window.localStorage.getItem("maestro_vs_sidebar_side") === "left" ? "left" : "right";
+    } catch {
+      return "right";
+    }
+  });
+  const [sidebarResizing, setSidebarResizing] = useState<{
+    pointerId: number;
+    startX: number;
+    startW: number;
+  } | null>(null);
 
   // Playback & Mixer state
   const engineRef = useRef<MultitrackAudioEngine | null>(null);
@@ -1262,7 +1310,7 @@ export const App: React.FC = () => {
         for (const tr of proj.tracks) {
           const def = snap.plan.default_mix[tr.id] ?? {
             volume: 1.0,
-            pan: tr.default_pan,
+            pan: 0.0,
             muted: tr.muted ?? false,
           };
           const ov = matchedItem?.mix_overrides?.[tr.id];
@@ -1347,36 +1395,105 @@ export const App: React.FC = () => {
     applyRestoredStudioState(entry.after, "Refeito", entry.label);
   }, [applyRestoredShowSnapshot, applyRestoredStudioState, isActiveProjectLocked, isTransitionBusy, showToast]);
 
-  // Hardened keyboard shortcuts (Space, Show navigation, global Ctrl/Cmd+Z, Ctrl+Shift+Z, Ctrl+Y)
+  // Full conflict-free keyboard shortcuts dispatcher (ref-backed to avoid stale closures)
+  const shortcutCtxRef = useRef<{
+    toggleMute: (trackId: string) => void;
+    stageSplit: () => void;
+    panCenter: () => void;
+    saveAll: () => void;
+    addFreeCue: () => void;
+    removeSelectedCue: () => void;
+    toggleMode: () => void;
+    stepBar: (delta: number) => void;
+    undo: () => void;
+    redo: () => void;
+    prevSong: () => void;
+    nextSong: () => void;
+  } | null>(null);
+
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.repeat) return;
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName;
+      const isTextEditable = isTextEditableElement(target);
+      const isFormSelect = tag === "SELECT";
+      const key = e.key.toLowerCase();
+      const mod = e.ctrlKey || e.metaKey;
+
+      // Help modal toggle (? or F1) works anywhere except inside text inputs for '?'
+      if (e.key === "F1" || (e.key === "?" && !isTextEditable && !mod)) {
+        e.preventDefault();
+        setShowShortcutsModal((v) => !v);
+        return;
+      }
+
+      // Escape closes open dialogs cleanly
+      if (e.key === "Escape") {
+        if (showShortcutsModal) {
+          e.preventDefault();
+          setShowShortcutsModal(false);
+          return;
+        }
+        if (showResetCuesConfirmModal) {
+          e.preventDefault();
+          setShowResetCuesConfirmModal(false);
+          return;
+        }
+        if (showReseparateModal) {
+          e.preventDefault();
+          setShowReseparateModal(false);
+          return;
+        }
+        if (showImportModal && activeProject) {
+          e.preventDefault();
+          setShowImportModal(false);
+          return;
+        }
+        if (pendingGuardAction && !isSavingGuardAll) {
+          e.preventDefault();
+          setPendingGuardAction(null);
+          return;
+        }
+      }
+
+      // Ctrl/Cmd + O opens Import modal (unless blocked by guard/reset modals)
+      if (mod && !e.altKey && !e.shiftKey && key === "o") {
+        e.preventDefault();
+        setShowImportModal(true);
+        return;
+      }
+
       if (
         !activeProject ||
         showImportModal ||
+        showShortcutsModal ||
         pendingGuardAction ||
         showReseparateModal ||
         showResetCuesConfirmModal
       ) {
         return;
       }
-      const target = e.target as HTMLElement | null;
-      const tag = target?.tagName;
-      const isTextEditable = isTextEditableElement(target);
-      const isFormSelect = tag === "SELECT";
 
-      const key = e.key.toLowerCase();
-      const mod = e.ctrlKey || e.metaKey;
+      const ctx = shortcutCtxRef.current;
+
+      // Undo / Redo
       if (mod && !e.altKey && (key === "z" || (key === "y" && e.ctrlKey && !e.metaKey && !e.shiftKey))) {
         if (isTextEditable) return;
         e.preventDefault();
-        if (key === "y" || e.shiftKey) {
-          handleGlobalRedo();
-        } else {
-          handleGlobalUndo();
-        }
+        if (key === "y" || e.shiftKey) ctx?.redo();
+        else ctx?.undo();
         return;
       }
+
+      // Ctrl/Cmd + S applies pending edits in Studio
+      if (mod && !e.altKey && !e.shiftKey && key === "s") {
+        e.preventDefault();
+        if (appMode === "studio") ctx?.saveAll();
+        return;
+      }
+
+      if (mod || e.altKey) return;
 
       if (e.code === "Space") {
         if (isTextEditable || isFormSelect || tag === "BUTTON") return;
@@ -1384,21 +1501,71 @@ export const App: React.FC = () => {
         const now = performance.now();
         if (now - lastSpaceAtRef.current < 150) return;
         lastSpaceAtRef.current = now;
-        if (engineRef.current?.getPlaying()) {
-          engineRef.current.pause();
-        } else {
-          void engineRef.current?.play();
-        }
+        if (engineRef.current?.getPlaying()) engineRef.current.pause();
+        else void engineRef.current?.play();
         return;
       }
 
-      if (appMode === "show" && !isTextEditable && !isFormSelect) {
-        if (e.code === "ArrowUp") {
+      if (isTextEditable || isFormSelect) return;
+
+      if (e.key === "Home" || (e.key === "Enter" && tag !== "BUTTON")) {
+        e.preventDefault();
+        engineRef.current?.stop();
+        return;
+      }
+
+      if (e.code === "ArrowLeft" || e.code === "ArrowRight") {
+        if (appMode === "show" && engineRef.current?.getPlaying()) return;
+        e.preventDefault();
+        const delta = (e.code === "ArrowRight" ? 1 : -1) * (e.shiftKey ? 4 : 1);
+        ctx?.stepBar(delta);
+        return;
+      }
+
+      if (appMode === "show") {
+        if (e.code === "ArrowUp" || e.key === "[") {
           e.preventDefault();
-          handlePrevShowSong();
-        } else if (e.code === "ArrowDown") {
+          ctx?.prevSong();
+          return;
+        }
+        if (e.code === "ArrowDown" || e.key === "]") {
           e.preventDefault();
-          handleNextShowSong();
+          ctx?.nextSong();
+          return;
+        }
+      }
+
+      // Single-letter & symbol shortcuts
+      if (key === "c") {
+        ctx?.toggleMute("click");
+      } else if (key === "r") {
+        ctx?.toggleMute("regencia");
+      } else if (key === "v") {
+        ctx?.toggleMute("vocals");
+      } else if (key === "p") {
+        if (e.shiftKey) ctx?.panCenter();
+        else ctx?.stageSplit();
+      } else if (key === "m") {
+        if (!engineRef.current?.getPlaying()) ctx?.toggleMode();
+      } else if (appMode === "studio") {
+        if (key === "l") {
+          setLoopRegion((v) => !v);
+        } else if (key === "n") {
+          ctx?.addFreeCue();
+        } else if (e.key === "Delete") {
+          ctx?.removeSelectedCue();
+        } else if (e.key === "+" || e.key === "=") {
+          setZoomPps((z) => Math.min(180, z * 1.3));
+        } else if (e.key === "-") {
+          setZoomPps((z) => Math.max(10, z * 0.75));
+        } else if (e.key === "0") {
+          setZoomPps(26);
+        } else if (e.key === "1") {
+          setInspectorTab("regions");
+        } else if (e.key === "2") {
+          setInspectorTab("cues");
+        } else if (e.key === "3") {
+          setInspectorTab("export");
         }
       }
     };
@@ -1408,13 +1575,11 @@ export const App: React.FC = () => {
     appMode,
     activeProject,
     showImportModal,
+    showShortcutsModal,
     pendingGuardAction,
+    isSavingGuardAll,
     showReseparateModal,
     showResetCuesConfirmModal,
-    handlePrevShowSong,
-    handleNextShowSong,
-    handleGlobalUndo,
-    handleGlobalRedo,
   ]);
 
   const overrideTrackIds = useMemo(() => {
@@ -1928,6 +2093,99 @@ export const App: React.FC = () => {
     }
   };
 
+  const handleGlobalTrackTrimChange = useCallback((db: number) => {
+    const clamped = Math.max(-24, Math.min(0, Math.round((Number.isFinite(db) ? db : -6) / 3) * 3));
+    setGlobalTrackTrimDb(clamped);
+    engineRef.current?.setGlobalTrackTrimDb(clamped);
+    try {
+      window.localStorage.setItem("maestro_vs_global_track_trim_db", String(clamped));
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  useEffect(() => {
+    engineRef.current?.setGlobalTrackTrimDb(globalTrackTrimDb);
+  }, [globalTrackTrimDb, audioEngine]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem("maestro_vs_track_header_width", String(trackHeaderWidth));
+    } catch {
+      // ignore
+    }
+  }, [trackHeaderWidth]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem("maestro_vs_inspector_width", String(inspectorWidth));
+    } catch {
+      // ignore
+    }
+  }, [inspectorWidth]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem("maestro_vs_sidebar_side", sidebarSide);
+    } catch {
+      // ignore
+    }
+  }, [sidebarSide]);
+
+  const handleToggleSidebarSide = useCallback(() => {
+    setSidebarSide((s) => (s === "right" ? "left" : "right"));
+  }, []);
+
+  const handleSidebarResizeDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    e.stopPropagation();
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // ignore
+    }
+    setSidebarResizing({ pointerId: e.pointerId, startX: e.clientX, startW: inspectorWidth });
+  };
+
+  const handleSidebarResizeMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!sidebarResizing || e.pointerId !== sidebarResizing.pointerId) return;
+    const dx = e.clientX - sidebarResizing.startX;
+    const delta = sidebarSide === "right" ? -dx : dx;
+    setInspectorWidth(Math.max(260, Math.min(520, Math.round(sidebarResizing.startW + delta))));
+  };
+
+  const handleSidebarResizeUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!sidebarResizing || e.pointerId !== sidebarResizing.pointerId) return;
+    try {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    } catch {
+      // ignore
+    }
+    setSidebarResizing(null);
+  };
+
+  const handleChangeClick = useCallback(
+    (cs: ClickSettings) => {
+      if (!activeProject) return;
+      const before = draftClickRef.current;
+      if (before && !studioValuesEqual(before, cs)) {
+        studioHistoryRef.current.pushClick("Alterar configurações do click", before, cs);
+      }
+      draftClickRef.current = cs;
+      setDraftClick(cs);
+      setClickDirty(!studioValuesEqual(cs, activeProject.config.click));
+    },
+    [activeProject]
+  );
+
+  const handleDiscardClick = useCallback(() => {
+    if (!activeProject) return;
+    draftClickRef.current = activeProject.config.click;
+    setDraftClick(activeProject.config.click);
+    setClickDirty(false);
+    showToast("Ajustes do Click cancelados.");
+  }, [activeProject, showToast]);
+
   const handleApplyClick = async () => {
     if (!activeProject || !draftClick || isActiveProjectLocked) return;
     setIsSavingClick(true);
@@ -1949,6 +2207,7 @@ export const App: React.FC = () => {
       } else {
         setActiveProject(updated);
         setDraftClick(updated.config.click);
+        draftClickRef.current = updated.config.click;
         setClickDirty(false);
         await engineRef.current?.hotSwapTrack(
           updated.project_id,
@@ -2333,6 +2592,83 @@ export const App: React.FC = () => {
     activeProject && pendingUpdatedProjectId === activeProject.project_id && !isActiveProjectLocked
   );
 
+  shortcutCtxRef.current = {
+    toggleMute: (trackId: string) => {
+      if (!activeProject) return;
+      if (!activeProject.tracks.some((t) => t.id === trackId)) return;
+      const cur = mixStatesRef.current[trackId];
+      handleChangeMix(trackId, { muted: !cur?.muted });
+    },
+    stageSplit: () => handleApplyStageSplit(),
+    panCenter: () => handleResetStereoPan(),
+    saveAll: () => {
+      if (!activeProject || isActiveProjectLocked) return;
+      if (trimDirty) void handleApplyTrim();
+      else if (regionsDirty) void handleApplyQuantization();
+      else if (clickDirty) void handleApplyClick();
+      else void regenciaAutoSave.flush();
+    },
+    addFreeCue: () => {
+      if (!activeProject || isActiveProjectLocked || regionsTimingDirtyRef.current) return;
+      const bar = Math.max(1, Math.min(activeProject.total_bars, currentBarBeat.bar));
+      const beat = Math.max(1, currentBarBeat.beat);
+      const times = computeCueTimes(bar, beat, 2, draftRegionsRef.current);
+      const newCue: CueEvent = {
+        id: `cue_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
+        text: "Atenção",
+        display_label: "Novo Aviso",
+        category: "personalizado",
+        event_bar: bar,
+        event_beat: beat,
+        lead_beats: 2,
+        time_quant: times.time_quant,
+        speak_time_quant: times.speak_time_quant,
+        enabled: true,
+        auto_detected: false,
+        confidence: 1.0,
+      };
+      handleChangeCues([...draftCuesRef.current, newCue], {
+        label: `Adicionar aviso (${newCue.display_label})`,
+        debounceMs: 0,
+      });
+      setSelectedCueId(newCue.id);
+      setInspectorTab("cues");
+    },
+    removeSelectedCue: () => {
+      if (!activeProject || isActiveProjectLocked || regionsTimingDirtyRef.current || !selectedCueId) return;
+      const target = draftCuesRef.current.find((c) => c.id === selectedCueId);
+      if (!target) return;
+      handleChangeCues(
+        draftCuesRef.current.filter((c) => c.id !== selectedCueId),
+        { label: `Remover aviso (${target.display_label})`, debounceMs: 0 }
+      );
+    },
+    toggleMode: () => {
+      void handleRequestModeChange(appMode === "studio" ? "show" : "studio");
+    },
+    stepBar: (delta: number) => {
+      if (!activeProject) return;
+      const starts = activeProject.bar_start_times_quant;
+      if (!starts || starts.length === 0) {
+        const cur = engineRef.current?.getCurrentTime() ?? 0;
+        engineRef.current?.seek(Math.max(0, Math.min(activeProject.total_duration_sec, cur + delta * 2)));
+        return;
+      }
+      const cur = engineRef.current?.getCurrentTime() ?? 0;
+      let idx = 0;
+      for (let i = 0; i < starts.length; i++) {
+        if (starts[i] <= cur + 0.08) idx = i;
+        else break;
+      }
+      const targetIdx = Math.max(0, Math.min(starts.length - 1, idx + delta));
+      engineRef.current?.seek(starts[targetIdx]);
+    },
+    undo: () => handleGlobalUndo(),
+    redo: () => handleGlobalRedo(),
+    prevSong: () => handlePrevShowSong(),
+    nextSong: () => handleNextShowSong(),
+  };
+
   return (
     <div className="studio-app">
       <TopTransportBar
@@ -2345,6 +2681,7 @@ export const App: React.FC = () => {
         onOpenImport={() => setShowImportModal(true)}
         onOpenReseparate={() => setShowReseparateModal(true)}
         onOpenExportTab={() => setInspectorTab("export")}
+        onOpenShortcuts={() => setShowShortcutsModal((v) => !v)}
         isPlaying={isPlaying}
         isLoadingAudio={isLoadingAudio}
         audioLoadProgress={audioLoadProgress}
@@ -2396,7 +2733,15 @@ export const App: React.FC = () => {
           />
         )
       ) : (
-        <main className="studio-body">
+        <main
+          className={`studio-body ${sidebarSide === "left" ? "sidebar-left" : ""}`}
+          style={
+            {
+              "--track-header-width": `${trackHeaderWidth}px`,
+              "--inspector-width": `${inspectorWidth}px`,
+            } as React.CSSProperties
+          }
+        >
           <TimelineWorkspace
             mode={appMode}
             project={projectWithDrafts}
@@ -2441,6 +2786,16 @@ export const App: React.FC = () => {
             onTrimGestureEnd={handleTrimGestureEnd}
             onApplyTrim={() => void handleApplyTrim()}
             onDiscardTrim={handleDiscardTrim}
+            draftClick={draftClick}
+            clickDirty={clickDirty}
+            isSavingClick={isSavingClick}
+            onChangeClick={handleChangeClick}
+            onApplyClick={() => void handleApplyClick()}
+            onDiscardClick={handleDiscardClick}
+            globalTrackTrimDb={globalTrackTrimDb}
+            onChangeGlobalTrackTrimDb={handleGlobalTrackTrimChange}
+            trackHeaderWidth={trackHeaderWidth}
+            onChangeTrackHeaderWidth={setTrackHeaderWidth}
             canUndo={studioHistory.canUndo}
             canRedo={studioHistory.canRedo}
             undoLabel={studioHistory.undoLabel}
@@ -2452,6 +2807,19 @@ export const App: React.FC = () => {
               engineRef.current?.seek(sec);
             }}
             isLoadingAudio={isLoadingAudio}
+          />
+
+          <div
+            className={`panel-resizer ${sidebarResizing ? "dragging" : ""}`}
+            role="separator"
+            aria-orientation="vertical"
+            aria-label="Redimensionar painel lateral"
+            title="Arraste para ajustar largura do painel lateral · Duplo clique para restaurar"
+            onPointerDown={handleSidebarResizeDown}
+            onPointerMove={handleSidebarResizeMove}
+            onPointerUp={handleSidebarResizeUp}
+            onPointerCancel={handleSidebarResizeUp}
+            onDoubleClick={() => setInspectorWidth(344)}
           />
 
           {appMode === "show" ? (
@@ -2468,9 +2836,11 @@ export const App: React.FC = () => {
               onPromoteMixToShow={handlePromoteMixToShow}
               onUndoShow={handleGlobalUndo}
               onRedoShow={handleGlobalRedo}
+              sidebarSide={sidebarSide}
+              onToggleSidebarSide={handleToggleSidebarSide}
             />
           ) : (
-            <aside className="inspector-panel">
+            <aside className={`inspector-panel ${sidebarSide === "left" ? "side-left" : ""}`}>
               <div className="inspector-tabs">
                 <button
                   id="tab-regions"
@@ -2500,6 +2870,15 @@ export const App: React.FC = () => {
                   {(clickDirty || trimDirty) && (
                     <span className="inspector-tab-dirty-dot" title="Alterações não salvas" />
                   )}
+                </button>
+                <button
+                  type="button"
+                  className="inspector-side-toggle"
+                  onClick={handleToggleSidebarSide}
+                  title={sidebarSide === "right" ? "Mover barra lateral para a esquerda" : "Mover barra lateral para a direita"}
+                  aria-label="Trocar lado da barra lateral"
+                >
+                  {sidebarSide === "right" ? <PanelLeft size={13} /> : <PanelRight size={13} />}
                 </button>
               </div>
 
@@ -2630,14 +3009,9 @@ export const App: React.FC = () => {
                     isExporting={isExporting}
                     readOnly={isActiveProjectLocked}
                     lastExport={lastExport}
-                    onChangeClickSettings={(cs) => {
-                      const before = draftClickRef.current;
-                      if (before) {
-                        studioHistoryRef.current.pushClick("Alterar configurações do click", before, cs);
-                      }
-                      setDraftClick(cs);
-                      setClickDirty(!studioValuesEqual(cs, activeProject!.config.click));
-                    }}
+                    globalTrackTrimDb={globalTrackTrimDb}
+                    onChangeGlobalTrackTrimDb={handleGlobalTrackTrimChange}
+                    onChangeClickSettings={handleChangeClick}
                     onChangeTrimSettings={handleChangeTrim}
                     onTrimGestureStart={handleTrimGestureStart}
                     onTrimGestureEnd={handleTrimGestureEnd}
@@ -2786,6 +3160,10 @@ export const App: React.FC = () => {
             </div>
           </div>
         </div>
+      )}
+
+      {showShortcutsModal && (
+        <ShortcutsModal onClose={() => setShowShortcutsModal(false)} />
       )}
 
       {toast && (

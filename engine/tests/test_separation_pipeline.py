@@ -145,6 +145,7 @@ def test_steady_fractional_bpm_preserves_tempo_and_bypasses_rubberband(monkeypat
         oracle_beats_orig=exact_oracle,
     )
     assert len(exact_analysis.regions) == 1
+    assert exact_analysis.regions[0].name == "-"
     assert exact_analysis.regions[0].target_bpm == 120.0
 
     can_bypass, max_drift_ms = tempo_quantizer.should_bypass_quantization(exact_analysis, sr=sr, max_drift_ms=4.0)

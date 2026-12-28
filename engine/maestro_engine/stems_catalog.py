@@ -27,8 +27,8 @@ STEM_METADATA: Dict[str, Dict[str, object]] = {
 }
 
 GUIDE_METADATA: Dict[str, Dict[str, object]] = {
-    "click": {"name": "Click", "color": "#f59e0b", "default_volume": 1.0, "default_pan": -1.0},
-    "regencia": {"name": "Regência", "color": "#38bdf8", "default_volume": 1.0, "default_pan": -1.0},
+    "click": {"name": "Click", "color": "#f59e0b", "default_volume": 1.0, "default_pan": 0.0},
+    "regencia": {"name": "Regência", "color": "#38bdf8", "default_volume": 1.0, "default_pan": 0.0},
 }
 
 EXPORT_FILE_NAMING: Dict[str, str] = {

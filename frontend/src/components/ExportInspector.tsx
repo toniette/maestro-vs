@@ -25,6 +25,8 @@ interface ExportInspectorProps {
   isExporting: boolean;
   readOnly?: boolean;
   lastExport: ExportResponse | null;
+  globalTrackTrimDb?: number;
+  onChangeGlobalTrackTrimDb?: (db: number) => void;
   onChangeClickSettings: (s: ClickSettings) => void;
   onChangeTrimSettings: (t: TrimSettings) => void;
   onTrimGestureStart?: (key: string) => void;
@@ -45,6 +47,8 @@ export const ExportInspector: React.FC<ExportInspectorProps> = ({
   isExporting,
   readOnly = false,
   lastExport,
+  globalTrackTrimDb = -6,
+  onChangeGlobalTrackTrimDb,
   onChangeClickSettings,
   onChangeTrimSettings,
   onTrimGestureStart,
@@ -90,8 +94,9 @@ export const ExportInspector: React.FC<ExportInspectorProps> = ({
     }
 
     const gains: Record<string, number> = {};
+    const globalTrimLinear = globalTrackTrimDb === 0 ? 1.0 : Math.pow(10, globalTrackTrimDb / 20);
     for (const [k, st] of Object.entries(mixStates)) {
-      gains[k] = st.muted ? 0.0 : st.volume;
+      gains[k] = st.muted ? 0.0 : st.volume * globalTrimLinear;
     }
 
     onExport({
@@ -231,6 +236,21 @@ export const ExportInspector: React.FC<ExportInspectorProps> = ({
 
         <div className="field-grid">
           <div className="field">
+            <label>Ganho Global por Faixa</label>
+            <select
+              className="select input-mono"
+              value={globalTrackTrimDb}
+              onChange={(e) => onChangeGlobalTrackTrimDb?.(parseInt(e.target.value, 10))}
+              title="Aplicado individualmente em cada faixa (não no Master)"
+            >
+              {[0, -3, -6, -9, -12, -15, -18, -24].map((db) => (
+                <option key={db} value={db}>
+                  {db === 0 ? "0dB" : `${db}dB`}
+                </option>
+              ))}
+            </select>
+          </div>
+          <div className="field">
             <label>Taxa (Hz)</label>
             <select
               className="select input-mono"
@@ -241,17 +261,17 @@ export const ExportInspector: React.FC<ExportInspectorProps> = ({
               <option value={48000}>48.0 kHz</option>
             </select>
           </div>
-          <div className="field">
-            <label>Resolução</label>
-            <select
-              className="select input-mono"
-              value={bitDepth}
-              onChange={(e) => setBitDepth(parseInt(e.target.value, 10))}
-            >
-              <option value={24}>24-bit WAV</option>
-              <option value={16}>16-bit WAV</option>
-            </select>
-          </div>
+        </div>
+        <div className="field">
+          <label>Resolução</label>
+          <select
+            className="select input-mono"
+            value={bitDepth}
+            onChange={(e) => setBitDepth(parseInt(e.target.value, 10))}
+          >
+            <option value={24}>24-bit WAV</option>
+            <option value={16}>16-bit WAV</option>
+          </select>
         </div>
 
         <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>

@@ -2,9 +2,19 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Activity, GripVertical, Headphones, Layers, Mic, Redo2, Undo2, ZoomIn, ZoomOut } from "lucide-react";
 import type { MultitrackAudioEngine } from "../audio/MultitrackAudioEngine";
 import type { RegenciaSaveStatus } from "../hooks/useRegenciaAutoSave";
-import type { AppMode, CueEvent, ProjectMap, RegenciaSourceMode, TempoRegion, TrackMixState, TrimSettings } from "../types";
+import type {
+  AppMode,
+  ClickSettings,
+  CueEvent,
+  ProjectMap,
+  RegenciaSourceMode,
+  TempoRegion,
+  TrackMixState,
+  TrimSettings,
+} from "../types";
 import { TrackHeader } from "./TrackHeader";
 import {
+  barBeatToQuantTime,
   beatsBeforeBar1ToBarBeat,
   formatNegativeBarBeat,
   quantTimeToSnappedBarBeat,
@@ -59,6 +69,16 @@ interface TimelineWorkspaceProps {
   onTrimGestureEnd?: (key: string, label: string) => void;
   onApplyTrim?: () => void;
   onDiscardTrim?: () => void;
+  draftClick?: ClickSettings | null;
+  clickDirty?: boolean;
+  isSavingClick?: boolean;
+  onChangeClick?: (next: ClickSettings) => void;
+  onApplyClick?: () => void;
+  onDiscardClick?: () => void;
+  globalTrackTrimDb?: number;
+  onChangeGlobalTrackTrimDb?: (db: number) => void;
+  trackHeaderWidth?: number;
+  onChangeTrackHeaderWidth?: (w: number) => void;
   canUndo?: boolean;
   canRedo?: boolean;
   undoLabel?: string | null;
@@ -154,6 +174,16 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
   onTrimGestureEnd,
   onApplyTrim,
   onDiscardTrim,
+  draftClick = null,
+  clickDirty = false,
+  isSavingClick = false,
+  onChangeClick,
+  onApplyClick,
+  onDiscardClick,
+  globalTrackTrimDb = -6,
+  onChangeGlobalTrackTrimDb,
+  trackHeaderWidth = 248,
+  onChangeTrackHeaderWidth,
   canUndo = false,
   canRedo = false,
   undoLabel = null,
@@ -168,6 +198,18 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const [drag, setDrag] = useState<DragState | null>(null);
   const [trimDrag, setTrimDrag] = useState<{ side: "start" | "end"; pointerId: number; origBefore: TrimSettings } | null>(null);
+  const [clickStopDrag, setClickStopDrag] = useState<{
+    pointerId: number;
+    origBefore: ClickSettings;
+    previewBar: number;
+    previewBeat: number;
+    previewSec: number;
+  } | null>(null);
+  const [headerResizing, setHeaderResizing] = useState<{
+    pointerId: number;
+    startX: number;
+    startW: number;
+  } | null>(null);
 
   const sr = project.sample_rate || 44100;
   const sourceSamples = useMemo(() => {
@@ -398,19 +440,111 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
     setTrimDrag(null);
   };
 
-  // Escape cancels active trim drag cleanly
+  // Escape cancels active trim drag or click-stop drag cleanly
   useEffect(() => {
-    if (!trimDrag) return;
+    if (!trimDrag && !clickStopDrag) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
-        onChangeTrim?.(trimDrag.origBefore);
-        onTrimGestureEnd?.(`trim:${trimDrag.side}`, "Cancelar ajuste");
-        setTrimDrag(null);
+        if (trimDrag) {
+          onChangeTrim?.(trimDrag.origBefore);
+          onTrimGestureEnd?.(`trim:${trimDrag.side}`, "Cancelar ajuste");
+          setTrimDrag(null);
+        }
+        if (clickStopDrag) {
+          onChangeClick?.(clickStopDrag.origBefore);
+          setClickStopDrag(null);
+        }
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [trimDrag, onChangeTrim, onTrimGestureEnd]);
+  }, [trimDrag, clickStopDrag, onChangeTrim, onTrimGestureEnd, onChangeClick]);
+
+  const handleClickStopDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (isShow || !draftClick || !onChangeClick) return;
+    e.stopPropagation();
+    e.preventDefault();
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // ignore
+    }
+    const curSec =
+      draftClick.manual_stop_bar != null
+        ? barBeatToQuantTime(draftClick.manual_stop_bar, draftClick.manual_stop_beat ?? 1, project.regions)
+        : project.click_stop_sample != null && project.sample_rate > 0
+          ? project.click_stop_sample / project.sample_rate
+          : project.total_duration_sec;
+    const snapped = quantTimeToSnappedBarBeat(curSec, project.regions, project.total_duration_sec, 0);
+    setClickStopDrag({
+      pointerId: e.pointerId,
+      origBefore: draftClick,
+      previewBar: snapped.event_bar,
+      previewBeat: snapped.event_beat,
+      previewSec: snapped.time_quant,
+    });
+  };
+
+  const handleClickStopMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!clickStopDrag || e.pointerId !== clickStopDrag.pointerId || !scrollRef.current || !onChangeClick || !draftClick) {
+      return;
+    }
+    e.stopPropagation();
+    const sc = scrollRef.current;
+    const rect = sc.getBoundingClientRect();
+    const secFromActiveZero = (e.clientX - rect.left + sc.scrollLeft - leftRunwayPx) / zoomPps;
+    const snapped = quantTimeToSnappedBarBeat(secFromActiveZero, project.regions, project.total_duration_sec, 0);
+    setClickStopDrag((prev) =>
+      prev
+        ? { ...prev, previewBar: snapped.event_bar, previewBeat: snapped.event_beat, previewSec: snapped.time_quant }
+        : null
+    );
+    onChangeClick({
+      ...draftClick,
+      stop_before_tail: true,
+      manual_stop_bar: snapped.event_bar,
+      manual_stop_beat: snapped.event_beat,
+    });
+  };
+
+  const handleClickStopUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!clickStopDrag || e.pointerId !== clickStopDrag.pointerId) return;
+    e.stopPropagation();
+    try {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    } catch {
+      // ignore
+    }
+    setClickStopDrag(null);
+  };
+
+  const handleHeaderResizeDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!onChangeTrackHeaderWidth) return;
+    e.preventDefault();
+    e.stopPropagation();
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // ignore
+    }
+    setHeaderResizing({ pointerId: e.pointerId, startX: e.clientX, startW: trackHeaderWidth });
+  };
+
+  const handleHeaderResizeMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!headerResizing || e.pointerId !== headerResizing.pointerId || !onChangeTrackHeaderWidth) return;
+    const nextW = Math.max(180, Math.min(420, Math.round(headerResizing.startW + (e.clientX - headerResizing.startX))));
+    onChangeTrackHeaderWidth(nextW);
+  };
+
+  const handleHeaderResizeUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!headerResizing || e.pointerId !== headerResizing.pointerId) return;
+    try {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    } catch {
+      // ignore
+    }
+    setHeaderResizing(null);
+  };
 
   // Auto-follow playhead horizontally during playback (essential on stage in Show Mode)
   useEffect(() => {
@@ -665,10 +799,35 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
     }
     return out;
   }, [isShow, leftRunwayPx, firstBeatDur, remainingNegBeats, zoomPps, committedLeadInBeats, nBeats]);
-  const clickStopSec =
+  const committedClickStopSec =
     project.click_stop_sample != null && project.sample_rate > 0
       ? project.click_stop_sample / project.sample_rate
       : null;
+  const effClickStopSec = useMemo(() => {
+    if (draftClick?.manual_stop_bar != null && project.regions.length > 0) {
+      return barBeatToQuantTime(
+        draftClick.manual_stop_bar,
+        draftClick.manual_stop_beat ?? 1,
+        project.regions
+      );
+    }
+    if (draftClick && !draftClick.stop_before_tail) {
+      return project.total_duration_sec;
+    }
+    return committedClickStopSec ?? project.total_duration_sec;
+  }, [draftClick, project.regions, project.total_duration_sec, committedClickStopSec]);
+  const showClickStopLine =
+    effClickStopSec < project.total_duration_sec - 0.05 || (draftClick?.manual_stop_bar != null);
+  const canDragClickStop = !isShow && Boolean(draftClick && onChangeClick) && project.regions.length > 0;
+  const clickStopHudText = useMemo(() => {
+    if (clickStopDrag) {
+      return `Click até: c.${clickStopDrag.previewBar}:${clickStopDrag.previewBeat}`;
+    }
+    if (draftClick?.manual_stop_bar != null) {
+      return `Fim do Click: c.${draftClick.manual_stop_bar}:${draftClick.manual_stop_beat ?? 1}`;
+    }
+    return `Arrastar fim do Click (${formatSecShort(effClickStopSec)})`;
+  }, [clickStopDrag, draftClick, effClickStopSec]);
   const tailFadeMs = project.config.trim?.enabled ? (project.config.trim.tail_fade_out_ms ?? 0) : 0;
   const tailFadeSec = tailFadeMs / 1000;
 
@@ -752,6 +911,33 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
               )}
             </div>
           )}
+          {!isShow && !trimDirty && clickDirty && (
+            <div className="regions-lock-inline">
+              <span className="status-pill warn" title="Aplique para atualizar o fim do Click">
+                Click alterado
+              </span>
+              {onApplyClick && (
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  disabled={isSavingClick}
+                  onClick={onApplyClick}
+                >
+                  {isSavingClick ? "Aplicando..." : "Aplicar"}
+                </button>
+              )}
+              {onDiscardClick && (
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  disabled={isSavingClick}
+                  onClick={onDiscardClick}
+                >
+                  Cancelar
+                </button>
+              )}
+            </div>
+          )}
           {!isShow && regenciaSaveStatus === "saving" && (
             <span className="status-pill warn">Salvando regência...</span>
           )}
@@ -822,6 +1008,27 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
           >
             Centro
           </button>
+          {onChangeGlobalTrackTrimDb && (
+            <label
+              className="toolbar-trim-gain"
+              title="Ganho global aplicado em cada faixa individual (não no Master)"
+            >
+              <span>Ganho</span>
+              <select
+                id="select-global-track-trim"
+                className="select input-mono toolbar-trim-select"
+                value={globalTrackTrimDb}
+                onChange={(e) => onChangeGlobalTrackTrimDb(parseInt(e.target.value, 10))}
+                aria-label="Ganho global por faixa"
+              >
+                {[0, -3, -6, -9, -12, -15, -18, -24].map((db) => (
+                  <option key={db} value={db}>
+                    {db === 0 ? "0dB" : `${db}dB`}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
           {!isShow && (
             <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
               <button
@@ -885,7 +1092,7 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
               mix={
                 mixStates[tr.id] ?? {
                   volume: 1.0,
-                  pan: tr.default_pan,
+                  pan: 0.0,
                   muted: false,
                   solo: false,
                 }
@@ -896,6 +1103,19 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
             />
           ))}
         </div>
+
+        <div
+          className={`panel-resizer ${headerResizing ? "dragging" : ""}`}
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="Redimensionar largura das faixas"
+          title="Arraste para ajustar largura das faixas · Duplo clique para restaurar"
+          onPointerDown={handleHeaderResizeDown}
+          onPointerMove={handleHeaderResizeMove}
+          onPointerUp={handleHeaderResizeUp}
+          onPointerCancel={handleHeaderResizeUp}
+          onDoubleClick={() => onChangeTrackHeaderWidth?.(248)}
+        />
 
         <div className="timeline-scroll" ref={scrollRef} onScroll={handleTimelineScroll}>
           <div className="timeline-canvas-inner" style={{ width: totalWidth, height: totalCanvasHeight }}>
@@ -1080,15 +1300,15 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
                   strokeWidth={1}
                 />
               ))}
-              {clickStopSec !== null && clickStopSec < project.total_duration_sec - 0.05 && (
+              {showClickStopLine && (
                 <line
-                  x1={px(clickStopSec)}
+                  x1={px(effClickStopSec)}
                   y1={0}
-                  x2={px(clickStopSec)}
+                  x2={px(effClickStopSec)}
                   y2={totalCanvasHeight}
-                  stroke="rgba(248, 113, 113, 0.65)"
+                  stroke="#f59e0b"
                   strokeDasharray="4 3"
-                  strokeWidth={1.3}
+                  strokeWidth={1.5}
                 />
               )}
               {drag && drag.moved && (
@@ -1146,15 +1366,15 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
                   </span>
                 );
               })}
-              {clickStopSec !== null && clickStopSec < project.total_duration_sec - 0.05 && (
+              {!canDragClickStop && showClickStopLine && effClickStopSec < project.total_duration_sec - 0.05 && (
                 <span
                   style={{
                     position: "absolute",
-                    left: Math.max(4, px(clickStopSec) - 72),
+                    left: Math.max(4, px(effClickStopSec) - 72),
                     top: 17,
                     fontSize: 9,
                     fontFamily: "var(--font-mono)",
-                    color: "#f87171",
+                    color: "#fbbf24",
                     fontWeight: 700,
                     pointerEvents: "none",
                   }}
@@ -1320,6 +1540,28 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
                 </div>
               );
             })}
+
+            {canDragClickStop && (
+              <div
+                className={`timeline-click-stop-handle ${clickStopDrag ? "dragging" : ""}`}
+                style={{ left: Math.max(0, Math.min(activeWidth, px(effClickStopSec))), height: totalCanvasHeight }}
+                onPointerDown={handleClickStopDown}
+                onPointerMove={handleClickStopMove}
+                onPointerUp={handleClickStopUp}
+                onPointerCancel={handleClickStopUp}
+                onClick={(e) => e.stopPropagation()}
+                title={clickStopHudText}
+                role="slider"
+                aria-label="Fim do Click"
+              >
+                <div className="click-stop-grip">FIM CLICK</div>
+                {clickStopDrag && (
+                  <div className={`trim-handle-hud ${px(effClickStopSec) < 120 ? "align-left" : ""}`}>
+                    {clickStopHudText}
+                  </div>
+                )}
+              </div>
+            )}
 
             <div className="playhead-line" style={{ transform: `translateX(${px(currentTime)}px)` }}>
               <div className="playhead-cap" />

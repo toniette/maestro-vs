@@ -448,6 +448,161 @@ button:disabled {
   overflow: hidden;
 }
 
+.studio-body.sidebar-left {
+  flex-direction: row-reverse;
+}
+
+.panel-resizer {
+  width: 5px;
+  flex-shrink: 0;
+  cursor: col-resize;
+  background: transparent;
+  transition: background 0.12s;
+  position: relative;
+  z-index: 25;
+}
+
+.panel-resizer:hover,
+.panel-resizer.dragging {
+  background: rgba(245, 158, 11, 0.55);
+}
+
+.inspector-panel.side-left {
+  border-left: none;
+  border-right: 1px solid var(--border-medium);
+}
+
+.inspector-side-toggle {
+  width: 34px;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-muted);
+  border-left: 1px solid var(--border-subtle);
+  transition: background 0.12s, color 0.12s;
+}
+
+.inspector-side-toggle:hover {
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+}
+
+.toolbar-trim-gain {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.toolbar-trim-select {
+  height: 26px !important;
+  padding: 0 20px 0 7px !important;
+  font-size: 11px !important;
+  width: 66px !important;
+}
+
+.timeline-click-stop-handle {
+  position: absolute;
+  top: 0;
+  width: 14px;
+  transform: translateX(-50%);
+  cursor: ew-resize;
+  z-index: 28;
+  touch-action: none;
+}
+
+.timeline-click-stop-handle::before {
+  content: "";
+  position: absolute;
+  left: 6px;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  background: transparent;
+  transition: background 0.12s;
+}
+
+.timeline-click-stop-handle:hover::before,
+.timeline-click-stop-handle.dragging::before {
+  background: #f59e0b;
+}
+
+.click-stop-grip {
+  position: absolute;
+  top: 208px;
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 2px 5px;
+  border-radius: 3px;
+  background: #f59e0b;
+  color: #0d0f12;
+  font-family: var(--font-mono);
+  font-size: 7.5px;
+  font-weight: 800;
+  letter-spacing: 0.03em;
+  white-space: nowrap;
+  pointer-events: none;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.45);
+}
+
+.shortcuts-modal {
+  max-width: 720px;
+}
+
+.shortcuts-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 14px;
+}
+
+.shortcuts-group {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.shortcuts-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.shortcut-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 11.5px;
+}
+
+.shortcut-label {
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.shortcut-kbd {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 700;
+  color: #fbbf24;
+  background: var(--bg-inset);
+  border: 1px solid var(--border-medium);
+  border-radius: 4px;
+  padding: 1px 6px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
 /* Left/Center Timeline Area */
 .timeline-container {
   flex: 1;
@@ -463,10 +618,10 @@ button:disabled {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 0 12px;
+  padding: 0 8px;
   background: var(--bg-surface);
   border-bottom: 1px solid var(--border-subtle);
-  gap: 12px;
+  gap: 8px;
 }
 
 .timeline-toolbar .btn {

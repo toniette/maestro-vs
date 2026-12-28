@@ -329,9 +329,14 @@ def migrate_project_map(raw: Dict[str, Any]) -> Dict[str, Any]:
                 tid = tr.get("id")
                 tname = tr.get("name")
                 short_name = legacy_track_names.get((tid, tname))
-                if short_name is not None:
+                tpan = tr.get("default_pan")
+                fix_pan = tid in ("click", "regencia") and tpan == -1.0
+                if short_name is not None or fix_pan:
                     tr_copy = dict(tr)
-                    tr_copy["name"] = short_name
+                    if short_name is not None:
+                        tr_copy["name"] = short_name
+                    if fix_pan:
+                        tr_copy["default_pan"] = 0.0
                     updated_tracks.append(tr_copy)
                     changed = True
                     continue

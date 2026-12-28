@@ -690,7 +690,7 @@ def analyze_tempo_regions(
         regions.append(
             TempoRegion(
                 id="reg_1",
-                name="Música Completa",
+                name="-",
                 start_bar=1,
                 end_bar=total_bars + 1,
                 original_bpm=round(float(np.median(bar_raw_bpms)), 1),
@@ -728,7 +728,7 @@ def analyze_tempo_regions(
             regions.append(
                 TempoRegion(
                     id=f"reg_{idx + 1}",
-                    name=f"Região {idx + 1}",
+                    name="-" if len(bar_boundaries) == 2 else f"Região {idx + 1}",
                     start_bar=b0 + 1,
                     end_bar=b1 + 1,
                     original_bpm=orig_bpm_val,

@@ -224,6 +224,8 @@ export class MultitrackAudioEngine {
   private currentTimeSec = 0;
   private durationSec = 0;
   private masterVolume = 0.9;
+  private globalTrackTrimDb = -6;
+  private globalTrackTrimLinear = Math.pow(10, -6 / 20);
 
   private loopEnabled = false;
   private loopStartSec = 0;
@@ -1217,6 +1219,17 @@ export class MultitrackAudioEngine {
     }
   }
 
+  setGlobalTrackTrimDb(db: number): void {
+    const clamped = Math.max(-24, Math.min(0, Math.round((Number.isFinite(db) ? db : -6) / 3) * 3));
+    this.globalTrackTrimDb = clamped === 0 ? 0 : clamped;
+    this.globalTrackTrimLinear = this.globalTrackTrimDb === 0 ? 1.0 : Math.pow(10, this.globalTrackTrimDb / 20);
+    this.applyAllMixStates();
+  }
+
+  getGlobalTrackTrimDb(): number {
+    return this.globalTrackTrimDb;
+  }
+
   setLoop(enabled: boolean, startSec: number, endSec: number): void {
     this.loopEnabled = enabled;
     this.loopStartSec = Math.max(0, startSec);
@@ -1242,9 +1255,9 @@ export class MultitrackAudioEngine {
     const anySolo = Object.values(this.mixStates).some((m) => m.solo);
 
     for (const [id, tr] of this.tracks.entries()) {
-      const st = this.mixStates[id] ?? { volume: 0.85, pan: 0, muted: false, solo: false };
+      const st = this.mixStates[id] ?? { volume: 1.0, pan: 0, muted: false, solo: false };
       const audible = !st.muted && (!anySolo || st.solo);
-      setParamSmooth(tr.gainNode.gain, audible ? st.volume : 0.0, ctx, 0.012);
+      setParamSmooth(tr.gainNode.gain, audible ? st.volume * this.globalTrackTrimLinear : 0.0, ctx, 0.012);
       const m = computePanMatrix(st.pan);
       setParamSmooth(tr.pan.gainLL.gain, m.ll, ctx, 0.012);
       setParamSmooth(tr.pan.gainRL.gain, m.rl, ctx, 0.012);
