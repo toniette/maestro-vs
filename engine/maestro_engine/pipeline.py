@@ -1357,8 +1357,8 @@ def _apply_render_metadata(
     project.extra_head_beats = lead_in_plan.extra_head_beats
     project.count_in_start_sec = lead_in_plan.count_in_start_sec
     project.announcement_duration_sec = lead_in_plan.announcement_sec
-    project.total_bars = max(1, tempo_res.total_bars - trimmed_leading) if trimmed_leading > 0 else tempo_res.total_bars
-    project.total_duration_sec = round(total_samples / float(sr), 4)
+    total_dur_sec = total_samples / float(sr)
+    project.total_duration_sec = round(total_dur_sec, 4)
     project.total_num_samples = total_samples
     project.click_stop_sample = click_stop_sample
     project.average_bpm = tempo_res.average_bpm
@@ -1369,18 +1369,27 @@ def _apply_render_metadata(
     project.regencia_wav_dirty = False
     if trimmed_leading > 0:
         lead_in_s = lead_in_plan.lead_in_samples / float(sr)
-        project.beat_times_quant = [
+        raw_beats = [
             round(max(0.0, t - active_bar_q_start_sec), 4)
             for t in tempo_res.beat_times_quant
             if t >= active_bar_q_start_sec - 1e-3
         ]
-        project.bar_start_times_quant = [
+        raw_bars = [
             round(max(lead_in_s, t - active_bar_q_start_sec), 4)
             for t in tempo_res.bar_start_times_quant[trimmed_leading:]
         ]
     else:
-        project.beat_times_quant = tempo_res.beat_times_quant
-        project.bar_start_times_quant = tempo_res.bar_start_times_quant
+        raw_beats = list(tempo_res.beat_times_quant)
+        raw_bars = list(tempo_res.bar_start_times_quant)
+
+    # Clip bar/beat markers strictly inside the trimmed total duration so tail cuts never leave phantom bars
+    clipped_beats = [t for t in raw_beats if t < total_dur_sec - 0.01]
+    clipped_bars = [t for t in raw_bars if t < total_dur_sec - 0.01]
+    if not clipped_bars and raw_bars:
+        clipped_bars = [raw_bars[0]]
+    project.beat_times_quant = clipped_beats
+    project.bar_start_times_quant = clipped_bars
+    project.total_bars = max(1, len(clipped_bars))
 
 
 def rerender_regions_and_quantization(
@@ -1422,6 +1431,47 @@ def rerender_regions_and_quantization(
         )
         for r in sorted(new_regions, key=lambda r: r.start_bar)
     ]
+
+    # Beat-preservation guard: when a region's meter changes (e.g. 4/4 -> 3/4) with stale bar counts,
+    # recompute n_bars from expected beats inside [start_time_orig, end_time_orig] and re-pack contiguously
+    # so changing time signature never speeds up or slows down the audio by 33%!
+    if sorted_regs:
+        repacked_regs: List[TempoRegion] = []
+        bar_cursor = 1
+        beats_orig_ref = project.beat_times_orig or []
+        for r in sorted_regs:
+            ts_num = max(1, int(r.time_signature_num))
+            cur_bars = max(1, int(r.end_bar) - int(r.start_bar))
+            new_bars = cur_bars
+            if r.end_time_orig > r.start_time_orig + 0.1:
+                cand_beats = [
+                    bt for bt in beats_orig_ref
+                    if (r.start_time_orig - 0.08) <= bt < (r.end_time_orig - 0.04)
+                ]
+                if len(cand_beats) >= 4:
+                    expected_beats = float(len(cand_beats))
+                else:
+                    expected_beats = (r.end_time_orig - r.start_time_orig) * max(30.0, float(r.original_bpm)) / 60.0
+                cur_beats = cur_bars * ts_num
+                if abs(cur_beats - expected_beats) / max(1.0, expected_beats) > 0.12:
+                    new_bars = max(1, int(round(expected_beats / float(ts_num))))
+            repacked_regs.append(
+                r.model_copy(
+                    update={
+                        "start_bar": bar_cursor,
+                        "end_bar": bar_cursor + new_bars,
+                    }
+                )
+            )
+            bar_cursor += new_bars
+        sorted_regs = repacked_regs
+
+        # Clamp extra_head_beats if the first region's meter shrunk
+        max_extra_neg = 2 * max(1, int(sorted_regs[0].time_signature_num))
+        if (project.config.trim.extra_head_beats or 0) > max_extra_neg:
+            project.config.trim = project.config.trim.model_copy(
+                update={"extra_head_beats": max_extra_neg}
+            )
 
     lead_in_plan = _plan_project_lead_in(
         click_settings=project.config.click,

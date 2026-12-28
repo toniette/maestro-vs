@@ -1,4 +1,4 @@
-import type { TempoRegion } from "../types";
+import type { CueEvent, TempoRegion } from "../types";
 
 export interface SnappedBarBeat {
   event_bar: number;
@@ -172,4 +172,116 @@ export function regionsTimingEqual(a: TempoRegion[], b: TempoRegion[]): boolean 
     }
   }
   return true;
+}
+
+/**
+ * Change a region's time signature while preserving its total beat count (and re-packing
+ * subsequent regions' start_bar/end_bar contiguously) so switching e.g. 4/4 -> 3/4 never
+ * speeds up or slows down the audio by 33%.
+ */
+export function changeRegionMeterPreservingBeats(
+  regions: TempoRegion[],
+  regionId: string,
+  newNum: number,
+  newDen: number
+): TempoRegion[] {
+  const safeNum = Math.max(1, Math.round(newNum));
+  const safeDen = Math.max(1, Math.round(newDen));
+  let cursor = 1;
+  return regions.map((r) => {
+    if (r.id === regionId) {
+      const oldBars = Math.max(1, r.end_bar - r.start_bar);
+      const oldBeats = oldBars * Math.max(1, r.time_signature_num);
+      const newBars = Math.max(1, Math.round(oldBeats / safeNum));
+      const updated: TempoRegion = {
+        ...r,
+        start_bar: cursor,
+        end_bar: cursor + newBars,
+        time_signature_num: safeNum,
+        time_signature_den: safeDen,
+      };
+      cursor += newBars;
+      return updated;
+    }
+    const bars = Math.max(1, r.end_bar - r.start_bar);
+    const shifted: TempoRegion = {
+      ...r,
+      start_bar: cursor,
+      end_bar: cursor + bars,
+    };
+    cursor += bars;
+    return shifted;
+  });
+}
+
+/**
+ * Exact frontend mirror of backend pipeline.py:_active_view_for_project.
+ * Projects unshifted project regions & cues into the active trimmed playback window,
+ * clamping region end_time_quant cleanly to totalDurationSec when tail is trimmed.
+ */
+export function projectActiveViewForTrim(
+  regions: TempoRegion[],
+  cues: CueEvent[],
+  trimmedLeadingBars: number,
+  leadInSec: number,
+  totalDurationSec: number
+): { regions: TempoRegion[]; cues: CueEvent[]; activeBarQuantStartSec: number } {
+  if (!regions.length) {
+    return { regions, cues, activeBarQuantStartSec: 0 };
+  }
+  const safeLead = Math.max(0, leadInSec);
+  const safeTotal = Math.max(safeLead + 0.05, totalDurationSec);
+  const trimBars = Math.max(0, Math.round(trimmedLeadingBars || 0));
+
+  if (trimBars <= 0) {
+    const clampedRegs = regions.map((r) => ({
+      ...r,
+      end_time_quant: Number(Math.min(safeTotal, Math.max(r.start_time_quant + 0.01, r.end_time_quant)).toFixed(4)),
+    }));
+    const clampedCues = cues.filter((c) => c.time_quant < safeTotal - 0.01);
+    return { regions: clampedRegs, cues: clampedCues, activeBarQuantStartSec: 0 };
+  }
+
+  const firstActiveBar = 1 + trimBars;
+  const activeBarQuantStartSec = Math.max(
+    0,
+    barBeatToQuantTime(firstActiveBar, 1, regions) - safeLead
+  );
+
+  const activeRegs: TempoRegion[] = [];
+  for (const r of regions) {
+    if (r.end_bar <= firstActiveBar) continue;
+    const newStartBar = Math.max(1, r.start_bar - trimBars);
+    const newEndBar = Math.max(newStartBar + 1, r.end_bar - trimBars);
+    const newStartT = Number(Math.max(safeLead, r.start_time_quant - activeBarQuantStartSec).toFixed(4));
+    const newEndT = Number(
+      Math.min(safeTotal, Math.max(newStartT + 0.01, r.end_time_quant - activeBarQuantStartSec)).toFixed(4)
+    );
+    activeRegs.push({
+      ...r,
+      start_bar: newStartBar,
+      end_bar: newEndBar,
+      start_time_quant: newStartT,
+      end_time_quant: newEndT,
+    });
+  }
+
+  const activeCues: CueEvent[] = [];
+  for (const c of cues) {
+    if (c.event_bar < firstActiveBar) continue;
+    const tq = Number(Math.max(safeLead, c.time_quant - activeBarQuantStartSec).toFixed(4));
+    if (tq >= safeTotal - 0.01) continue;
+    activeCues.push({
+      ...c,
+      event_bar: c.event_bar - trimBars,
+      time_quant: tq,
+      speak_time_quant: Number(Math.max(0, c.speak_time_quant - activeBarQuantStartSec).toFixed(4)),
+    });
+  }
+
+  return {
+    regions: activeRegs.length > 0 ? activeRegs : regions,
+    cues: activeCues,
+    activeBarQuantStartSec,
+  };
 }

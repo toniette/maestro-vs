@@ -2,6 +2,7 @@ import React from "react";
 import { GitMerge, RefreshCw, Scissors } from "lucide-react";
 import type { ProcessingTelemetry, TempoRegion } from "../types";
 import { getQuantizationLabel } from "../uiLabels";
+import { changeRegionMeterPreservingBeats } from "../utils/timelineGrid";
 import { NumericInput } from "./NumericInput";
 
 interface RegionInspectorProps {
@@ -172,7 +173,7 @@ export const RegionInspector: React.FC<RegionInspectorProps> = ({
                 value={`${selected.time_signature_num}/${selected.time_signature_den}`}
                 onChange={(e) => {
                   const [num, den] = e.target.value.split("/").map(Number);
-                  updateSelected({ time_signature_num: num, time_signature_den: den });
+                  onChangeRegions(changeRegionMeterPreservingBeats(regions, selected.id, num, den));
                 }}
               >
                 <option value="4/4">4/4</option>

@@ -22,8 +22,12 @@ import {
 import {
   buildFallbackAnchors,
   origSampleToQuantSec,
-  quantSecToOrigSample,
 } from "../utils/trimCoords";
+import {
+  computeTrimRunwayGeometry,
+  resolveEndDragUpdate,
+  resolveStartDragUpdate,
+} from "../utils/trimHandleMath";
 
 interface TimelineWorkspaceProps {
   mode: AppMode;
@@ -216,23 +220,16 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
     if (project.source_num_samples && project.source_num_samples > 0) return project.source_num_samples;
     return Math.max(sr, Math.round(project.total_duration_sec * sr));
   }, [project.source_num_samples, project.total_duration_sec, sr]);
-  const minSpanSamples = Math.min(Math.max(1, sourceSamples - 1), sr);
   const firstReg = project.regions[0];
   const nBeats = Math.max(1, firstReg?.time_signature_num ?? 4);
   const firstBeatDur = firstReg ? 60 / Math.max(30, firstReg.target_bpm) : 0.5;
-  const maxExtraNegBeats = 2 * nBeats;
   const firstBeatSec = project.beat_times_orig?.[0] ?? 0;
-  const firstBeatSample = Math.max(0, Math.min(sourceSamples - 1, Math.round(firstBeatSec * sr)));
 
   const committedExtraBeats =
     project.extra_head_beats ??
     (project.config.trim?.enabled && project.config.trim?.mode === "manual"
       ? (project.config.trim?.extra_head_beats ?? 0)
       : 0);
-  const draftExtraBeats =
-    trimSettings?.enabled && trimSettings?.mode === "manual"
-      ? Math.max(0, Math.min(maxExtraNegBeats, trimSettings.extra_head_beats ?? 0))
-      : 0;
 
   const anchors = useMemo(() => {
     if (project.orig_to_quant_anchors && project.orig_to_quant_anchors.length >= 2) {
@@ -254,15 +251,76 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
     firstBeatSec,
   ]);
 
-  const activeWidth = Math.max(920, Math.ceil(project.total_duration_sec * zoomPps) + 40);
+  const trimmedLeadingBars = project.trimmed_leading_bars ?? 0;
   const headOverhangSec = !isShow ? Math.max(0, project.head_overhang_sec ?? 0) : 0;
   const tailOverhangSec = !isShow ? Math.max(0, project.tail_overhang_sec ?? 0) : 0;
-  const headOverhangPx = Math.round(headOverhangSec * zoomPps);
-  const remainingNegBeats = Math.max(0, maxExtraNegBeats - committedExtraBeats);
-  const negRunwayPx = !isShow ? Math.round(remainingNegBeats * firstBeatDur * zoomPps) : 0;
-  const leftRunwayPx = Math.max(headOverhangPx, negRunwayPx);
-  const tailOverhangPx = Math.round(tailOverhangSec * zoomPps);
-  const totalWidth = leftRunwayPx + activeWidth + tailOverhangPx;
+  const autoStartSample = project.trim_analysis?.auto_start_sample ?? 0;
+  const autoEndSample = project.trim_analysis?.auto_end_sample ?? sourceSamples;
+
+  const trimGeom = useMemo(
+    () =>
+      computeTrimRunwayGeometry({
+        isShow,
+        zoomPps,
+        sr,
+        sourceSamples,
+        totalDurationSec: project.total_duration_sec,
+        countInDurationSec: project.count_in_duration_sec,
+        firstBeatSec,
+        firstBeatDur,
+        timeSignatureNum: nBeats,
+        committedExtraBeats,
+        headOverhangSec,
+        tailOverhangSec,
+        trimmedLeadingBars,
+        committedTrim: project.config.trim,
+        autoStartSample,
+        autoEndSample,
+        draftTrim: trimSettings,
+        anchors,
+      }),
+    [
+      isShow,
+      zoomPps,
+      sr,
+      sourceSamples,
+      project.total_duration_sec,
+      project.count_in_duration_sec,
+      firstBeatSec,
+      firstBeatDur,
+      nBeats,
+      committedExtraBeats,
+      headOverhangSec,
+      tailOverhangSec,
+      trimmedLeadingBars,
+      project.config.trim,
+      autoStartSample,
+      autoEndSample,
+      trimSettings,
+      anchors,
+    ]
+  );
+
+  const {
+    maxExtraNegBeats,
+    remainingNegBeats,
+    negRunwayPx,
+    headOverhangPx,
+    leftRunwayPx,
+    activeWidth,
+    sourceEndCanvasX,
+    totalWidth,
+    committedStartSample,
+    draftExtraBeats,
+    effTrimStartSample,
+    effTrimEndSample,
+    draftStartCanvasX,
+    draftEndCanvasX,
+    isCuttingMusic,
+    isRecoveringHead,
+    isAddingNegBeats,
+    isRemovingNegBeats,
+  } = trimGeom;
   const px = (sec: number) => sec * zoomPps;
 
   // Auto-scroll to active start when opening a song or applying new head overhang/margin
@@ -277,59 +335,11 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
   }, [project.project_id, headOverhangSec, committedExtraBeats, leftRunwayPx, isShow]);
 
   const canDragTrim = !isShow && !regionsDirty && Boolean(trimSettings && onChangeTrim);
-  const effTrimStartSample = useMemo(() => {
-    if (!trimSettings || !trimSettings.enabled) return 0;
-    if (draftExtraBeats > 0) return 0;
-    if (trimSettings.mode === "auto") {
-      const autoS = project.trim_analysis?.auto_start_sample ?? trimSettings.start_sample;
-      return Math.min(firstBeatSample, autoS);
-    }
-    return Math.max(0, Math.min(sourceSamples - minSpanSamples, trimSettings.start_sample));
-  }, [trimSettings, draftExtraBeats, project.trim_analysis, firstBeatSample, sourceSamples, minSpanSamples]);
-
-  const effTrimEndSample = useMemo(() => {
-    if (!trimSettings || !trimSettings.enabled) return sourceSamples;
-    if (trimSettings.mode === "auto") {
-      return project.trim_analysis?.auto_end_sample ?? sourceSamples;
-    }
-    return Math.min(sourceSamples, Math.max(effTrimStartSample + minSpanSamples, trimSettings.end_sample ?? sourceSamples));
-  }, [trimSettings, project.trim_analysis, sourceSamples, effTrimStartSample, minSpanSamples]);
-
-  const draftStartQuantSec = origSampleToQuantSec(effTrimStartSample, anchors);
-  const draftEndQuantSec = origSampleToQuantSec(effTrimEndSample, anchors);
   const committedLeadInBeats =
     project.lead_in_beats && project.lead_in_beats > 0
       ? project.lead_in_beats
       : Math.max(0, Math.round(project.count_in_duration_sec / Math.max(1e-4, firstBeatDur)));
   const draftTotalLeadInBeats = committedLeadInBeats - committedExtraBeats + draftExtraBeats;
-
-  const isCuttingMusic = effTrimStartSample > firstBeatSample + Math.round(0.02 * sr) && draftExtraBeats === 0;
-  const draftStartCanvasX = useMemo(() => {
-    if (draftExtraBeats > committedExtraBeats) {
-      const addPx = (draftExtraBeats - committedExtraBeats) * firstBeatDur * zoomPps;
-      return Math.max(0, leftRunwayPx - addPx);
-    }
-    if (draftExtraBeats < committedExtraBeats) {
-      const remPx = (committedExtraBeats - draftExtraBeats) * firstBeatDur * zoomPps;
-      return Math.min(totalWidth, leftRunwayPx + remPx);
-    }
-    if (isCuttingMusic) {
-      return Math.max(leftRunwayPx, Math.min(totalWidth, leftRunwayPx + Math.max(project.count_in_duration_sec, draftStartQuantSec) * zoomPps));
-    }
-    // Untrimmed or sub-Bar-1 source start: anchor INÍCIO cleanly at t = 0 (never darken -1 Cont.)
-    return leftRunwayPx;
-  }, [
-    draftExtraBeats,
-    committedExtraBeats,
-    firstBeatDur,
-    zoomPps,
-    leftRunwayPx,
-    totalWidth,
-    isCuttingMusic,
-    project.count_in_duration_sec,
-    draftStartQuantSec,
-  ]);
-  const draftEndCanvasX = Math.max(draftStartCanvasX + 6, Math.min(totalWidth, leftRunwayPx + draftEndQuantSec * zoomPps));
 
   const formatSecShort = (sec: number) => {
     const neg = sec < -0.005;
@@ -347,8 +357,11 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
       const capTag = draftExtraBeats >= maxExtraNegBeats ? " · Limite máx." : "";
       return `Início: ${formatNegativeBarBeat(bar, beat)} (${deltaSec.toFixed(2).replace(".", ",")}s · +${draftExtraBeats}t)${capTag}`;
     }
+    if (isRecoveringHead) {
+      return `Recuperar intro: ${formatSecShort(effTrimStartSample / sr)}`;
+    }
     return `Início: ${formatSecShort(effTrimStartSample / sr)}`;
-  }, [draftExtraBeats, draftTotalLeadInBeats, nBeats, firstBeatDur, maxExtraNegBeats, effTrimStartSample, sr]);
+  }, [draftExtraBeats, draftTotalLeadInBeats, nBeats, firstBeatDur, maxExtraNegBeats, isRecoveringHead, effTrimStartSample, sr]);
 
   const handleTrimHandleDown = (e: React.PointerEvent<HTMLDivElement>, side: "start" | "end") => {
     if (!canDragTrim || !trimSettings || e.button !== 0) return;
@@ -365,60 +378,35 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
     const sc = scrollRef.current;
     const rect = sc.getBoundingClientRect();
 
-    // Smooth edge auto-scroll when dragging INÍCIO near the left edge of the timeline viewport
-    if (trimDrag.side === "start" && e.clientX < rect.left + 32 && sc.scrollLeft > 0) {
+    // Smooth left & right edge auto-scroll during trim drags
+    if (e.clientX < rect.left + 32 && sc.scrollLeft > 0) {
       sc.scrollLeft = Math.max(0, sc.scrollLeft - 18);
+    } else if (e.clientX > rect.right - 32 && sc.scrollLeft < sc.scrollWidth - sc.clientWidth) {
+      sc.scrollLeft = Math.min(sc.scrollWidth - sc.clientWidth, sc.scrollLeft + 18);
     }
 
     const canvasX = e.clientX - rect.left + sc.scrollLeft;
-    const secFromActiveZero = (canvasX - leftRunwayPx) / zoomPps;
-
     if (trimDrag.side === "start") {
-      const baseExtraSec = committedExtraBeats * firstBeatDur;
-      const musicZeroRelSec = Math.max(baseExtraSec, project.count_in_duration_sec);
-      if (secFromActiveZero < baseExtraSec - 0.15 * firstBeatDur) {
-        const rawBeats = (baseExtraSec - secFromActiveZero) / Math.max(1e-4, firstBeatDur);
-        const nextExtra = Math.max(0, Math.min(maxExtraNegBeats, Math.round(rawBeats)));
-        onChangeTrim({
-          ...trimSettings,
-          enabled: true,
-          mode: "manual",
-          start_sample: 0,
-          extra_head_beats: nextExtra,
-          end_sample: effTrimEndSample,
-        });
-      } else if (secFromActiveZero <= musicZeroRelSec + 0.05) {
-        onChangeTrim({
-          ...trimSettings,
-          enabled: true,
-          mode: "manual",
-          start_sample: 0,
-          extra_head_beats: 0,
-          end_sample: effTrimEndSample,
-        });
-      } else {
-        const nextSample = quantSecToOrigSample(secFromActiveZero, anchors);
-        const clampedStart = Math.max(0, Math.min(effTrimEndSample - minSpanSamples, nextSample));
-        onChangeTrim({
-          ...trimSettings,
-          enabled: true,
-          mode: "manual",
-          start_sample: clampedStart,
-          extra_head_beats: 0,
-          end_sample: effTrimEndSample,
-        });
-      }
+      onChangeTrim(
+        resolveStartDragUpdate(canvasX, trimGeom, {
+          zoomPps,
+          firstBeatDur,
+          committedExtraBeats,
+          countInDurationSec: project.count_in_duration_sec,
+          trimmedLeadingBars,
+          anchors,
+          trimSettings,
+        })
+      );
     } else {
-      const nextSample = quantSecToOrigSample(secFromActiveZero, anchors);
-      const clampedEnd = Math.min(sourceSamples, Math.max(effTrimStartSample + minSpanSamples, nextSample));
-      onChangeTrim({
-        ...trimSettings,
-        enabled: true,
-        mode: "manual",
-        start_sample: effTrimStartSample,
-        extra_head_beats: draftExtraBeats,
-        end_sample: clampedEnd,
-      });
+      onChangeTrim(
+        resolveEndDragUpdate(canvasX, trimGeom, {
+          zoomPps,
+          sourceSamples,
+          anchors,
+          trimSettings,
+        })
+      );
     }
   };
 
@@ -492,6 +480,12 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
     e.stopPropagation();
     const sc = scrollRef.current;
     const rect = sc.getBoundingClientRect();
+    // Smooth left & right edge auto-scroll during Click-end drag
+    if (e.clientX < rect.left + 32 && sc.scrollLeft > 0) {
+      sc.scrollLeft = Math.max(0, sc.scrollLeft - 18);
+    } else if (e.clientX > rect.right - 32 && sc.scrollLeft < sc.scrollWidth - sc.clientWidth) {
+      sc.scrollLeft = Math.min(sc.scrollWidth - sc.clientWidth, sc.scrollLeft + 18);
+    }
     const secFromActiveZero = (e.clientX - rect.left + sc.scrollLeft - leftRunwayPx) / zoomPps;
     const snapped = quantTimeToSnappedBarBeat(secFromActiveZero, project.regions, project.total_duration_sec, 0);
     setClickStopDrag((prev) =>
@@ -784,10 +778,10 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
   }, [firstReg, committedLeadInBeats, firstBeatDur, project.count_in_duration_sec, project.config.regencia.include_count_in, nBeats, announceBars, project.count_in_start_sec]);
 
   const runwayBeatXs = useMemo(() => {
-    if (isShow || leftRunwayPx <= 2 || firstBeatDur <= 0) return [] as Array<{ x: number; label: string; isDownbeat: boolean }>;
+    if (isShow || negRunwayPx <= 2 || firstBeatDur <= 0) return [] as Array<{ x: number; label: string; isDownbeat: boolean }>;
     const out: Array<{ x: number; label: string; isDownbeat: boolean }> = [];
     for (let add = 1; add <= remainingNegBeats; add++) {
-      const x = leftRunwayPx - add * firstBeatDur * zoomPps;
+      const x = negRunwayPx - add * firstBeatDur * zoomPps;
       if (x < -1) break;
       const totalBefore = committedLeadInBeats + add;
       const { bar, beat } = beatsBeforeBar1ToBarBeat(totalBefore, nBeats);
@@ -798,7 +792,7 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
       });
     }
     return out;
-  }, [isShow, leftRunwayPx, firstBeatDur, remainingNegBeats, zoomPps, committedLeadInBeats, nBeats]);
+  }, [isShow, negRunwayPx, firstBeatDur, remainingNegBeats, zoomPps, committedLeadInBeats, nBeats]);
   const committedClickStopSec =
     project.click_stop_sample != null && project.sample_rate > 0
       ? project.click_stop_sample / project.sample_rate
@@ -1127,7 +1121,18 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
               />
             )}
             {/* Subtle highlight for newly drafted extra negative margin beats */}
-            {draftExtraBeats > committedExtraBeats && draftStartCanvasX < leftRunwayPx && (
+            {isAddingNegBeats && draftStartCanvasX < negRunwayPx && (
+              <div
+                className="trim-neg-preview"
+                style={{
+                  left: draftStartCanvasX,
+                  width: Math.max(0, negRunwayPx - draftStartCanvasX),
+                  height: totalCanvasHeight,
+                }}
+              />
+            )}
+            {/* Highlight for recovering previously trimmed intro overhang */}
+            {isRecoveringHead && headOverhangPx > 0 && effTrimStartSample < committedStartSample && (
               <div
                 className="trim-neg-preview"
                 style={{
@@ -1138,7 +1143,7 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
               />
             )}
             {/* Subtle dimmed zone when removing committed extra negative beats */}
-            {draftExtraBeats < committedExtraBeats && draftStartCanvasX > leftRunwayPx && (
+            {isRemovingNegBeats && draftStartCanvasX > leftRunwayPx && (
               <div
                 className="trim-curtain head"
                 style={{
@@ -1159,12 +1164,12 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
                 }}
               />
             )}
-            {/* Latent negative beat ticks in the left drag runway */}
+            {/* Latent negative beat ticks in the dedicated negative margin runway [0..negRunwayPx] */}
             {runwayBeatXs.length > 0 && (
               <svg
                 className="timeline-grid-svg"
                 style={{ position: "absolute", left: 0, top: 0, pointerEvents: "none" }}
-                width={leftRunwayPx}
+                width={negRunwayPx}
                 height={totalCanvasHeight}
               >
                 {runwayBeatXs.map((rb, idx) => (
@@ -1200,10 +1205,11 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
                 </span>
               ) : null
             )}
-            {draftEndCanvasX < totalWidth - 1 && (
+            {/* Tail trim curtain strictly inside [draftEndCanvasX .. sourceEndCanvasX] (never false curtain on short songs) */}
+            {draftEndCanvasX < sourceEndCanvasX - 1 && (
               <div
                 className="trim-curtain tail"
-                style={{ left: draftEndCanvasX, width: Math.max(0, totalWidth - draftEndCanvasX), height: totalCanvasHeight }}
+                style={{ left: draftEndCanvasX, width: Math.max(0, sourceEndCanvasX - draftEndCanvasX), height: totalCanvasHeight }}
               />
             )}
 

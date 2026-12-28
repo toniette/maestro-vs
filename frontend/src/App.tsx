@@ -29,7 +29,13 @@ import {
   composeRegenciaPeaks,
   COUNT_WORDS_PT,
 } from "./audio/regenciaScheduler";
-import { beatsBeforeBar1ToBarBeat, computeCueTimes, regionsTimingEqual } from "./utils/timelineGrid";
+import {
+  beatsBeforeBar1ToBarBeat,
+  computeCueTimes,
+  projectActiveViewForTrim,
+  regionsTimingEqual,
+} from "./utils/timelineGrid";
+import { resolveCommittedStartSample } from "./utils/trimHandleMath";
 import { buildFallbackAnchors, origSampleToQuantSec } from "./utils/trimCoords";
 import { BootScreen, EmptyWaitingWorkspace } from "./components/BootScreen";
 import { CueInspector, type CueEditMeta } from "./components/CueInspector";
@@ -1797,7 +1803,25 @@ export const App: React.FC = () => {
       if (!activeProject || isActiveProjectLocked || regionsTimingDirtyRef.current || !draftRegenciaRef.current) return;
       const beforeCues = draftCuesRef.current;
       const regSettings = draftRegenciaRef.current;
-      const nextCues = beforeCues.map((c) => (c.id === cueId ? { ...c, ...patch } : c));
+      const trimmedBars = Math.max(0, activeProject.trimmed_leading_bars ?? 0);
+      let unshiftedPatch = patch;
+      if (trimmedBars > 0) {
+        const origBar = patch.event_bar + trimmedBars;
+        const origCue = beforeCues.find((c) => c.id === cueId);
+        const times = computeCueTimes(
+          origBar,
+          patch.event_beat,
+          origCue?.lead_beats ?? 2,
+          draftRegionsRef.current
+        );
+        unshiftedPatch = {
+          event_bar: origBar,
+          event_beat: patch.event_beat,
+          time_quant: times.time_quant,
+          speak_time_quant: times.speak_time_quant,
+        };
+      }
+      const nextCues = beforeCues.map((c) => (c.id === cueId ? { ...c, ...unshiftedPatch } : c));
       studioHistoryRef.current.pushRegencia(
         "Mover aviso",
         { cues: beforeCues, regencia: regSettings },
@@ -2308,8 +2332,18 @@ export const App: React.FC = () => {
         ? (draftTrim.end_sample ?? srcSamples)
         : (activeProject.trim_analysis?.auto_end_sample ?? srcSamples)
       : srcSamples;
+    const firstBeatSec = activeProject.beat_times_orig?.[0] ?? 0;
+    const firstBeatSample = Math.max(0, Math.min(srcSamples - 1, Math.round(firstBeatSec * sr)));
+    const minSpanSamples = Math.min(Math.max(1, srcSamples - 1), sr);
+    const committedStartSample = resolveCommittedStartSample(
+      activeProject.config.trim,
+      activeProject.trim_analysis?.auto_start_sample ?? 0,
+      firstBeatSample,
+      srcSamples,
+      minSpanSamples
+    );
     const pStart =
-      startS <= 0 || (draftTrim.extra_head_beats ?? 0) > 0
+      startS <= committedStartSample + 100 || (draftTrim.extra_head_beats ?? 0) > 0
         ? 0
         : Math.max(0, origSampleToQuantSec(startS, anchors));
     const pEnd = Math.min(activeProject.total_duration_sec, origSampleToQuantSec(endS, anchors));
@@ -2477,9 +2511,16 @@ export const App: React.FC = () => {
         activeProject.count_in_start_sec !== undefined && activeProject.count_in_start_sec !== null && activeProject.count_in_start_sec >= 0 && activeProject.lead_in_beats
           ? activeProject.count_in_start_sec
           : Math.max(0, activeProject.count_in_duration_sec - nBeatsFirst * firstBeatDur);
+      const activeView = projectActiveViewForTrim(
+        activeProject.regions,
+        cuesList,
+        activeProject.trimmed_leading_bars ?? 0,
+        activeProject.count_in_duration_sec,
+        activeProject.total_duration_sec
+      );
       return buildRegenciaSchedule({
-        cues: cuesList,
-        regions: activeProject.regions,
+        cues: activeView.cues,
+        regions: activeView.regions,
         settings: draftRegencia,
         lead_in_bars: leadInBars,
         total_lead_in_beats: totalLeadInBeats,
@@ -2561,11 +2602,18 @@ export const App: React.FC = () => {
             tr.id === "regencia" ? { ...tr, peaks: displayRegPeaks } : tr
           )
         : activeProject.tracks;
+    const activeView = projectActiveViewForTrim(
+      draftRegions,
+      draftCues,
+      activeProject.trimmed_leading_bars ?? 0,
+      activeProject.count_in_duration_sec,
+      activeProject.total_duration_sec
+    );
     return {
       ...activeProject,
       tracks,
-      regions: draftRegions,
-      cues: draftCues,
+      regions: activeView.regions,
+      cues: activeView.cues,
     };
   }, [activeProject, draftRegions, draftCues, liveRegenciaPeaks]);
 

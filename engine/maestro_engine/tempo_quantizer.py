@@ -206,6 +206,17 @@ def _estimate_local_tempo_curve(
     global_idx = int(np.argmax(global_scores))
     global_bpm = float(bpm_grid[global_idx])
 
+    # Guard against half-time octave locks (e.g. 60 instead of 120 BPM, 75 instead of 150 BPM)
+    # when the double-time candidate is strongly supported across the onset/kick envelope.
+    if global_bpm < 88.0 and (global_bpm * 2.0) <= max_bpm:
+        dbl_mask = (bpm_grid >= global_bpm * 1.94) & (bpm_grid <= global_bpm * 2.06)
+        if np.any(dbl_mask):
+            dbl_indices = np.where(dbl_mask)[0]
+            best_dbl_idx = int(dbl_indices[np.argmax(global_scores[dbl_indices])])
+            if float(global_scores[best_dbl_idx]) >= 0.85 * float(global_scores[global_idx]):
+                global_idx = best_dbl_idx
+                global_bpm = float(bpm_grid[global_idx])
+
     duration_sec = len(oenv) / fps
     win_sec = 10.0
     step_sec = 2.0
@@ -560,6 +571,152 @@ def _detect_downbeat_offset(
     return int(np.argmax(scores))
 
 
+def detect_time_signature(
+    rhythm_sig: np.ndarray,
+    full_audio: np.ndarray,
+    sr: int,
+    beat_times: List[float],
+    global_bpm: float = 120.0,
+) -> Tuple[int, int]:
+    """
+    Detect dominant time signature (num, den) across active beats using beat-synchronous
+    onset strength, low-band kick energy (25-150 Hz), and harmonic/spectral novelty.
+    Supports 2/4, 3/4, 4/4, 5/4, and 6/8. Defaults conservatively to (4, 4).
+    """
+    if len(beat_times) < 12 or len(rhythm_sig) < sr * 2:
+        return 4, 4
+
+    hop = 512
+    oenv = librosa.onset.onset_strength(y=rhythm_sig, sr=sr, hop_length=hop)
+    S_mag = np.abs(librosa.stft(rhythm_sig, n_fft=2048, hop_length=hop))
+    freqs = librosa.fft_frequencies(sr=sr, n_fft=2048)
+    low_band = np.mean(S_mag[(freqs >= 25.0) & (freqs <= 150.0), :], axis=0)
+
+    # Full-mix spectral band energy (log-compressed) captures Bar-1 chord changes even when kick repeats evenly
+    harm_mono = to_mono(full_audio)
+    H_mag = np.abs(librosa.stft(harm_mono, n_fft=2048, hop_length=hop))
+    # 12 coarse log-spaced spectral bins from 60 Hz to 4 kHz for fast harmonic novelty
+    edges = np.geomspace(60.0, min(4000.0, sr * 0.45), 13)
+    spec_vec = np.zeros((12, H_mag.shape[1]), dtype=np.float32)
+    for b_i in range(12):
+        mask = (freqs >= edges[b_i]) & (freqs < edges[b_i + 1])
+        if np.any(mask):
+            spec_vec[b_i] = np.log1p(np.mean(H_mag[mask, :], axis=0) * 10.0)
+
+    n_beats = min(len(beat_times), 180)
+    beat_o = np.zeros(n_beats, dtype=np.float64)
+    beat_k = np.zeros(n_beats, dtype=np.float64)
+    beat_nov = np.zeros(n_beats, dtype=np.float64)
+    beat_spec = np.zeros((n_beats, 12), dtype=np.float64)
+
+    for i, bt in enumerate(beat_times[:n_beats]):
+        fr = int(round(bt * sr / hop))
+        lo = max(0, fr - 2)
+        hi = min(len(oenv), fr + 3)
+        if lo < hi:
+            beat_o[i] = float(np.max(oenv[lo:hi]))
+            beat_k[i] = float(np.max(low_band[lo:hi]))
+        # Average spectrum across the first ~180 ms of the beat for chord-change novelty
+        sh_lo = max(0, fr)
+        sh_hi = min(spec_vec.shape[1], fr + max(2, int(round(0.18 * sr / hop))))
+        if sh_lo < sh_hi:
+            beat_spec[i] = np.mean(spec_vec[:, sh_lo:sh_hi], axis=1)
+
+    for i in range(1, n_beats):
+        v0 = beat_spec[i - 1]
+        v1 = beat_spec[i]
+        n0 = float(np.linalg.norm(v0))
+        n1 = float(np.linalg.norm(v1))
+        if n0 > 1e-6 and n1 > 1e-6:
+            cos_sim = float(np.dot(v0, v1) / (n0 * n1))
+            beat_nov[i] = max(0.0, 1.0 - cos_sim)
+
+    def _norm01(arr: np.ndarray) -> np.ndarray:
+        p95 = float(np.percentile(arr, 95)) if len(arr) else 0.0
+        if p95 <= 1e-6:
+            return np.zeros_like(arr)
+        return np.clip(arr / p95, 0.0, 2.0)
+
+    # Focus on active beats above 10% energy floor
+    act_mask = beat_o > (float(np.percentile(beat_o, 90)) * 0.10)
+    if int(np.sum(act_mask)) < 12:
+        return 4, 4
+
+    accent = 0.38 * _norm01(beat_o) + 0.42 * _norm01(beat_k) + 0.20 * _norm01(beat_nov)
+    kick_n = _norm01(beat_k)
+
+    # Zero-mean normalized autocorrelation in the beat domain
+    acc_zm = accent - float(np.mean(accent[act_mask]))
+    acc_zm[~act_mask] = 0.0
+    acc_std = float(np.std(accent[act_mask])) + 1e-6
+    denom = float(np.sum(acc_zm * acc_zm)) + 1e-9
+
+    kick_zm = kick_n - float(np.mean(kick_n[act_mask]))
+    kick_zm[~act_mask] = 0.0
+    kick_denom = float(np.sum(kick_zm * kick_zm)) + 1e-9
+
+    ac: Dict[int, float] = {}
+    k_ac: Dict[int, float] = {}
+    contrast: Dict[int, float] = {}
+    score: Dict[int, float] = {}
+
+    for m in (2, 3, 4, 5, 6):
+        if n_beats <= m + 4:
+            ac[m] = 0.0
+            k_ac[m] = 0.0
+            contrast[m] = 0.0
+            score[m] = 0.0
+            continue
+        ac_raw = float(np.sum(acc_zm[:-m] * acc_zm[m:])) / max(1e-9, denom * ((n_beats - m) / float(n_beats)))
+        k_raw = float(np.sum(kick_zm[:-m] * kick_zm[m:])) / max(1e-9, kick_denom * ((n_beats - m) / float(n_beats)))
+        ac[m] = max(0.0, ac_raw)
+        k_ac[m] = max(0.0, k_raw)
+
+        # Best-phase downbeat contrast over active beats
+        best_c = 0.0
+        for phase in range(m):
+            p_mask = np.zeros(n_beats, dtype=bool)
+            p_mask[phase::m] = True
+            on_p = accent[p_mask & act_mask]
+            off_p = accent[(~p_mask) & act_mask]
+            if len(on_p) >= 2 and len(off_p) >= 2:
+                c_val = (float(np.mean(on_p)) - float(np.mean(off_p))) / acc_std
+                if c_val > best_c:
+                    best_c = c_val
+        contrast[m] = max(0.0, best_c)
+        score[m] = 0.50 * ac[m] + 0.15 * k_ac[m] + 0.35 * contrast[m]
+
+    # 3/4 vs 6/8 discrimination
+    if score[3] > score[4] * 1.06 and score[3] > score[2] * 1.05:
+        if ac[6] > ac[3] * 1.05 or (global_bpm >= 145.0 and ac[6] >= ac[3] * 0.96):
+            return 6, 8
+        return 3, 4
+
+    # Direct 6/8 compound meter (when 6-beat cycle clearly dominates 4/4, 3/4, and 2/4)
+    if (
+        ac[6] > max(ac[4], ac[2]) * 1.10
+        and score[6] > score[4] * 1.08
+        and ac[6] >= ac[3] * 1.03
+    ):
+        return 6, 8
+
+    # 5/4 asymmetric meter
+    if score[5] > max(score[4], score[3], score[2]) * 1.14 and ac[5] > 0.20:
+        return 5, 4
+
+    # 2/4 duple meter: kick repeats symmetrically every 2 beats AND harmonic/spectral novelty repeats every 2 beats
+    # (in 4/4, beat 3 is weaker/different from beat 1, so kick/novelty lag 4 strongly dominates lag 2)
+    if (
+        k_ac[2] > 0.65
+        and k_ac[2] >= k_ac[4] * 0.95
+        and score[2] >= score[4] * 0.97
+        and score[2] > score[3] * 1.15
+    ):
+        return 2, 4
+
+    return 4, 4
+
+
 def analyze_tempo_regions(
     stems: Dict[str, np.ndarray],
     full_audio: np.ndarray,
@@ -642,8 +799,15 @@ def analyze_tempo_regions(
         beats_orig, fitted_bpms = _track_beats_per_segment(rhythm_sig, sr, hop_length, coarse_segments)
         steady_single_bpm = fitted_bpms[0] if (len(coarse_segments) == 1 and len(fitted_bpms) == 1 and fitted_bpms[0] is not None) else None
 
-    # Align bar 1 downbeat near beginning of song
-    beats_per_bar = 4
+    # Detect time signature (2/4, 3/4, 4/4, 5/4, 6/8) before downbeat alignment and bar packing
+    ref_bpm_for_meter = float(coarse_segments[0][2]) if coarse_segments else float(global_bpm)
+    beats_per_bar, time_sig_den = detect_time_signature(
+        rhythm_sig=rhythm_sig,
+        full_audio=work_audio,
+        sr=sr,
+        beat_times=beats_orig,
+        global_bpm=ref_bpm_for_meter,
+    )
     offset = _detect_downbeat_offset(rhythm_sig, sr, beats_orig, beats_per_bar=beats_per_bar)
     if offset > 0 and len(beats_orig) > offset + beats_per_bar:
         # Only drop leading pickup beats if they occur very early (< 2.5s)
@@ -696,7 +860,7 @@ def analyze_tempo_regions(
                 original_bpm=round(float(np.median(bar_raw_bpms)), 1),
                 target_bpm=float(int(round(max(40.0, min(240.0, float(force_single_bpm)))))),
                 time_signature_num=beats_per_bar,
-                time_signature_den=4,
+                time_signature_den=time_sig_den,
                 start_time_orig=0.0,
                 end_time_orig=duration_orig,
                 color=REGION_PALETTE[0],
@@ -734,7 +898,7 @@ def analyze_tempo_regions(
                     original_bpm=orig_bpm_val,
                     target_bpm=quant_bpm,
                     time_signature_num=beats_per_bar,
-                    time_signature_den=4,
+                    time_signature_den=time_sig_den,
                     start_time_orig=round(t0_orig, 4),
                     end_time_orig=round(t1_orig, 4),
                     color=REGION_PALETTE[idx % len(REGION_PALETTE)],
