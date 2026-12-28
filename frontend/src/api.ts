@@ -184,15 +184,46 @@ export async function updateRegions(
 export async function updateCues(
   projectId: string,
   cues: CueEvent[],
-  regencia?: RegenciaSettings
+  regencia?: RegenciaSettings,
+  deferWav = false
 ): Promise<ProjectMap> {
   return handleJson<ProjectMap>(
     await fetch(apiUrl(`/api/projects/${projectId}/cues`), {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ cues, regencia }),
+      body: JSON.stringify({ cues, regencia, defer_wav: deferWav }),
     })
   );
+}
+
+export interface VoiceClipMeta {
+  key: string;
+  phrase_key: string;
+  text: string;
+  rate: string;
+  duration_sec: number;
+  engine_used: string;
+  mini_peaks: number[];
+}
+
+export async function fetchVoiceClipManifest(
+  voice: string,
+  speechRate: string,
+  sampleRate: number,
+  items: Array<{ text: string; rate?: string }>
+): Promise<VoiceClipMeta[]> {
+  const data = await handleJson<{ clips: VoiceClipMeta[] }>(
+    await fetch(apiUrl("/api/voice/clips/manifest"), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ voice, speech_rate: speechRate, sample_rate: sampleRate, items }),
+    })
+  );
+  return data.clips ?? [];
+}
+
+export function voiceClipUrl(clipKey: string): string {
+  return apiUrl(`/api/voice/clip/${clipKey}`);
 }
 
 export async function resetProjectCues(

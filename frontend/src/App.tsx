@@ -7,6 +7,7 @@ import {
   fetchHealth,
   fetchProject,
   fetchProjects,
+  fetchVoiceClipManifest,
   initApiBase,
   previewVoiceCue,
   reseparateProject,
@@ -15,8 +16,15 @@ import {
   updateRegions,
   updateTrim,
   uploadSongProject,
+  voiceClipUrl,
+  type VoiceClipMeta,
 } from "./api";
 import { MultitrackAudioEngine } from "./audio/MultitrackAudioEngine";
+import {
+  buildRegenciaSchedule,
+  composeRegenciaPeaks,
+  COUNT_WORDS_PT,
+} from "./audio/regenciaScheduler";
 import { regionsTimingEqual } from "./utils/timelineGrid";
 import { BootScreen, EmptyWaitingWorkspace } from "./components/BootScreen";
 import { CueInspector, type CueEditMeta } from "./components/CueInspector";
@@ -183,6 +191,18 @@ export const App: React.FC = () => {
   const regionsDirtyRef = useRef(false);
   const draftCuesRef = useRef<CueEvent[]>([]);
   const draftRegenciaRef = useRef<RegenciaSettings | null>(null);
+  const regenciaClipMetaRef = useRef<Map<string, VoiceClipMeta>>(new Map());
+  const regenciaSparseReadyRef = useRef(false);
+  const [clipMetaVersion, setClipMetaVersion] = useState(0);
+  const [regenciaSparseReady, setRegenciaSparseReady] = useState(false);
+  const [dragCuePreview, setDragCuePreview] = useState<{
+    cueId: string;
+    event_bar: number;
+    event_beat: number;
+    time_quant: number;
+    speak_time_quant: number;
+  } | null>(null);
+  regenciaSparseReadyRef.current = regenciaSparseReady;
   const draftClickRef = useRef<ClickSettings | null>(null);
   const clickDirtyRef = useRef(false);
   const draftTrimRef = useRef<TrimSettings>(DEFAULT_TRIM_OFF);
@@ -378,6 +398,7 @@ export const App: React.FC = () => {
     getCommittedProject: (projectId) =>
       projectCacheRef.current.get(projectId) ??
       (activeProjectRef.current?.project_id === projectId ? activeProjectRef.current : null),
+    shouldDeferWav: () => regenciaSparseReadyRef.current,
     onProjectMetadataReceived: (updated) => {
       const nextVer = bumpProjectVersion(updated.project_id);
       void nextVer;
@@ -388,6 +409,9 @@ export const App: React.FC = () => {
       setActiveProject(updated);
       setDraftCues(updated.cues);
       setDraftRegencia(updated.config.regencia);
+      if (kind === "update" && regenciaSparseReadyRef.current) {
+        return;
+      }
       const versionKey = getVersionKey(updated.project_id);
       await engineRef.current?.hotSwapTrack(updated.project_id, "regencia", Date.now(), versionKey);
       if (kind === "reset") {
@@ -1579,7 +1603,12 @@ export const App: React.FC = () => {
         { cues: nextCues, regencia: regSettings }
       );
       setDraftCues(nextCues);
-      regenciaAutoSaveRef.current.scheduleSave(activeProject.project_id, nextCues, regSettings, 0);
+      regenciaAutoSaveRef.current.scheduleSave(
+        activeProject.project_id,
+        nextCues,
+        regSettings,
+        regenciaSparseReadyRef.current ? 250 : 0
+      );
     },
     [activeProject, isActiveProjectLocked]
   );
@@ -1742,11 +1771,30 @@ export const App: React.FC = () => {
     await launchReseparationNow(activeProject.project_id, resepEngine);
   };
 
+  const flushRegenciaOrAbort = useCallback(
+    async (actionLabel: string): Promise<boolean> => {
+      let ok = await regenciaAutoSaveRef.current.flush();
+      if (!ok) {
+        regenciaAutoSaveRef.current.retry();
+        ok = await regenciaAutoSaveRef.current.flush();
+      }
+      if (!ok) {
+        showToast(
+          `Não foi possível salvar a regência antes de ${actionLabel}. Tente novamente.`,
+          true
+        );
+        return false;
+      }
+      return true;
+    },
+    [showToast]
+  );
+
   const handleApplyQuantization = async () => {
     if (!activeProject || isActiveProjectLocked) return;
     setIsSavingRegions(true);
     try {
-      await regenciaAutoSaveRef.current.flush();
+      if (!(await flushRegenciaOrAbort("alinhar as faixas"))) return;
       const updated = await updateRegions(
         activeProject.project_id,
         draftRegions,
@@ -1768,7 +1816,7 @@ export const App: React.FC = () => {
     if (!activeProject || !draftClick || isActiveProjectLocked) return;
     setIsSavingClick(true);
     try {
-      await regenciaAutoSaveRef.current.flush();
+      if (!(await flushRegenciaOrAbort("atualizar o Click"))) return;
       const prevDur = activeProject.total_duration_sec;
       const prevLead = activeProject.count_in_duration_sec;
       const updated = await updateClick(activeProject.project_id, draftClick);
@@ -1805,7 +1853,7 @@ export const App: React.FC = () => {
     if (!activeProject || isActiveProjectLocked) return;
     setIsSavingTrim(true);
     try {
-      await regenciaAutoSaveRef.current.flush();
+      if (!(await flushRegenciaOrAbort("aplicar o corte"))) return;
       if (clickDirty && draftClick) {
         await updateClick(activeProject.project_id, draftClick);
       }
@@ -1835,7 +1883,7 @@ export const App: React.FC = () => {
     if (!activeProject || isActiveProjectLocked) return;
     setIsExporting(true);
     try {
-      await regenciaAutoSaveRef.current.flush();
+      if (!(await flushRegenciaOrAbort("exportar os arquivos"))) return;
       const res = await exportMultitrack(activeProject.project_id, req);
       setLastExport(res);
       showToast(`Exportação concluída (${res.files.length} arquivos prontos)!`);
@@ -1846,14 +1894,213 @@ export const App: React.FC = () => {
     }
   };
 
+  // Load sparse phrase clips for instantaneous Regência updates (falls back silently if endpoint unavailable)
+  useEffect(() => {
+    const engine = audioEngine;
+    if (!activeProject || !draftRegencia || !engine) {
+      setRegenciaSparseReady(false);
+      return;
+    }
+    const sr = activeProject.sample_rate || 44100;
+    const voice = draftRegencia.voice;
+    const rate = draftRegencia.speech_rate || "+10%";
+    const needed: Array<{ text: string; rate: string }> = [];
+    const seen = new Set<string>();
+    const addNeed = (txt: string, r: string) => {
+      const clean = txt.trim();
+      if (!clean) return;
+      const k = `${voice}|${sr}|${r}|${clean.toLowerCase()}`;
+      if (seen.has(k)) return;
+      seen.add(k);
+      needed.push({ text: clean, rate: r });
+    };
+
+    if (draftRegencia.announce_track_name && (draftRegencia.track_name_text || "").trim()) {
+      addNeed(draftRegencia.track_name_text || "", rate);
+    }
+    const leadInBars = activeProject.lead_in_bars ?? activeProject.count_in_bars;
+    if (draftRegencia.include_count_in && leadInBars >= 1 && activeProject.regions.length > 0) {
+      const nBeats = activeProject.regions[0].time_signature_num;
+      for (const word of COUNT_WORDS_PT.slice(0, nBeats)) {
+        addNeed(word, "+18%");
+      }
+    }
+    for (const c of draftCues) {
+      if (c.enabled && c.text.trim()) {
+        addNeed(c.text, rate);
+      }
+    }
+
+    const missing = needed.filter((item) => {
+      const fullKey = `${voice}|${sr}|${item.rate}|${item.text.toLowerCase()}`;
+      const meta = regenciaClipMetaRef.current.get(fullKey);
+      return !meta || !engine.hasRegenciaClipBuffer(meta.phrase_key);
+    });
+
+    if (missing.length === 0) {
+      setRegenciaSparseReady(true);
+      return;
+    }
+
+    let cancelled = false;
+    (async () => {
+      try {
+        const metas = await fetchVoiceClipManifest(voice, rate, sr, missing);
+        if (cancelled) return;
+        for (const meta of metas) {
+          const fullKey = `${voice}|${sr}|${meta.rate}|${meta.text.toLowerCase()}`;
+          regenciaClipMetaRef.current.set(fullKey, meta);
+          if (!engine.hasRegenciaClipBuffer(meta.phrase_key)) {
+            const res = await fetch(voiceClipUrl(meta.key));
+            if (!res.ok || cancelled) {
+              if (!cancelled) setRegenciaSparseReady(false);
+              return;
+            }
+            const wavBytes = await res.arrayBuffer();
+            if (cancelled) return;
+            const buf = await engine.decodeAudioBytes(wavBytes);
+            if (cancelled) return;
+            engine.setRegenciaClipBuffer(meta.phrase_key, buf);
+          }
+        }
+        if (!cancelled) {
+          setClipMetaVersion((v) => v + 1);
+          setRegenciaSparseReady(true);
+        }
+      } catch {
+        if (!cancelled) {
+          // Graceful fallback to monolithic hotSwapTrack (e.g. older backend still running)
+          setRegenciaSparseReady(false);
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    audioEngine,
+    activeProject?.project_id,
+    activeProject?.sample_rate,
+    activeProject?.lead_in_bars,
+    activeProject?.count_in_bars,
+    draftRegencia?.voice,
+    draftRegencia?.speech_rate,
+    draftRegencia?.include_count_in,
+    draftRegencia?.announce_track_name,
+    draftRegencia?.track_name_text,
+    draftCues,
+  ]);
+
+  const clipLookupMaps = useMemo(() => {
+    const durations: Record<string, number> = {};
+    const miniPeaks: Record<string, number[]> = {};
+    if (activeProject && draftRegencia) {
+      const prefix = `${draftRegencia.voice}|${activeProject.sample_rate || 44100}|`;
+      for (const [k, meta] of regenciaClipMetaRef.current.entries()) {
+        if (k.startsWith(prefix)) {
+          durations[meta.phrase_key] = meta.duration_sec;
+          miniPeaks[meta.phrase_key] = meta.mini_peaks;
+        }
+      }
+    }
+    return { durations, miniPeaks };
+  }, [activeProject, draftRegencia, clipMetaVersion]);
+
+  const buildScheduleForCues = useCallback(
+    (cuesList: CueEvent[]) => {
+      if (!activeProject || !draftRegencia) return [];
+      const leadInBars = activeProject.lead_in_bars ?? activeProject.count_in_bars;
+      const announceBars = activeProject.announcement_bars ?? 0;
+      const countInCfg = activeProject.config.click.count_in_bars;
+      const firstReg = activeProject.regions[0];
+      const countInStartSec =
+        firstReg && leadInBars >= 1
+          ? (leadInBars - 1) * firstReg.time_signature_num * (60 / Math.max(30, firstReg.target_bpm))
+          : 0;
+      return buildRegenciaSchedule({
+        cues: cuesList,
+        regions: activeProject.regions,
+        settings: draftRegencia,
+        lead_in_bars: leadInBars,
+        count_in_bars_config: countInCfg,
+        announcement_active:
+          Boolean(draftRegencia.announce_track_name && (draftRegencia.track_name_text || "").trim()) &&
+          announceBars >= 0 &&
+          leadInBars >= 1,
+        announcement_text: draftRegencia.track_name_text || "",
+        count_in_start_sec: countInStartSec,
+        total_duration_sec: activeProject.total_duration_sec,
+        clip_durations: clipLookupMaps.durations,
+        announcement_is_beep: activeProject.processing_telemetry?.announcement_engine === "beep_fallback",
+      });
+    },
+    [activeProject, draftRegencia, clipLookupMaps.durations]
+  );
+
+  const committedRegenciaSchedule = useMemo(
+    () => (regenciaSparseReady ? buildScheduleForCues(draftCues) : []),
+    [regenciaSparseReady, buildScheduleForCues, draftCues]
+  );
+
+  useEffect(() => {
+    if (!audioEngine || !draftRegencia) return;
+    audioEngine.setRegenciaSchedule(
+      committedRegenciaSchedule,
+      draftRegencia.volume,
+      regenciaSparseReady
+    );
+  }, [audioEngine, committedRegenciaSchedule, draftRegencia?.volume, regenciaSparseReady]);
+
+  const liveRegenciaPeaks = useMemo(() => {
+    if (!regenciaSparseReady || !activeProject || !draftRegencia) return null;
+    const effectiveCues = dragCuePreview
+      ? draftCues.map((c) =>
+          c.id === dragCuePreview.cueId
+            ? {
+                ...c,
+                event_bar: dragCuePreview.event_bar,
+                event_beat: dragCuePreview.event_beat,
+                time_quant: dragCuePreview.time_quant,
+                speak_time_quant: dragCuePreview.speak_time_quant,
+              }
+            : c
+        )
+      : draftCues;
+    const sched = dragCuePreview ? buildScheduleForCues(effectiveCues) : committedRegenciaSchedule;
+    return composeRegenciaPeaks(
+      sched,
+      clipLookupMaps.miniPeaks,
+      activeProject.total_duration_sec,
+      draftRegencia.volume,
+      900
+    );
+  }, [
+    regenciaSparseReady,
+    activeProject,
+    draftRegencia,
+    draftCues,
+    dragCuePreview,
+    buildScheduleForCues,
+    committedRegenciaSchedule,
+    clipLookupMaps.miniPeaks,
+  ]);
+
   const projectWithDrafts = useMemo(() => {
     if (!activeProject) return null;
+    const tracks =
+      liveRegenciaPeaks && liveRegenciaPeaks.length > 0
+        ? activeProject.tracks.map((tr) =>
+            tr.id === "regencia" ? { ...tr, peaks: liveRegenciaPeaks } : tr
+          )
+        : activeProject.tracks;
     return {
       ...activeProject,
+      tracks,
       regions: draftRegions,
       cues: draftCues,
     };
-  }, [activeProject, draftRegions, draftCues]);
+  }, [activeProject, draftRegions, draftCues, liveRegenciaPeaks]);
 
   if (bootStatus !== "ready") {
     return (
@@ -1969,6 +2216,8 @@ export const App: React.FC = () => {
               setInspectorTab("cues");
             }}
             onMoveCue={appMode === "studio" && !isActiveProjectLocked ? handleMoveCue : undefined}
+            onDragCuePreview={appMode === "studio" && !isActiveProjectLocked ? setDragCuePreview : undefined}
+            regenciaSaveStatus={regenciaAutoSave.status}
             regionsDirty={regionsTimingDirty}
             onApplyRegions={() => void handleApplyQuantization()}
             onDiscardRegions={handleDiscardRegions}

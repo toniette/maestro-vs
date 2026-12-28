@@ -213,4 +213,42 @@ describe("MultitrackAudioEngine hotSwapTrack & authKey", () => {
     engine.dispose();
     expect(engine.isMeterLoopActive()).toBe(false);
   });
+
+  it("schedules sparse Regência clips with mid-clip seek and live reschedule without stopping drums", async () => {
+    const engine = new MultitrackAudioEngine();
+    const tracks: StemTrackInfo[] = [
+      { id: "drums", name: "Bateria", category: "stem", color: "#fff", filename: "drums.wav", duration_sec: 30, default_volume: 1, default_pan: 0, muted: false, solo: false, peaks: [] },
+      { id: "regencia", name: "Regência", category: "guide", color: "#0ff", filename: "regencia.wav", duration_sec: 30, default_volume: 1, default_pan: 0, muted: false, solo: false, peaks: [] },
+    ];
+    const mix: Record<string, TrackMixState> = {
+      drums: { volume: 1, pan: 0, muted: false, solo: false },
+      regencia: { volume: 1, pan: 0, muted: false, solo: false },
+    };
+
+    await engine.loadProjectTracks("p_sparse", tracks, mix, 1, undefined, "v1");
+    engine.setRegenciaClipBuffer("+10%|refrão", { duration: 1.0, numberOfChannels: 1, length: 44100 } as AudioBuffer);
+    engine.setRegenciaSchedule(
+      [{ phrase_key: "+10%|refrão", text: "Refrão", rate: "+10%", start_sec: 4.5, max_duration_sec: 5.0, gain: 1.0 }],
+      0.9,
+      true
+    );
+
+    // Seek mid-clip (5.0 is inside [4.5, 5.5])
+    await engine.play(5.0);
+    expect(createdSources.length).toBe(2); // 1 drums + 1 sparse clip (no monolithic regencia buffer)
+    const drumsSrc = createdSources[0];
+    const firstClipSrc = createdSources[1];
+    expect(firstClipSrc.start).toHaveBeenCalledWith(expect.any(Number), 0.5, 0.5);
+
+    // Live reschedule moves clip to 8.0s — drums MUST keep running undisturbed
+    engine.setRegenciaSchedule(
+      [{ phrase_key: "+10%|refrão", text: "Refrão", rate: "+10%", start_sec: 8.0, max_duration_sec: 5.0, gain: 1.0 }],
+      0.9,
+      true
+    );
+    expect(drumsSrc.stop).not.toHaveBeenCalled();
+    expect(firstClipSrc.stop).toHaveBeenCalledTimes(1);
+    expect(createdSources.length).toBe(3);
+    engine.dispose();
+  });
 });

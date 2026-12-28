@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Activity, GripVertical, Headphones, Layers, Mic, Redo2, Undo2, ZoomIn, ZoomOut } from "lucide-react";
 import type { MultitrackAudioEngine } from "../audio/MultitrackAudioEngine";
+import type { RegenciaSaveStatus } from "../hooks/useRegenciaAutoSave";
 import type { AppMode, CueEvent, ProjectMap, TempoRegion, TrackMixState } from "../types";
 import { TrackHeader } from "./TrackHeader";
 import { quantTimeToSnappedBarBeat } from "../utils/timelineGrid";
@@ -25,6 +26,16 @@ interface TimelineWorkspaceProps {
   selectedCueId: string | null;
   onSelectCue: (id: string) => void;
   onMoveCue?: (cueId: string, patch: Pick<CueEvent, "event_bar" | "event_beat" | "time_quant" | "speak_time_quant">) => void;
+  onDragCuePreview?: (
+    preview: {
+      cueId: string;
+      event_bar: number;
+      event_beat: number;
+      time_quant: number;
+      speak_time_quant: number;
+    } | null
+  ) => void;
+  regenciaSaveStatus?: RegenciaSaveStatus;
   regionsDirty?: boolean;
   onApplyRegions?: () => void;
   onDiscardRegions?: () => void;
@@ -107,6 +118,8 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
   selectedCueId,
   onSelectCue,
   onMoveCue,
+  onDragCuePreview,
+  regenciaSaveStatus = "idle",
   regionsDirty = false,
   onApplyRegions,
   onDiscardRegions,
@@ -283,6 +296,13 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
           }
         : null
     );
+    onDragCuePreview?.({
+      cueId: drag.cueId,
+      event_bar: snapped.event_bar,
+      event_beat: snapped.event_beat,
+      time_quant: snapped.time_quant,
+      speak_time_quant: snapped.speak_time_quant,
+    });
   };
 
   const handleCuePointerUp = (e: React.PointerEvent<HTMLButtonElement>, cueId: string) => {
@@ -295,6 +315,7 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
     }
     const finalDrag = drag;
     setDrag(null);
+    onDragCuePreview?.(null);
     if (!finalDrag.moved) {
       onSelectCue(cueId);
       return;
@@ -372,6 +393,18 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
           )}
           {isLoadingAudio && (
             <span className="status-pill warn">Preparando áudio...</span>
+          )}
+          {!isShow && regenciaSaveStatus === "saving" && (
+            <span className="status-pill warn">Salvando regência...</span>
+          )}
+          {!isShow && regenciaSaveStatus === "realigning" && (
+            <span className="status-pill warn">Realinhando pré-contagem...</span>
+          )}
+          {!isShow && regenciaSaveStatus === "saved" && (
+            <span className="status-pill ok">Regência salva</span>
+          )}
+          {!isShow && regenciaSaveStatus === "error" && (
+            <span className="status-pill warn">Erro ao salvar regência</span>
           )}
         </div>
 
@@ -726,7 +759,10 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
                       onPointerDown={(e) => handleCuePointerDown(e, cue, x, row)}
                       onPointerMove={handleCuePointerMove}
                       onPointerUp={(e) => handleCuePointerUp(e, cue.id)}
-                      onPointerCancel={() => setDrag(null)}
+                      onPointerCancel={() => {
+                        setDrag(null);
+                        onDragCuePreview?.(null);
+                      }}
                       onClick={(e) => {
                         e.stopPropagation();
                         if (!canDragCues && !isShow) onSelectCue(cue.id);

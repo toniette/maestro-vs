@@ -27,6 +27,7 @@ export function didLeadInGeometryChange(prev: ProjectMap, updated: ProjectMap): 
 export interface UseRegenciaAutoSaveOptions {
   getActiveProjectId: () => string | null;
   getCommittedProject: (projectId: string) => ProjectMap | null;
+  shouldDeferWav?: () => boolean;
   onProjectMetadataReceived: (updated: ProjectMap) => void;
   onCommitNonGeometry: (updated: ProjectMap, prev: ProjectMap, kind: "update" | "reset") => Promise<void>;
   onCommitGeometry: (updated: ProjectMap, prev: ProjectMap, kind: "update" | "reset") => Promise<void>;
@@ -91,10 +92,13 @@ export class RegenciaAutoSaveController {
 
     try {
       const prev = this.options.getCommittedProject(next.projectId);
+      const deferWav = next.kind === "update" ? Boolean(this.options.shouldDeferWav?.()) : false;
       const updated =
         next.kind === "reset"
           ? await resetProjectCues(next.projectId, next.regencia)
-          : await updateCues(next.projectId, next.cues ?? [], next.regencia);
+          : deferWav
+            ? await updateCues(next.projectId, next.cues ?? [], next.regencia, true)
+            : await updateCues(next.projectId, next.cues ?? [], next.regencia);
 
       if (next.kind === "reset") {
         this.resetResults.set(next.gen, updated);

@@ -1,6 +1,7 @@
 import type { StemTrackInfo, TrackMixState } from "../types";
 import { trackWavUrl } from "../api";
 import { createMeterWorkletBlobUrl, METER_PROCESSOR_NAME } from "./meterWorklet";
+import type { ScheduledRegenciaClip } from "./regenciaScheduler";
 
 export interface MeterReading {
   peakL: number;
@@ -188,6 +189,13 @@ export class MultitrackAudioEngine {
 
   private tracks: Map<string, LoadedTrack> = new Map();
   private mixStates: Record<string, TrackMixState> = {};
+
+  // Sparse Regência clip-pool playback (eliminates 50-80 MB regencia.wav roundtrips)
+  private regenciaClipBuffers: Map<string, AudioBuffer> = new Map();
+  private regenciaSchedule: ScheduledRegenciaClip[] = [];
+  private regenciaVolumeScale = 1.0;
+  private regenciaSparseEnabled = false;
+  private activeRegenciaClipNodes: Array<{ src: AudioBufferSourceNode; gain: GainNode }> = [];
 
   private activeProjectId: string | null = null;
   private activeVersionKey = "";
@@ -602,8 +610,154 @@ export class MultitrackAudioEngine {
     pan.merger.disconnect();
   }
 
+  setRegenciaClipBuffer(phraseKey: string, buffer: AudioBuffer): void {
+    this.regenciaClipBuffers.set(phraseKey, buffer);
+  }
+
+  hasRegenciaClipBuffer(phraseKey: string): boolean {
+    return this.regenciaClipBuffers.has(phraseKey);
+  }
+
+  async decodeAudioBytes(wavBytes: ArrayBuffer): Promise<AudioBuffer> {
+    const ctx = this.ensureContext();
+    return ctx.decodeAudioData(wavBytes.slice(0));
+  }
+
+  setRegenciaSchedule(
+    schedule: ScheduledRegenciaClip[],
+    volumeScale: number,
+    enabled: boolean
+  ): void {
+    this.regenciaSchedule = schedule;
+    this.regenciaVolumeScale = Math.max(0, volumeScale);
+    this.regenciaSparseEnabled = enabled;
+
+    if (!this.isPlaying || !this.ctx || !enabled) return;
+    const regTrack = this.tracks.get("regencia");
+    if (!regTrack) return;
+
+    const now = this.ctx.currentTime;
+    const swapAt = Math.max(now + 0.005, this.startCtxTime);
+    const offsetAtSwap = this.startOffsetSec + Math.max(0, swapAt - this.startCtxTime);
+
+    // Fade out any monolithic regencia source
+    if (regTrack.source) {
+      const oldSrc = regTrack.source;
+      const oldFade = regTrack.fadeGain;
+      try {
+        oldSrc.onended = () => {
+          try {
+            oldSrc.disconnect();
+            oldFade?.disconnect();
+          } catch {
+            // ignore
+          }
+        };
+        if (oldFade) {
+          oldFade.gain.cancelScheduledValues(swapAt);
+          oldFade.gain.setValueAtTime(oldFade.gain.value, swapAt);
+          oldFade.gain.linearRampToValueAtTime(0.0, swapAt + 0.005);
+        }
+        oldSrc.stop(swapAt + 0.006);
+      } catch {
+        // ignore
+      }
+      regTrack.source = undefined;
+      regTrack.fadeGain = undefined;
+    }
+
+    // Fade out previously scheduled sparse clips and reschedule cleanly
+    this.fadeOutActiveRegenciaClips(swapAt);
+    this.scheduleSparseRegenciaFrom(this.ctx, swapAt, offsetAtSwap);
+  }
+
+  private fadeOutActiveRegenciaClips(atTime: number): void {
+    const prev = this.activeRegenciaClipNodes.splice(0, this.activeRegenciaClipNodes.length);
+    for (const node of prev) {
+      try {
+        node.src.onended = () => {
+          try {
+            node.src.disconnect();
+            node.gain.disconnect();
+          } catch {
+            // ignore
+          }
+        };
+        node.gain.gain.cancelScheduledValues(atTime);
+        node.gain.gain.setValueAtTime(node.gain.gain.value, atTime);
+        node.gain.gain.linearRampToValueAtTime(0.0, atTime + 0.005);
+        node.src.stop(atTime + 0.006);
+      } catch {
+        try {
+          node.src.disconnect();
+          node.gain.disconnect();
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+
+  private scheduleSparseRegenciaFrom(
+    ctx: AudioContext,
+    scheduleAt: number,
+    offset: number
+  ): void {
+    const regTrack = this.tracks.get("regencia");
+    if (!regTrack) return;
+    for (const clip of this.regenciaSchedule) {
+      const buf = this.regenciaClipBuffers.get(clip.phrase_key);
+      if (!buf) continue;
+      const clipDur = Math.min(buf.duration, clip.max_duration_sec);
+      if (clipDur <= 0.005) continue;
+      const clipEnd = clip.start_sec + clipDur;
+      if (clipEnd <= offset + 0.005) continue;
+
+      const gain = ctx.createGain();
+      gain.gain.value = Math.min(1.2, clip.gain * this.regenciaVolumeScale);
+      const src = ctx.createBufferSource();
+      src.buffer = buf;
+      src.connect(gain);
+      gain.connect(regTrack.gainNode);
+
+      const entry = { src, gain };
+      src.onended = () => {
+        const idx = this.activeRegenciaClipNodes.indexOf(entry);
+        if (idx >= 0) this.activeRegenciaClipNodes.splice(idx, 1);
+        try {
+          src.disconnect();
+          gain.disconnect();
+        } catch {
+          // ignore
+        }
+      };
+
+      if (clip.start_sec < offset) {
+        src.start(scheduleAt, offset - clip.start_sec, clipEnd - offset);
+      } else {
+        src.start(scheduleAt + (clip.start_sec - offset), 0, clipDur);
+      }
+      this.activeRegenciaClipNodes.push(entry);
+    }
+  }
+
+  private stopRegenciaClipNodesImmediate(): void {
+    const prev = this.activeRegenciaClipNodes.splice(0, this.activeRegenciaClipNodes.length);
+    for (const node of prev) {
+      try {
+        node.src.onended = null;
+        node.src.stop();
+        node.src.disconnect();
+        node.gain.disconnect();
+      } catch {
+        // ignore
+      }
+    }
+  }
+
   private disposeActiveTracks(): void {
     this.abortAllHotSwaps();
+    this.stopRegenciaClipNodesImmediate();
     for (const tr of this.tracks.values()) {
       try {
         if (tr.source) {
@@ -1030,6 +1184,10 @@ export class MultitrackAudioEngine {
 
     const scheduleAt = ctx.currentTime + 0.025;
     for (const [id, tr] of this.tracks.entries()) {
+      if (id === "regencia" && this.regenciaSparseEnabled) {
+        this.scheduleSparseRegenciaFrom(ctx, scheduleAt, offset);
+        continue;
+      }
       const src = ctx.createBufferSource();
       src.buffer = tr.buffer;
       const fadeGain = ctx.createGain();
@@ -1100,6 +1258,7 @@ export class MultitrackAudioEngine {
   }
 
   private stopSourcesOnly(): void {
+    this.stopRegenciaClipNodesImmediate();
     for (const tr of this.tracks.values()) {
       if (tr.source) {
         try {

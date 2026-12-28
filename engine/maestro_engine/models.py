@@ -210,6 +210,7 @@ class ProjectMap(BaseModel):
     beat_times_orig: List[float] = Field(default_factory=list)
     beat_times_quant: List[float] = Field(default_factory=list)
     bar_start_times_quant: List[float] = Field(default_factory=list)
+    regencia_wav_dirty: bool = False
 
 
 def migrate_project_map(raw: Dict[str, Any]) -> Dict[str, Any]:
@@ -256,6 +257,8 @@ def migrate_project_map(raw: Dict[str, Any]) -> Dict[str, Any]:
         data.setdefault("announcement_duration_sec", 0.0)
         data.setdefault("total_num_samples", 0)
         data.setdefault("click_stop_sample", None)
+
+    data.setdefault("regencia_wav_dirty", False)
 
     raw_tracks = data.get("tracks")
     if isinstance(raw_tracks, list):

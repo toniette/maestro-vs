@@ -42,6 +42,7 @@ from .models import (
 )
 from .pipeline import (
     WORKSPACE_PROJECTS_DIR,
+    ensure_regencia_wav_materialized,
     get_project_dir,
     list_projects,
     load_project_map,
@@ -55,6 +56,8 @@ from .pipeline import (
 )
 from .regencia_generator import (
     get_available_voices,
+    get_clip_wav_bytes_by_key,
+    get_phrase_clip_meta,
     is_edge_tts_available,
     is_espeak_available,
     prewarm_regencia_phrases,
@@ -145,6 +148,49 @@ class UpdateRegionsPayload(BaseModel):
 class UpdateCuesPayload(BaseModel):
     cues: List[CueEvent]
     regencia: Optional[RegenciaSettings] = None
+    defer_wav: bool = False
+
+
+class VoiceClipManifestItem(BaseModel):
+    text: str
+    rate: Optional[str] = None
+
+
+class VoiceClipManifestPayload(BaseModel):
+    voice: str
+    speech_rate: str = "+10%"
+    sample_rate: int = 44100
+    items: List[VoiceClipManifestItem] = []
+
+
+_REGENCIA_MAT_TIMERS: Dict[str, threading.Timer] = {}
+_REGENCIA_MAT_GUARD = threading.Lock()
+
+
+def _schedule_regencia_materialization(project_id: str, delay_sec: float = 2.0) -> None:
+    def _run() -> None:
+        with _REGENCIA_MAT_GUARD:
+            _REGENCIA_MAT_TIMERS.pop(project_id, None)
+        if JOB_QUEUE.is_project_busy(project_id):
+            return
+        try:
+            with _get_project_lock(project_id):
+                if JOB_QUEUE.is_project_busy(project_id):
+                    return
+                ensure_regencia_wav_materialized(project_id, base_dir=PROJECTS_BASE_DIR)
+        except FileNotFoundError:
+            pass
+        except Exception:
+            logger.exception("Background regencia.wav materialization failed: project=%s", project_id)
+
+    with _REGENCIA_MAT_GUARD:
+        existing = _REGENCIA_MAT_TIMERS.pop(project_id, None)
+        if existing is not None:
+            existing.cancel()
+        t = threading.Timer(delay_sec, _run)
+        t.daemon = True
+        _REGENCIA_MAT_TIMERS[project_id] = t
+        t.start()
 
 
 class VoicePreviewPayload(BaseModel):
@@ -500,6 +546,11 @@ def api_delete_show(show_id: str):
 @app.get("/api/projects/{project_id}/tracks/{track_id}.wav")
 def api_get_track_wav(project_id: str, track_id: str):
     with _get_project_lock(project_id):
+        if track_id == "regencia":
+            try:
+                ensure_regencia_wav_materialized(project_id, base_dir=PROJECTS_BASE_DIR)
+            except FileNotFoundError:
+                raise HTTPException(status_code=404, detail="Projeto não encontrado.")
         pdir = get_project_dir(project_id, base_dir=PROJECTS_BASE_DIR)
         wav_path = pdir / "tracks" / f"{track_id}.wav"
         if not wav_path.exists():
@@ -550,12 +601,16 @@ def api_update_cues(project_id: str, payload: UpdateCuesPayload):
     with _get_project_lock(project_id):
         _ensure_project_not_busy(project_id)
         try:
-            return rerender_guides_only(
+            updated = rerender_guides_only(
                 project_id=project_id,
                 cues=payload.cues,
                 regencia_settings=payload.regencia,
                 base_dir=PROJECTS_BASE_DIR,
+                defer_regencia_wav=payload.defer_wav,
             )
+            if payload.defer_wav and updated.regencia_wav_dirty:
+                _schedule_regencia_materialization(project_id, delay_sec=2.0)
+            return updated
         except FileNotFoundError:
             raise HTTPException(status_code=404, detail="Projeto não encontrado.")
         except Exception as exc:
@@ -634,6 +689,36 @@ def api_reanalyze_project(project_id: str):
             raise HTTPException(status_code=500, detail=str(exc))
 
 
+@app.post("/api/voice/clips/manifest")
+def api_voice_clips_manifest(payload: VoiceClipManifestPayload):
+    seen: set[tuple[str, str]] = set()
+    clips = []
+    sr = max(8000, min(96000, int(payload.sample_rate or 44100)))
+    for item in payload.items:
+        txt = (item.text or "").strip()
+        if not txt:
+            continue
+        rate = (item.rate or payload.speech_rate or "+10%").strip()
+        dedup = (rate, txt.lower())
+        if dedup in seen:
+            continue
+        seen.add(dedup)
+        clips.append(get_phrase_clip_meta(txt, payload.voice, rate, sr))
+    return {"clips": clips}
+
+
+@app.get("/api/voice/clip/{clip_key}")
+def api_get_voice_clip(clip_key: str):
+    data = get_clip_wav_bytes_by_key(clip_key)
+    if data is None:
+        raise HTTPException(status_code=404, detail="Clipe de voz não encontrado.")
+    return Response(
+        content=data,
+        media_type="audio/wav",
+        headers={"Cache-Control": "public, max-age=31536000, immutable"},
+    )
+
+
 @app.post("/api/voice/preview")
 def api_preview_voice(payload: VoicePreviewPayload):
     text = payload.text.strip()
@@ -652,7 +737,7 @@ def api_export_project(project_id: str, request: ExportRequest):
     with _get_project_lock(project_id):
         _ensure_project_not_busy(project_id)
         try:
-            project = load_project_map(project_id, base_dir=PROJECTS_BASE_DIR)
+            project = ensure_regencia_wav_materialized(project_id, base_dir=PROJECTS_BASE_DIR)
             pdir = get_project_dir(project_id, base_dir=PROJECTS_BASE_DIR)
             export_path, files = export_project_multitrack(pdir, project, request)
             is_zip = export_path.suffix.lower() == ".zip"

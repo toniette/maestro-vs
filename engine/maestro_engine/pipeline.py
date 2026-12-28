@@ -45,8 +45,15 @@ from .models import (
 )
 from .regencia_generator import (
     UNSUPPORTED_EDGE_VOICES,
+    compute_clip_mini_peaks,
     generate_regencia_track,
     measure_cue_phrase_duration,
+    synthesize_cue_phrase_with_meta,
+)
+from .regencia_scheduler import (
+    build_regencia_schedule,
+    compose_regencia_peaks_from_schedule,
+    normalize_phrase_key,
 )
 from .separation_backends import SeparationCancelledError
 from .separator import separate_stems_with_result
@@ -1204,12 +1211,68 @@ def reanalyze_project_from_raw_stems(
     return project
 
 
+def ensure_regencia_wav_materialized(
+    project_id: str,
+    base_dir: Path = WORKSPACE_PROJECTS_DIR,
+) -> ProjectMap:
+    """Materialize tracks/regencia.wav atomically if deferred cue edits marked it dirty."""
+    project = load_project_map(project_id, base_dir=base_dir)
+    pdir = get_project_dir(project_id, base_dir)
+    tracks_dir = pdir / "tracks"
+    reg_wav_path = tracks_dir / "regencia.wav"
+    if not project.regencia_wav_dirty and reg_wav_path.exists():
+        return project
+
+    sr = project.sample_rate
+    total_target_samples = (
+        int(project.total_num_samples)
+        if project.total_num_samples > 0
+        else max(1, int(round(project.total_duration_sec * sr)))
+    )
+    lead_in_plan = plan_lead_in(
+        click_settings=project.config.click,
+        regencia_settings=project.config.regencia,
+        first_reg=project.regions[0] if project.regions else None,
+        sr=sr,
+        measure_tts_fn=measure_cue_phrase_duration,
+    )
+    regencia_audio = generate_regencia_track(
+        cues=project.cues,
+        regions=project.regions,
+        total_duration_sec=total_target_samples / float(sr),
+        count_in_bars=lead_in_plan.total_lead_in_bars,
+        sr=sr,
+        settings=project.config.regencia,
+        total_target_samples=total_target_samples,
+        lead_in_plan=lead_in_plan,
+    )
+    regencia_audio = pad_or_trim(regencia_audio, total_target_samples)
+    _assert_sample_parity({"regencia": regencia_audio}, total_target_samples)
+
+    tmp_reg = tracks_dir / f".regencia_{uuid.uuid4().hex[:6]}.wav"
+    try:
+        save_audio_wav(tmp_reg, regencia_audio, sr=sr, bit_depth=24, peak_limit=True)
+        os.replace(tmp_reg, reg_wav_path)
+    finally:
+        if tmp_reg.exists():
+            tmp_reg.unlink(missing_ok=True)
+
+    for tr in project.tracks:
+        if tr.id == "regencia":
+            tr.peaks = compute_waveform_peaks(regencia_audio, num_points=900)
+    project.regencia_wav_dirty = False
+    save_project_map(project, base_dir=base_dir)
+    logger.info("Materialized deferred regencia.wav: project=%s samples=%d", project_id, total_target_samples)
+    return project
+
+
 def rerender_guides_only(
     project_id: str,
     cues: Optional[List[CueEvent]] = None,
     click_settings: Optional[ClickSettings] = None,
     regencia_settings: Optional[RegenciaSettings] = None,
     base_dir: Path = WORKSPACE_PROJECTS_DIR,
+    defer_regencia_wav: bool = False,
 ) -> ProjectMap:
     """
     Fast re-render of Click and/or Regência tracks. Skips regenerating click.wav when only
@@ -1291,6 +1354,82 @@ def rerender_guides_only(
         click_audio = pad_or_trim(click_audio, total_target_samples)
         parity_map["click"] = click_audio
 
+    if update_regencia and defer_regencia_wav and not update_click:
+        # Fast metadata-only commit (<5ms): compute schedule + peaks in memory and defer WAV write
+        clip_durations: Dict[str, float] = {}
+        mini_peaks_by_key: Dict[str, List[float]] = {}
+        ann_is_beep = False
+        ann_text = new_plan.announcement_text if new_plan.announcement_active else ""
+
+        def _meta(phrase: str, rate: str) -> str:
+            cleaned = (phrase or "").strip()
+            p_key = normalize_phrase_key(rate, cleaned)
+            if p_key in clip_durations:
+                return "cached"
+            audio, eng, dur = synthesize_cue_phrase_with_meta(
+                cleaned, project.config.regencia.voice, rate, sr
+            )
+            clip_durations[p_key] = dur
+            mini_peaks_by_key[p_key] = compute_clip_mini_peaks(audio, sr, bins_per_sec=30)
+            return eng
+
+        if new_plan.announcement_active and ann_text.strip():
+            ann_is_beep = _meta(ann_text, project.config.regencia.speech_rate) == "beep_fallback"
+        if (
+            project.config.regencia.include_count_in
+            and new_plan.count_in_bars_config >= 1
+            and new_plan.total_lead_in_bars >= 1
+            and project.regions
+        ):
+            for word in ("Um", "Dois", "Três", "Quatro", "Cinco", "Seis")[: project.regions[0].time_signature_num]:
+                _meta(word, "+18%")
+        total_sec_limit = total_target_samples / float(max(1, sr))
+        for c in project.cues:
+            if c.enabled and (c.text or "").strip() and c.time_quant < total_sec_limit:
+                _meta(c.text, project.config.regencia.speech_rate)
+
+        schedule = build_regencia_schedule(
+            cues=project.cues,
+            regions=project.regions,
+            settings=project.config.regencia,
+            lead_in_bars=new_plan.total_lead_in_bars,
+            count_in_bars_config=new_plan.count_in_bars_config,
+            announcement_active=new_plan.announcement_active,
+            announcement_text=ann_text,
+            count_in_start_sec=new_plan.count_in_start_sec,
+            total_duration_sec=total_sec_limit,
+            clip_durations=clip_durations,
+            announcement_is_beep=ann_is_beep,
+        )
+        fast_peaks = compose_regencia_peaks_from_schedule(
+            schedule=schedule,
+            mini_peaks_by_key=mini_peaks_by_key,
+            total_duration_sec=total_sec_limit,
+            volume=project.config.regencia.volume,
+            num_points=900,
+        )
+        for tr in project.tracks:
+            if tr.id == "regencia":
+                tr.peaks = fast_peaks
+
+        project.regencia_wav_dirty = True
+        project.announcement_bars = new_plan.announcement_bars
+        project.reused_announcement_bars = new_plan.reused_bars
+        project.extra_announcement_bars = new_plan.extra_announcement_bars
+        project.lead_in_bars = new_plan.total_lead_in_bars
+        project.announcement_duration_sec = new_plan.announcement_sec
+        if project.processing_telemetry is not None:
+            project.processing_telemetry.announcement_engine = new_plan.announcement_engine
+            project.processing_telemetry.announcement_duration_sec = new_plan.announcement_sec
+            project.processing_telemetry.announcement_bars = new_plan.announcement_bars
+            for w in new_plan.warnings:
+                if w not in project.processing_telemetry.warnings:
+                    project.processing_telemetry.warnings.append(w)
+
+        save_project_map(project, base_dir=base_dir)
+        logger.info("Deferred regencia.wav update: project=%s cues=%d", project_id, len(project.cues))
+        return project
+
     if update_regencia:
         regencia_audio = generate_regencia_track(
             cues=project.cues,
@@ -1304,6 +1443,7 @@ def rerender_guides_only(
         )
         regencia_audio = pad_or_trim(regencia_audio, total_target_samples)
         parity_map["regencia"] = regencia_audio
+        project.regencia_wav_dirty = False
 
     if parity_map:
         _assert_sample_parity(parity_map, total_target_samples)
