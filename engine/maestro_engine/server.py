@@ -50,12 +50,14 @@ from .pipeline import (
     rerender_regions_and_quantization,
     rerender_trim_and_lead_in,
     reseparate_project,
+    reset_cues_from_current_regions,
     run_full_pipeline,
 )
 from .regencia_generator import (
     get_available_voices,
     is_edge_tts_available,
     is_espeak_available,
+    prewarm_regencia_phrases,
     synthesize_cue_phrase,
 )
 from .separation_backends import (
@@ -530,9 +532,21 @@ def api_update_regions(project_id: str, payload: UpdateRegionsPayload):
             raise HTTPException(status_code=500, detail=str(exc))
 
 
+class ResetCuesPayload(BaseModel):
+    regencia: Optional[RegenciaSettings] = None
+
+
 @app.put("/api/projects/{project_id}/cues", response_model=ProjectMap)
 def api_update_cues(project_id: str, payload: UpdateCuesPayload):
     _ensure_project_not_busy(project_id)
+    # Prewarm TTS phrases outside _get_project_lock so network retries never block WAV reads
+    try:
+        snapshot = load_project_map(project_id, base_dir=PROJECTS_BASE_DIR)
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="Projeto não encontrado.")
+    eff_reg = payload.regencia if payload.regencia is not None else snapshot.config.regencia
+    prewarm_regencia_phrases(payload.cues, eff_reg, sr=snapshot.sample_rate)
+
     with _get_project_lock(project_id):
         _ensure_project_not_busy(project_id)
         try:
@@ -546,6 +560,24 @@ def api_update_cues(project_id: str, payload: UpdateCuesPayload):
             raise HTTPException(status_code=404, detail="Projeto não encontrado.")
         except Exception as exc:
             logger.exception("Failed to update cues: project_id=%s", project_id)
+            raise HTTPException(status_code=500, detail=str(exc))
+
+
+@app.post("/api/projects/{project_id}/cues/reset", response_model=ProjectMap)
+def api_reset_cues(project_id: str, payload: Optional[ResetCuesPayload] = Body(default=None)):
+    _ensure_project_not_busy(project_id)
+    with _get_project_lock(project_id):
+        _ensure_project_not_busy(project_id)
+        try:
+            return reset_cues_from_current_regions(
+                project_id=project_id,
+                regencia_settings=payload.regencia if payload is not None else None,
+                base_dir=PROJECTS_BASE_DIR,
+            )
+        except FileNotFoundError:
+            raise HTTPException(status_code=404, detail="Projeto não encontrado.")
+        except Exception as exc:
+            logger.exception("Failed to reset cues: project_id=%s", project_id)
             raise HTTPException(status_code=500, detail=str(exc))
 
 

@@ -40,6 +40,8 @@ interface TopTransportBarProps {
   onToggleLoop: () => void;
   masterVolume: number;
   onMasterVolumeChange: (val: number) => void;
+  onMasterGestureStart?: () => void;
+  onMasterGestureEnd?: () => void;
 }
 
 function formatTime(sec: number): string {
@@ -74,6 +76,8 @@ export const TopTransportBar: React.FC<TopTransportBarProps> = ({
   onToggleLoop,
   masterVolume,
   onMasterVolumeChange,
+  onMasterGestureStart,
+  onMasterGestureEnd,
 }) => {
   const isShow = mode === "show";
   const barStr = currentBarBeat.isCountIn
@@ -262,6 +266,9 @@ export const TopTransportBar: React.FC<TopTransportBarProps> = ({
                 step={0.02}
                 value={masterVolume}
                 onWheel={(e) => e.currentTarget.blur()}
+                onPointerDown={() => onMasterGestureStart?.()}
+                onPointerUp={() => onMasterGestureEnd?.()}
+                onPointerCancel={() => onMasterGestureEnd?.()}
                 onChange={(e) => onMasterVolumeChange(parseFloat(e.target.value))}
               />
             </div>

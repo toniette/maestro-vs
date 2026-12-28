@@ -12,14 +12,13 @@ import {
   reseparateProject,
   sendPlaybackGuard,
   updateClick,
-  updateCues,
   updateRegions,
   updateTrim,
   uploadSongProject,
 } from "./api";
 import { MultitrackAudioEngine } from "./audio/MultitrackAudioEngine";
 import { BootScreen, EmptyWaitingWorkspace } from "./components/BootScreen";
-import { CueInspector } from "./components/CueInspector";
+import { CueInspector, type CueEditMeta } from "./components/CueInspector";
 import { ExportInspector } from "./components/ExportInspector";
 import { ImportModal } from "./components/ImportModal";
 import { JobsPopover } from "./components/JobsPopover";
@@ -28,7 +27,15 @@ import { ShowSetlistPanel } from "./components/ShowSetlistPanel";
 import { TimelineWorkspace } from "./components/TimelineWorkspace";
 import { TopTransportBar } from "./components/TopTransportBar";
 import { useBackgroundJobs } from "./hooks/useBackgroundJobs";
+import { useRegenciaAutoSave } from "./hooks/useRegenciaAutoSave";
 import { useShowMode } from "./hooks/useShowMode";
+import {
+  cloneStudioValue,
+  recomputeCuesForRegions,
+  studioValuesEqual,
+  useStudioHistory,
+  type StudioHistoryState,
+} from "./hooks/useStudioHistory";
 import type {
   AppMode,
   BootStatus,
@@ -42,6 +49,7 @@ import type {
   ProjectMap,
   RegenciaSettings,
   SeparationEngine,
+  ShowPlan,
   ShowSongItem,
   TempoRegion,
   TrackMixState,
@@ -82,6 +90,34 @@ function sleep(ms: number): Promise<void> {
   return new Promise((r) => window.setTimeout(r, ms));
 }
 
+function isTextEditableElement(el: EventTarget | null): boolean {
+  if (!(el instanceof HTMLElement)) return false;
+  if (el.isContentEditable) return true;
+  const tag = el.tagName;
+  if (tag === "TEXTAREA") return true;
+  if (tag === "INPUT") {
+    const type = ((el as HTMLInputElement).type || "text").toLowerCase();
+    return (
+      type === "text" ||
+      type === "search" ||
+      type === "number" ||
+      type === "email" ||
+      type === "url" ||
+      type === "tel" ||
+      type === "password"
+    );
+  }
+  return false;
+}
+
+function extractSoloMap(mix: Record<string, TrackMixState>): Record<string, boolean> {
+  const out: Record<string, boolean> = {};
+  for (const [k, v] of Object.entries(mix)) {
+    if (v.solo) out[k] = true;
+  }
+  return out;
+}
+
 export const App: React.FC = () => {
   const [bootStatus, setBootStatus] = useState<BootStatus>("booting");
   const [bootAttempt, setBootAttempt] = useState(0);
@@ -97,6 +133,8 @@ export const App: React.FC = () => {
   const [showReseparateModal, setShowReseparateModal] = useState(false);
   const [resepEngine, setResepEngine] = useState<SeparationEngine>("bs_roformer_cascade");
   const [isStartingResep, setIsStartingResep] = useState(false);
+  const [showResetCuesConfirmModal, setShowResetCuesConfirmModal] = useState(false);
+  const resetCancelBtnRef = useRef<HTMLButtonElement | null>(null);
 
   // Playback & Mixer state
   const engineRef = useRef<MultitrackAudioEngine | null>(null);
@@ -107,6 +145,7 @@ export const App: React.FC = () => {
   const audioLoadTokenRef = useRef(0);
   const [currentTime, setCurrentTime] = useState(0);
   const [masterVolume, setMasterVolume] = useState(0.9);
+  const masterVolumeRef = useRef(0.9);
   const [loopRegion, setLoopRegion] = useState(false);
   const [zoomPps, setZoomPps] = useState(26);
   const [mixStates, setMixStates] = useState<Record<string, TrackMixState>>({});
@@ -127,28 +166,55 @@ export const App: React.FC = () => {
   const [regionsDirty, setRegionsDirty] = useState(false);
   const [draftCues, setDraftCues] = useState<CueEvent[]>([]);
   const [draftRegencia, setDraftRegencia] = useState<RegenciaSettings | null>(null);
-  const [cuesDirty, setCuesDirty] = useState(false);
   const [draftClick, setDraftClick] = useState<ClickSettings | null>(null);
   const [clickDirty, setClickDirty] = useState(false);
   const [draftTrim, setDraftTrim] = useState<TrimSettings>(DEFAULT_TRIM_OFF);
   const [trimDirty, setTrimDirty] = useState(false);
 
+  const draftRegionsRef = useRef<TempoRegion[]>([]);
+  const regionsDirtyRef = useRef(false);
+  const draftCuesRef = useRef<CueEvent[]>([]);
+  const draftRegenciaRef = useRef<RegenciaSettings | null>(null);
+  const draftClickRef = useRef<ClickSettings | null>(null);
+  const clickDirtyRef = useRef(false);
+  const draftTrimRef = useRef<TrimSettings>(DEFAULT_TRIM_OFF);
+  const trimDirtyRef = useRef(false);
+
+  draftRegionsRef.current = draftRegions;
+  regionsDirtyRef.current = regionsDirty;
+  draftCuesRef.current = draftCues;
+  draftRegenciaRef.current = draftRegencia;
+  draftClickRef.current = draftClick;
+  clickDirtyRef.current = clickDirty;
+  draftTrimRef.current = draftTrim;
+  trimDirtyRef.current = trimDirty;
+  masterVolumeRef.current = masterVolume;
+
   const [isSavingRegions, setIsSavingRegions] = useState(false);
-  const [isSavingCues, setIsSavingCues] = useState(false);
   const [isSavingClick, setIsSavingClick] = useState(false);
   const [isSavingTrim, setIsSavingTrim] = useState(false);
   const [isExporting, setIsExporting] = useState(false);
   const [lastExport, setLastExport] = useState<ExportResponse | null>(null);
-  const [toast, setToast] = useState<{ msg: string; error?: boolean } | null>(null);
+  const [toast, setToast] = useState<{ id: number; msg: string; error?: boolean } | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
 
   const showToast = useCallback((msg: string, error = false) => {
-    setToast({ msg, error });
-    window.setTimeout(() => {
-      setToast((cur) => (cur?.msg === msg ? null : cur));
-    }, 3800);
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+      toastTimerRef.current = null;
+    }
+    const id = Date.now() + Math.random();
+    setToast({ id, msg, error });
+    toastTimerRef.current = window.setTimeout(() => {
+      setToast((cur) => (cur?.id === id ? null : cur));
+      toastTimerRef.current = null;
+    }, 3400);
   }, []);
 
   const showMode = useShowMode(projects, showToast);
+  const studioHistory = useStudioHistory(activeProject?.project_id ?? null);
+  const studioHistoryRef = useRef(studioHistory);
+  studioHistoryRef.current = studioHistory;
 
   useEffect(() => {
     mixStatesRef.current = mixStates;
@@ -236,10 +302,105 @@ export const App: React.FC = () => {
     return fetched;
   }, []);
 
-  const hasDirtyDrafts = regionsDirty || cuesDirty || clickDirty || trimDirty;
+  const applyGeometryReload = useCallback(
+    async (updated: ProjectMap, prevProject: ProjectMap) => {
+      projectCacheRef.current.set(updated.project_id, updated);
+      setActiveProject(updated);
+      setDraftCues(updated.cues);
+      setDraftRegencia(updated.config.regencia);
+      // Preserve unsaved drafts on other tabs, selection, and mixStates!
+      if (!regionsDirtyRef.current) {
+        setDraftRegions(updated.regions);
+      }
+      if (!clickDirtyRef.current) {
+        setDraftClick(updated.config.click);
+      }
+      if (!trimDirtyRef.current) {
+        setDraftTrim(updated.config.trim ?? DEFAULT_TRIM_OFF);
+      }
+
+      const engine = engineRef.current;
+      if (!engine) return;
+
+      const wasPlaying = engine.getPlaying();
+      const prevPos = engine.getCurrentTime();
+      const deltaLeadInSec = updated.count_in_duration_sec - prevProject.count_in_duration_sec;
+      const nextPos = Math.max(0, Math.min(updated.total_duration_sec, prevPos + deltaLeadInSec));
+      const versionKey = getVersionKey(updated.project_id);
+
+      const myToken = ++audioLoadTokenRef.current;
+      setIsLoadingAudio(true);
+      setAudioLoadProgress({ loaded: 0, total: updated.tracks.length });
+      try {
+        await engine.loadProjectTracks(
+          updated.project_id,
+          updated.tracks,
+          mixStatesRef.current,
+          Date.now(),
+          (loaded, total) => {
+            if (myToken === audioLoadTokenRef.current) {
+              setAudioLoadProgress({ loaded, total });
+            }
+          },
+          versionKey
+        );
+        if (myToken === audioLoadTokenRef.current) {
+          engine.seek(nextPos);
+          if (wasPlaying) {
+            void engine.play(nextPos);
+          }
+          showToast("Pré-contagem ajustada — faixas realinhadas");
+        }
+      } catch (err) {
+        if (myToken === audioLoadTokenRef.current) {
+          showToast(getFriendlyErrorMessage(err), true);
+        }
+      } finally {
+        if (myToken === audioLoadTokenRef.current) {
+          setIsLoadingAudio(false);
+          setAudioLoadProgress(null);
+        }
+      }
+    },
+    [getVersionKey, showToast]
+  );
+
+  const regenciaAutoSave = useRegenciaAutoSave({
+    getActiveProjectId: () => activeProjectRef.current?.project_id ?? null,
+    getCommittedProject: (projectId) =>
+      projectCacheRef.current.get(projectId) ??
+      (activeProjectRef.current?.project_id === projectId ? activeProjectRef.current : null),
+    onProjectMetadataReceived: (updated) => {
+      const nextVer = bumpProjectVersion(updated.project_id);
+      void nextVer;
+      projectCacheRef.current.set(updated.project_id, updated);
+      setProjects((prev) => prev.map((p) => (p.project_id === updated.project_id ? updated : p)));
+    },
+    onCommitNonGeometry: async (updated, _prev, kind) => {
+      setActiveProject(updated);
+      setDraftCues(updated.cues);
+      setDraftRegencia(updated.config.regencia);
+      const versionKey = getVersionKey(updated.project_id);
+      await engineRef.current?.hotSwapTrack(updated.project_id, "regencia", Date.now(), versionKey);
+      if (kind === "reset") {
+        setSelectedCueId(updated.cues[0]?.id ?? null);
+      }
+    },
+    onCommitGeometry: async (updated, prev, kind) => {
+      await applyGeometryReload(updated, prev);
+      if (kind === "reset") {
+        setSelectedCueId(updated.cues[0]?.id ?? null);
+      }
+    },
+  });
+  const regenciaAutoSaveRef = useRef(regenciaAutoSave);
+  regenciaAutoSaveRef.current = regenciaAutoSave;
+
+  const hasDirtyDrafts =
+    regionsDirty || clickDirty || trimDirty || regenciaAutoSave.status === "error";
+  // Do NOT block Undo/Redo while only regência background auto-save is in flight
   const isTransitionBusy =
     isSavingRegions ||
-    isSavingCues ||
     isSavingClick ||
     isSavingTrim ||
     isSavingGuardAll ||
@@ -252,6 +413,12 @@ export const App: React.FC = () => {
     ? backgroundJobs.getActiveJobForProject(activeProject.project_id)
     : null;
 
+  useEffect(() => {
+    if (showResetCuesConfirmModal) {
+      window.setTimeout(() => resetCancelBtnRef.current?.focus(), 0);
+    }
+  }, [showResetCuesConfirmModal]);
+
   const openProjectIntoStudio = useCallback(
     async (
       proj: ProjectMap,
@@ -259,13 +426,17 @@ export const App: React.FC = () => {
       preserveMix = false,
       explicitMix?: Record<string, TrackMixState>
     ) => {
+      const prevProjId = activeProjectRef.current?.project_id ?? null;
+      if (prevProjId && prevProjId !== proj.project_id) {
+        studioHistoryRef.current.clearScope(prevProjId);
+        regenciaAutoSaveRef.current.cancelPending(prevProjId);
+      }
       projectCacheRef.current.set(proj.project_id, proj);
       setActiveProject(proj);
       setDraftRegions(proj.regions);
       setRegionsDirty(false);
       setDraftCues(proj.cues);
       setDraftRegencia(proj.config.regencia);
-      setCuesDirty(false);
       setDraftClick(proj.config.click);
       setClickDirty(false);
       setDraftTrim(proj.config.trim ?? DEFAULT_TRIM_OFF);
@@ -579,7 +750,8 @@ export const App: React.FC = () => {
     async (nextMode: AppMode) => {
       if (nextMode === appMode || isTransitionBusy) return;
       if (nextMode === "show") {
-        if (hasDirtyDrafts) {
+        const flushedOk = await regenciaAutoSaveRef.current.flush();
+        if (!flushedOk || hasDirtyDrafts) {
           setPendingGuardAction({ type: "enterShow" });
           return;
         }
@@ -607,9 +779,12 @@ export const App: React.FC = () => {
   const handleSelectProject = useCallback(
     async (id: string) => {
       if (!id || id === activeProject?.project_id) return;
-      if (appMode === "studio" && hasDirtyDrafts) {
-        setPendingGuardAction({ type: "switchProject", projectId: id });
-        return;
+      if (appMode === "studio") {
+        const flushedOk = await regenciaAutoSaveRef.current.flush();
+        if (!flushedOk || hasDirtyDrafts) {
+          setPendingGuardAction({ type: "switchProject", projectId: id });
+          return;
+        }
       }
       if (activeProject && appMode === "studio") {
         studioMixByProjectRef.current[activeProject.project_id] = mixStatesRef.current;
@@ -670,6 +845,8 @@ export const App: React.FC = () => {
         await launchReseparationNow(action.projectId, action.engine);
       } else if (action.type === "reloadActiveReseparation") {
         try {
+          studioHistoryRef.current.clearScope(action.projectId);
+          regenciaAutoSaveRef.current.cancelPending(action.projectId);
           const proj = await fetchProject(action.projectId);
           const explicit =
             appModeRef.current === "show"
@@ -704,11 +881,14 @@ export const App: React.FC = () => {
       }
       const isSameActive = activeProject?.project_id === job.project_id;
       if (isSameActive && job.kind === "reseparate") {
-        if (hasDirtyDrafts) {
+        const flushedOk = await regenciaAutoSaveRef.current.flush();
+        if (!flushedOk || hasDirtyDrafts) {
           setPendingGuardAction({ type: "reloadActiveReseparation", projectId: job.project_id });
           return;
         }
         try {
+          studioHistoryRef.current.clearScope(job.project_id);
+          regenciaAutoSaveRef.current.cancelPending(job.project_id);
           const proj = await fetchProject(job.project_id);
           const explicit =
             appMode === "show"
@@ -722,9 +902,12 @@ export const App: React.FC = () => {
         return;
       }
 
-      if (appMode === "studio" && hasDirtyDrafts) {
-        setPendingGuardAction({ type: "switchProject", projectId: job.project_id });
-        return;
+      if (appMode === "studio") {
+        const flushedOk = await regenciaAutoSaveRef.current.flush();
+        if (!flushedOk || hasDirtyDrafts) {
+          setPendingGuardAction({ type: "switchProject", projectId: job.project_id });
+          return;
+        }
       }
       if (activeProject && appMode === "studio") {
         studioMixByProjectRef.current[activeProject.project_id] = mixStatesRef.current;
@@ -744,8 +927,17 @@ export const App: React.FC = () => {
     if (!activeProject || !action) return;
     setIsSavingGuardAll(true);
     try {
-      let current = activeProject;
-      // Strict sequential order: trim -> regions -> click -> cues
+      const flushedOk = await regenciaAutoSaveRef.current.flush();
+      if (!flushedOk && regenciaAutoSaveRef.current.status === "error") {
+        regenciaAutoSaveRef.current.retry();
+        const retryOk = await regenciaAutoSaveRef.current.flush();
+        if (!retryOk) {
+          showToast("Não foi possível salvar a regência antes de continuar.", true);
+          return;
+        }
+      }
+      let current = projectCacheRef.current.get(activeProject.project_id) ?? activeProject;
+      // Strict sequential order: trim -> regions -> click (cues already flushed)
       if (trimDirty) {
         current = await updateTrim(current.project_id, draftTrim);
         bumpProjectVersion(current.project_id);
@@ -765,11 +957,6 @@ export const App: React.FC = () => {
         current = await updateClick(current.project_id, draftClick);
         bumpProjectVersion(current.project_id);
         setClickDirty(false);
-      }
-      if (cuesDirty) {
-        current = await updateCues(current.project_id, draftCues, draftRegencia ?? undefined);
-        bumpProjectVersion(current.project_id);
-        setCuesDirty(false);
       }
       projectCacheRef.current.set(current.project_id, current);
       setActiveProject(current);
@@ -796,8 +983,6 @@ export const App: React.FC = () => {
     draftClick,
     draftRegencia,
     clickDirty,
-    cuesDirty,
-    draftCues,
     bumpProjectVersion,
     executePendingGuardAction,
     showToast,
@@ -806,11 +991,11 @@ export const App: React.FC = () => {
   const handleDiscardAndProceed = useCallback(async () => {
     if (!pendingGuardAction || !activeProject) return;
     const action = pendingGuardAction;
+    regenciaAutoSaveRef.current.cancelPending(activeProject.project_id);
     setDraftRegions(activeProject.regions);
     setRegionsDirty(false);
     setDraftCues(activeProject.cues);
     setDraftRegencia(activeProject.config.regencia);
-    setCuesDirty(false);
     setDraftClick(activeProject.config.click);
     setClickDirty(false);
     setDraftTrim(activeProject.config.trim ?? DEFAULT_TRIM_OFF);
@@ -931,23 +1116,200 @@ export const App: React.FC = () => {
     }
   }, [appMode, loopRegion, selectedRegionId, activeProject]);
 
-  // Hardened keyboard shortcuts (NEVER blocked by pending tasks)
+  const applyRestoredStudioState = useCallback(
+    (state: StudioHistoryState, actionVerb: "Desfeito" | "Refeito", label: string) => {
+      const proj = activeProjectRef.current;
+      if (!proj) return;
+      if (state.domain === "regencia") {
+        const projected = recomputeCuesForRegions(state.cues, proj.regions);
+        const nextReg = cloneStudioValue(state.regencia);
+        setDraftCues(projected);
+        setDraftRegencia(nextReg);
+        regenciaAutoSaveRef.current.scheduleSave(proj.project_id, projected, nextReg, 0);
+        showToast(`${actionVerb}: ${label}`);
+      } else if (state.domain === "regions") {
+        const nextRegs = cloneStudioValue(state.regions);
+        const dirty = !studioValuesEqual(nextRegs, proj.regions);
+        setDraftRegions(nextRegs);
+        setRegionsDirty(dirty);
+        if (dirty) {
+          showToast(`${actionVerb} no rascunho — clique em Aplicar para atualizar o áudio`);
+        } else {
+          showToast(`${actionVerb}: ${label}`);
+        }
+      } else if (state.domain === "click") {
+        const nextClick = cloneStudioValue(state.click);
+        const dirty = !studioValuesEqual(nextClick, proj.config.click);
+        setDraftClick(nextClick);
+        setClickDirty(dirty);
+        if (dirty) {
+          showToast(`${actionVerb} no rascunho — clique em Aplicar para atualizar o áudio`);
+        } else {
+          showToast(`${actionVerb}: ${label}`);
+        }
+      } else if (state.domain === "trim") {
+        const nextTrim = cloneStudioValue(state.trim);
+        const dirty = !studioValuesEqual(nextTrim, proj.config.trim ?? DEFAULT_TRIM_OFF);
+        setDraftTrim(nextTrim);
+        setTrimDirty(dirty);
+        if (dirty) {
+          showToast(`${actionVerb} no rascunho — clique em Aplicar para atualizar o áudio`);
+        } else {
+          showToast(`${actionVerb}: ${label}`);
+        }
+      } else if (state.domain === "mix") {
+        const nextMix = cloneStudioValue(state.mixStates);
+        mixStatesRef.current = nextMix;
+        setMixStates(nextMix);
+        studioMixByProjectRef.current[proj.project_id] = nextMix;
+        engineRef.current?.setMixStates(nextMix);
+        masterVolumeRef.current = state.masterVolume;
+        setMasterVolume(state.masterVolume);
+        engineRef.current?.setMasterVolume(state.masterVolume);
+        showToast(`${actionVerb}: ${label}`);
+      }
+    },
+    [showToast]
+  );
+
+  const applyRestoredShowSnapshot = useCallback(
+    (snap: { plan: ShowPlan; soloMap: Record<string, boolean>; masterVolume: number }, verb: "Desfeito" | "Refeito", label: string) => {
+      // Live-Guard: never call engine.stop() during Show Mode Undo/Redo
+      showModeRef.current.restoreShowSnapshot(snap);
+      masterVolumeRef.current = snap.masterVolume;
+      setMasterVolume(snap.masterVolume);
+      engineRef.current?.setMasterVolume(snap.masterVolume);
+      const proj = activeProjectRef.current;
+      if (proj) {
+        const curItemId = showModeRef.current.activeItemId;
+        const matchedItem =
+          curItemId
+            ? (snap.plan.items.find((it) => it.id === curItemId && it.type === "song") as
+                | ShowSongItem
+                | undefined) ?? null
+            : null;
+        const baseMix: Record<string, TrackMixState> = {};
+        for (const tr of proj.tracks) {
+          const def = snap.plan.default_mix[tr.id] ?? {
+            volume: tr.default_volume,
+            pan: tr.default_pan,
+            muted: tr.muted ?? false,
+          };
+          const ov = matchedItem?.mix_overrides?.[tr.id];
+          baseMix[tr.id] = {
+            volume: ov?.volume ?? def.volume,
+            pan: ov?.pan ?? def.pan,
+            muted: ov?.muted ?? def.muted,
+            solo: Boolean(snap.soloMap[tr.id]),
+          };
+        }
+        mixStatesRef.current = baseMix;
+        setMixStates(baseMix);
+        engineRef.current?.setMixStates(baseMix);
+      }
+      showToast(`${verb}: ${label}`);
+    },
+    [showToast]
+  );
+
+  const handleGlobalUndo = useCallback(() => {
+    if (appModeRef.current === "show") {
+      const canceled = showModeRef.current.cancelShowGesture();
+      if (canceled) {
+        applyRestoredShowSnapshot(canceled, "Desfeito", "Ajuste em andamento");
+        return;
+      }
+      const entry = showModeRef.current.undoShow();
+      if (!entry) return;
+      applyRestoredShowSnapshot(entry.before, "Desfeito", entry.label);
+      return;
+    }
+
+    const hist = studioHistoryRef.current;
+    const canceled = hist.cancelGesture();
+    if (canceled && canceled.domain === "mix") {
+      applyRestoredStudioState(canceled, "Desfeito", "Ajuste de mix");
+      return;
+    }
+
+    if (isActiveProjectLocked || isTransitionBusy) {
+      // Allow pure local mix undo even while project audio is updating/re-separating
+      const entry = hist.undo();
+      if (!entry) return;
+      if (entry.before.domain === "mix") {
+        applyRestoredStudioState(entry.before, "Desfeito", entry.label);
+        return;
+      }
+      // Put project-mutating entry back by redoing without applying
+      hist.redo();
+      showToast("Aguarde a operação atual concluir para desfazer edições da música.", true);
+      return;
+    }
+
+    const entry = hist.undo();
+    if (!entry) return;
+    applyRestoredStudioState(entry.before, "Desfeito", entry.label);
+  }, [applyRestoredShowSnapshot, applyRestoredStudioState, isActiveProjectLocked, isTransitionBusy, showToast]);
+
+  const handleGlobalRedo = useCallback(() => {
+    if (appModeRef.current === "show") {
+      const entry = showModeRef.current.redoShow();
+      if (!entry) return;
+      applyRestoredShowSnapshot(entry.after, "Refeito", entry.label);
+      return;
+    }
+
+    const hist = studioHistoryRef.current;
+    if (isActiveProjectLocked || isTransitionBusy) {
+      const entry = hist.redo();
+      if (!entry) return;
+      if (entry.after.domain === "mix") {
+        applyRestoredStudioState(entry.after, "Refeito", entry.label);
+        return;
+      }
+      hist.undo();
+      showToast("Aguarde a operação atual concluir para refazer edições da música.", true);
+      return;
+    }
+
+    const entry = hist.redo();
+    if (!entry) return;
+    applyRestoredStudioState(entry.after, "Refeito", entry.label);
+  }, [applyRestoredShowSnapshot, applyRestoredStudioState, isActiveProjectLocked, isTransitionBusy, showToast]);
+
+  // Hardened keyboard shortcuts (Space, Show navigation, global Ctrl/Cmd+Z, Ctrl+Shift+Z, Ctrl+Y)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.repeat) return;
-      if (!activeProject || showImportModal || pendingGuardAction || showReseparateModal) {
+      if (
+        !activeProject ||
+        showImportModal ||
+        pendingGuardAction ||
+        showReseparateModal ||
+        showResetCuesConfirmModal
+      ) {
         return;
       }
       const target = e.target as HTMLElement | null;
       const tag = target?.tagName;
-      const isEditable =
-        tag === "INPUT" ||
-        tag === "TEXTAREA" ||
-        tag === "SELECT" ||
-        Boolean(target?.isContentEditable);
+      const isTextEditable = isTextEditableElement(target);
+      const isFormSelect = tag === "SELECT";
+
+      const key = e.key.toLowerCase();
+      const mod = e.ctrlKey || e.metaKey;
+      if (mod && !e.altKey && (key === "z" || (key === "y" && e.ctrlKey && !e.metaKey && !e.shiftKey))) {
+        if (isTextEditable) return;
+        e.preventDefault();
+        if (key === "y" || e.shiftKey) {
+          handleGlobalRedo();
+        } else {
+          handleGlobalUndo();
+        }
+        return;
+      }
 
       if (e.code === "Space") {
-        if (isEditable || tag === "BUTTON") return;
+        if (isTextEditable || isFormSelect || tag === "BUTTON") return;
         e.preventDefault();
         const now = performance.now();
         if (now - lastSpaceAtRef.current < 150) return;
@@ -960,7 +1322,7 @@ export const App: React.FC = () => {
         return;
       }
 
-      if (appMode === "show" && !isEditable) {
+      if (appMode === "show" && !isTextEditable && !isFormSelect) {
         if (e.code === "ArrowUp") {
           e.preventDefault();
           handlePrevShowSong();
@@ -978,8 +1340,11 @@ export const App: React.FC = () => {
     showImportModal,
     pendingGuardAction,
     showReseparateModal,
+    showResetCuesConfirmModal,
     handlePrevShowSong,
     handleNextShowSong,
+    handleGlobalUndo,
+    handleGlobalRedo,
   ]);
 
   const overrideTrackIds = useMemo(() => {
@@ -990,35 +1355,154 @@ export const App: React.FC = () => {
 
   const handleChangeMix = useCallback(
     (trackId: string, patch: Partial<TrackMixState>) => {
+      const trName =
+        activeProject?.tracks.find((t) => t.id === trackId)?.name ?? trackId;
       if (appMode === "show" && activeProject) {
-        const nextMix = showMode.applyShowMixChange(trackId, patch, activeProject);
+        const nextMix = showMode.applyShowMixChange(trackId, patch, activeProject, {
+          skipHistory: showGestureActiveRef.current,
+          currentSoloMap: extractSoloMap(mixStatesRef.current),
+          masterVolume: masterVolumeRef.current,
+        });
         mixStatesRef.current = nextMix;
         setMixStates(nextMix);
         engineRef.current?.setMixStates(nextMix);
         return;
       }
-      setMixStates((prev) => {
-        const next = {
-          ...prev,
-          [trackId]: {
-            ...(prev[trackId] ?? { volume: 0.85, pan: 0, muted: false, solo: false }),
-            ...patch,
-          },
-        };
-        mixStatesRef.current = next;
-        if (activeProject) {
-          studioMixByProjectRef.current[activeProject.project_id] = next;
+      const beforeMix = mixStatesRef.current;
+      const beforeMaster = masterVolumeRef.current;
+      const next: Record<string, TrackMixState> = {
+        ...beforeMix,
+        [trackId]: {
+          ...(beforeMix[trackId] ?? { volume: 0.85, pan: 0, muted: false, solo: false }),
+          ...patch,
+        },
+      };
+      mixStatesRef.current = next;
+      setMixStates(next);
+      if (activeProject) {
+        studioMixByProjectRef.current[activeProject.project_id] = next;
+      }
+      engineRef.current?.setMixStates(next);
+
+      if (!studioHistoryRef.current.hasActiveGesture()) {
+        if (patch.muted !== undefined || patch.solo !== undefined) {
+          studioHistoryRef.current.pushMix(
+            patch.muted !== undefined ? `Alternar mute (${trName})` : `Alternar solo (${trName})`,
+            { mixStates: beforeMix, masterVolume: beforeMaster },
+            { mixStates: next, masterVolume: beforeMaster }
+          );
+        } else {
+          const field = patch.volume !== undefined ? "volume" : "pan";
+          studioHistoryRef.current.recordMixCoalesced(
+            `mix:${trackId}:${field}`,
+            patch.volume !== undefined ? `Ajustar volume (${trName})` : `Ajustar balanço (${trName})`,
+            { mixStates: beforeMix, masterVolume: beforeMaster },
+            { mixStates: next, masterVolume: beforeMaster }
+          );
         }
-        engineRef.current?.setMixStates(next);
-        return next;
-      });
+      }
     },
     [appMode, activeProject, showMode]
   );
 
+  const showGestureActiveRef = useRef(false);
+
+  const handleMixGestureStart = useCallback(
+    (key: string) => {
+      if (appModeRef.current === "show") {
+        showGestureActiveRef.current = true;
+        showModeRef.current.beginShowGesture(
+          key,
+          extractSoloMap(mixStatesRef.current),
+          masterVolumeRef.current
+        );
+      } else {
+        studioHistoryRef.current.beginMixGesture(key, {
+          mixStates: mixStatesRef.current,
+          masterVolume: masterVolumeRef.current,
+        });
+      }
+    },
+    []
+  );
+
+  const handleMixGestureEnd = useCallback((key: string, label: string) => {
+    if (appModeRef.current === "show") {
+      showGestureActiveRef.current = false;
+      showModeRef.current.commitShowGesture(
+        key,
+        label,
+        extractSoloMap(mixStatesRef.current),
+        masterVolumeRef.current
+      );
+    } else {
+      studioHistoryRef.current.commitMixGesture(key, label, {
+        mixStates: mixStatesRef.current,
+        masterVolume: masterVolumeRef.current,
+      });
+    }
+  }, []);
+
+  const handleMasterGestureStart = useCallback(() => {
+    if (appModeRef.current === "show") {
+      showGestureActiveRef.current = true;
+      showModeRef.current.beginShowGesture(
+        "masterVolume",
+        extractSoloMap(mixStatesRef.current),
+        masterVolumeRef.current
+      );
+    } else {
+      studioHistoryRef.current.beginMixGesture("masterVolume", {
+        mixStates: mixStatesRef.current,
+        masterVolume: masterVolumeRef.current,
+      });
+    }
+  }, []);
+
+  const handleMasterGestureEnd = useCallback(() => {
+    if (appModeRef.current === "show") {
+      showGestureActiveRef.current = false;
+      showModeRef.current.commitShowGesture(
+        "masterVolume",
+        "Ajustar volume geral",
+        extractSoloMap(mixStatesRef.current),
+        masterVolumeRef.current
+      );
+    } else {
+      studioHistoryRef.current.commitMixGesture("masterVolume", "Ajustar volume geral", {
+        mixStates: mixStatesRef.current,
+        masterVolume: masterVolumeRef.current,
+      });
+    }
+  }, []);
+
+  const handleMasterVolumeChange = useCallback((v: number) => {
+    const beforeMaster = masterVolumeRef.current;
+    masterVolumeRef.current = v;
+    setMasterVolume(v);
+    engineRef.current?.setMasterVolume(v);
+    if (appModeRef.current === "show") {
+      if (!showGestureActiveRef.current) {
+        showModeRef.current.recordShowMasterVolume(
+          beforeMaster,
+          v,
+          extractSoloMap(mixStatesRef.current)
+        );
+      }
+    } else if (!studioHistoryRef.current.hasActiveGesture()) {
+      studioHistoryRef.current.recordMixCoalesced(
+        "mix:masterVolume",
+        "Ajustar volume geral",
+        { mixStates: mixStatesRef.current, masterVolume: beforeMaster },
+        { mixStates: mixStatesRef.current, masterVolume: v }
+      );
+    }
+  }, []);
+
   const handleApplyStageSplit = () => {
     if (!activeProject) return;
-    const next: Record<string, TrackMixState> = { ...mixStates };
+    const beforeMix = mixStatesRef.current;
+    const next: Record<string, TrackMixState> = { ...beforeMix };
     activeProject.tracks.forEach((tr) => {
       const cur = next[tr.id] ?? { volume: tr.default_volume, pan: 0, muted: false, solo: false };
       next[tr.id] = { ...cur, pan: tr.category === "guide" ? -1.0 : 1.0 };
@@ -1027,16 +1511,22 @@ export const App: React.FC = () => {
     setMixStates(next);
     engineRef.current?.setMixStates(next);
     if (appMode === "show") {
-      showMode.applyShowPresetAllTracks(next, activeProject);
+      showMode.applyShowPresetAllTracks(next, activeProject, "Aplicar saída de palco E/D", masterVolumeRef.current);
     } else {
       studioMixByProjectRef.current[activeProject.project_id] = next;
+      studioHistoryRef.current.pushMix(
+        "Aplicar saída de palco E/D",
+        { mixStates: beforeMix, masterVolume: masterVolumeRef.current },
+        { mixStates: next, masterVolume: masterVolumeRef.current }
+      );
     }
     showToast("Saída de palco aplicada: Click e Regência à esquerda, faixas à direita.");
   };
 
   const handleResetStereoPan = () => {
     if (!activeProject) return;
-    const next: Record<string, TrackMixState> = { ...mixStates };
+    const beforeMix = mixStatesRef.current;
+    const next: Record<string, TrackMixState> = { ...beforeMix };
     activeProject.tracks.forEach((tr) => {
       const cur = next[tr.id] ?? { volume: tr.default_volume, pan: 0, muted: false, solo: false };
       next[tr.id] = { ...cur, pan: 0.0 };
@@ -1045,9 +1535,14 @@ export const App: React.FC = () => {
     setMixStates(next);
     engineRef.current?.setMixStates(next);
     if (appMode === "show") {
-      showMode.applyShowPresetAllTracks(next, activeProject);
+      showMode.applyShowPresetAllTracks(next, activeProject, "Centralizar balanço", masterVolumeRef.current);
     } else {
       studioMixByProjectRef.current[activeProject.project_id] = next;
+      studioHistoryRef.current.pushMix(
+        "Centralizar balanço",
+        { mixStates: beforeMix, masterVolume: masterVolumeRef.current },
+        { mixStates: next, masterVolume: masterVolumeRef.current }
+      );
     }
     showToast("Saída centralizada em estéreo padrão.");
   };
@@ -1057,12 +1552,101 @@ export const App: React.FC = () => {
       cueId: string,
       patch: Pick<CueEvent, "event_bar" | "event_beat" | "time_quant" | "speak_time_quant">
     ) => {
-      if (isActiveProjectLocked) return;
-      setDraftCues((prev) => prev.map((c) => (c.id === cueId ? { ...c, ...patch } : c)));
-      setCuesDirty(true);
+      if (!activeProject || isActiveProjectLocked || regionsDirtyRef.current || !draftRegenciaRef.current) return;
+      const beforeCues = draftCuesRef.current;
+      const regSettings = draftRegenciaRef.current;
+      const nextCues = beforeCues.map((c) => (c.id === cueId ? { ...c, ...patch } : c));
+      studioHistoryRef.current.pushRegencia(
+        "Mover aviso",
+        { cues: beforeCues, regencia: regSettings },
+        { cues: nextCues, regencia: regSettings }
+      );
+      setDraftCues(nextCues);
+      regenciaAutoSaveRef.current.scheduleSave(activeProject.project_id, nextCues, regSettings, 0);
     },
-    [isActiveProjectLocked]
+    [activeProject, isActiveProjectLocked]
   );
+
+  const handleChangeCues = useCallback(
+    (nextCues: CueEvent[], meta: CueEditMeta) => {
+      if (!activeProject || isActiveProjectLocked || regionsDirtyRef.current || !draftRegenciaRef.current) return;
+      const beforeCues = draftCuesRef.current;
+      const regSettings = draftRegenciaRef.current;
+      if (meta.bucketKey) {
+        studioHistoryRef.current.recordRegenciaCoalesced(
+          meta.bucketKey,
+          meta.label,
+          { cues: beforeCues, regencia: regSettings },
+          { cues: nextCues, regencia: regSettings }
+        );
+      } else {
+        studioHistoryRef.current.pushRegencia(
+          meta.label,
+          { cues: beforeCues, regencia: regSettings },
+          { cues: nextCues, regencia: regSettings }
+        );
+      }
+      setDraftCues(nextCues);
+      regenciaAutoSaveRef.current.scheduleSave(
+        activeProject.project_id,
+        nextCues,
+        regSettings,
+        meta.debounceMs
+      );
+    },
+    [activeProject, isActiveProjectLocked]
+  );
+
+  const handleChangeRegenciaSettings = useCallback(
+    (nextReg: RegenciaSettings, meta: CueEditMeta) => {
+      if (!activeProject || isActiveProjectLocked || regionsDirtyRef.current || !draftRegenciaRef.current) return;
+      const beforeReg = draftRegenciaRef.current;
+      const cuesNow = draftCuesRef.current;
+      if (meta.bucketKey) {
+        studioHistoryRef.current.recordRegenciaCoalesced(
+          meta.bucketKey,
+          meta.label,
+          { cues: cuesNow, regencia: beforeReg },
+          { cues: cuesNow, regencia: nextReg }
+        );
+      } else {
+        studioHistoryRef.current.pushRegencia(
+          meta.label,
+          { cues: cuesNow, regencia: beforeReg },
+          { cues: cuesNow, regencia: nextReg }
+        );
+      }
+      setDraftRegencia(nextReg);
+      regenciaAutoSaveRef.current.scheduleSave(
+        activeProject.project_id,
+        cuesNow,
+        nextReg,
+        meta.debounceMs
+      );
+    },
+    [activeProject, isActiveProjectLocked]
+  );
+
+  const handleConfirmResetCues = useCallback(async () => {
+    setShowResetCuesConfirmModal(false);
+    if (!activeProject || isActiveProjectLocked || regionsDirtyRef.current || !draftRegenciaRef.current) return;
+    const beforeCues = cloneStudioValue(draftCuesRef.current);
+    const beforeReg = cloneStudioValue(draftRegenciaRef.current);
+    const updated = await regenciaAutoSaveRef.current.resetCues(activeProject.project_id, beforeReg);
+    if (updated) {
+      studioHistoryRef.current.pushRegencia(
+        "Restaurar avisos automáticos",
+        { cues: beforeCues, regencia: beforeReg },
+        { cues: updated.cues, regencia: updated.config.regencia }
+      );
+      showToast("Mapa de regência restaurado!");
+    } else {
+      showToast(
+        regenciaAutoSaveRef.current.errorMessage ?? "Não foi possível restaurar os avisos.",
+        true
+      );
+    }
+  }, [activeProject, isActiveProjectLocked, showToast]);
 
   const handleUploadFile = async (
     file: File,
@@ -1129,6 +1713,7 @@ export const App: React.FC = () => {
 
   const handleStartReseparate = async () => {
     if (!activeProject || isActiveProjectLocked) return;
+    await regenciaAutoSaveRef.current.flush();
     if (hasDirtyDrafts) {
       await handleSaveAllAndProceed({
         type: "startReseparation",
@@ -1144,6 +1729,7 @@ export const App: React.FC = () => {
     if (!activeProject || isActiveProjectLocked) return;
     setIsSavingRegions(true);
     try {
+      await regenciaAutoSaveRef.current.flush();
       const updated = await updateRegions(
         activeProject.project_id,
         draftRegions,
@@ -1161,47 +1747,11 @@ export const App: React.FC = () => {
     }
   };
 
-  const handleApplyRegencia = async () => {
-    if (!activeProject || isActiveProjectLocked) return;
-    setIsSavingCues(true);
-    try {
-      const prevDur = activeProject.total_duration_sec;
-      const prevLead = activeProject.count_in_duration_sec;
-      const updated = await updateCues(
-        activeProject.project_id,
-        draftCues,
-        draftRegencia ?? undefined
-      );
-      bumpProjectVersion(updated.project_id);
-      projectCacheRef.current.set(updated.project_id, updated);
-      setProjects((prev) => prev.map((p) => (p.project_id === updated.project_id ? updated : p)));
-      const geometryChanged =
-        Math.abs(updated.total_duration_sec - prevDur) > 0.001 ||
-        Math.abs(updated.count_in_duration_sec - prevLead) > 0.001 ||
-        (updated.lead_in_bars ?? updated.count_in_bars) !==
-          (activeProject.lead_in_bars ?? activeProject.count_in_bars);
-      if (geometryChanged) {
-        await openProjectIntoStudio(updated, Date.now(), true);
-        showToast("Regência e contagem inicial atualizadas!");
-      } else {
-        setActiveProject(updated);
-        setDraftCues(updated.cues);
-        setDraftRegencia(updated.config.regencia);
-        setCuesDirty(false);
-        await engineRef.current?.reloadSingleTrack(updated.project_id, "regencia", Date.now());
-        showToast("Faixa de Regência atualizada!");
-      }
-    } catch (err) {
-      showToast(getFriendlyErrorMessage(err), true);
-    } finally {
-      setIsSavingCues(false);
-    }
-  };
-
   const handleApplyClick = async () => {
     if (!activeProject || !draftClick || isActiveProjectLocked) return;
     setIsSavingClick(true);
     try {
+      await regenciaAutoSaveRef.current.flush();
       const prevDur = activeProject.total_duration_sec;
       const prevLead = activeProject.count_in_duration_sec;
       const updated = await updateClick(activeProject.project_id, draftClick);
@@ -1214,12 +1764,17 @@ export const App: React.FC = () => {
         (updated.lead_in_bars ?? updated.count_in_bars) !==
           (activeProject.lead_in_bars ?? activeProject.count_in_bars);
       if (geometryChanged) {
-        await openProjectIntoStudio(updated, Date.now(), true);
+        await applyGeometryReload(updated, activeProject);
       } else {
         setActiveProject(updated);
         setDraftClick(updated.config.click);
         setClickDirty(false);
-        await engineRef.current?.reloadSingleTrack(updated.project_id, "click", Date.now());
+        await engineRef.current?.hotSwapTrack(
+          updated.project_id,
+          "click",
+          Date.now(),
+          getVersionKey(updated.project_id)
+        );
       }
       showToast("Faixa de Click atualizada!");
     } catch (err) {
@@ -1233,6 +1788,7 @@ export const App: React.FC = () => {
     if (!activeProject || isActiveProjectLocked) return;
     setIsSavingTrim(true);
     try {
+      await regenciaAutoSaveRef.current.flush();
       if (clickDirty && draftClick) {
         await updateClick(activeProject.project_id, draftClick);
       }
@@ -1262,6 +1818,7 @@ export const App: React.FC = () => {
     if (!activeProject || isActiveProjectLocked) return;
     setIsExporting(true);
     try {
+      await regenciaAutoSaveRef.current.flush();
       const res = await exportMultitrack(activeProject.project_id, req);
       setLastExport(res);
       showToast(`Exportação concluída (${res.files.length} arquivos prontos)!`);
@@ -1335,10 +1892,9 @@ export const App: React.FC = () => {
           if (appMode === "studio") setLoopRegion((v) => !v);
         }}
         masterVolume={masterVolume}
-        onMasterVolumeChange={(v) => {
-          setMasterVolume(v);
-          engineRef.current?.setMasterVolume(v);
-        }}
+        onMasterVolumeChange={handleMasterVolumeChange}
+        onMasterGestureStart={handleMasterGestureStart}
+        onMasterGestureEnd={handleMasterGestureEnd}
       />
 
       {audioCtxState === "suspended" && activeProject && (
@@ -1373,6 +1929,8 @@ export const App: React.FC = () => {
             mixStates={mixStates}
             overrideTrackIds={overrideTrackIds}
             onChangeMix={handleChangeMix}
+            onMixGestureStart={handleMixGestureStart}
+            onMixGestureEnd={handleMixGestureEnd}
             onApplyStageSplit={handleApplyStageSplit}
             onResetStereoPan={handleResetStereoPan}
             currentTime={currentTime}
@@ -1393,7 +1951,12 @@ export const App: React.FC = () => {
             }}
             onMoveCue={appMode === "studio" && !isActiveProjectLocked ? handleMoveCue : undefined}
             regionsDirty={regionsDirty}
-            cuesDirty={cuesDirty}
+            canUndo={studioHistory.canUndo}
+            canRedo={studioHistory.canRedo}
+            undoLabel={studioHistory.undoLabel}
+            redoLabel={studioHistory.redoLabel}
+            onUndo={handleGlobalUndo}
+            onRedo={handleGlobalRedo}
             onSeek={(sec) => {
               if (appMode === "show" && isPlaying) return;
               engineRef.current?.seek(sec);
@@ -1413,6 +1976,8 @@ export const App: React.FC = () => {
               onNextSong={handleNextShowSong}
               onResetOverridesAndApply={handleResetOverridesAndApply}
               onPromoteMixToShow={handlePromoteMixToShow}
+              onUndoShow={handleGlobalUndo}
+              onRedoShow={handleGlobalRedo}
             />
           ) : (
             <aside className="inspector-panel">
@@ -1431,7 +1996,9 @@ export const App: React.FC = () => {
                   onClick={() => setInspectorTab("cues")}
                 >
                   <Mic size={13} /> Regência
-                  {cuesDirty && <span className="inspector-tab-dirty-dot" title="Alterações não salvas" />}
+                  {regenciaAutoSave.status === "error" && (
+                    <span className="inspector-tab-dirty-dot" title="Erro ao atualizar regência" />
+                  )}
                 </button>
                 <button
                   id="tab-export"
@@ -1501,8 +2068,24 @@ export const App: React.FC = () => {
                     readOnly={isActiveProjectLocked}
                     onSelectRegion={setSelectedRegionId}
                     onChangeRegions={(regs) => {
+                      const before = draftRegionsRef.current;
+                      const sameLen = before.length === regs.length;
+                      if (sameLen) {
+                        studioHistoryRef.current.recordRegionsCoalesced(
+                          "regions:edit",
+                          "Editar partes da música",
+                          before,
+                          regs
+                        );
+                      } else {
+                        studioHistoryRef.current.pushRegions(
+                          regs.length > before.length ? "Dividir região" : "Mesclar regiões",
+                          before,
+                          regs
+                        );
+                      }
                       setDraftRegions(regs);
-                      setRegionsDirty(true);
+                      setRegionsDirty(!studioValuesEqual(regs, activeProject!.regions));
                     }}
                     onApplyQuantization={() => void handleApplyQuantization()}
                   />
@@ -1522,21 +2105,19 @@ export const App: React.FC = () => {
                     extraAnnouncementBars={activeProject!.extra_announcement_bars ?? 0}
                     regenciaSettings={draftRegencia}
                     voices={health?.voices ?? []}
-                    dirty={cuesDirty}
-                    isSaving={isSavingCues}
+                    autoSaveStatus={regenciaAutoSave.status}
+                    autoSaveError={regenciaAutoSave.errorMessage}
+                    regionsDirty={regionsDirty}
+                    isResettingCues={regenciaAutoSave.isResetting}
                     readOnly={isActiveProjectLocked}
                     onSelectCue={setSelectedCueId}
                     onSeekToCue={(cue) => engineRef.current?.seek(Math.max(0, cue.speak_time_quant - 0.5))}
-                    onChangeCues={(c) => {
-                      setDraftCues(c);
-                      setCuesDirty(true);
-                    }}
-                    onChangeRegenciaSettings={(rs) => {
-                      setDraftRegencia(rs);
-                      setCuesDirty(true);
-                    }}
+                    onChangeCues={handleChangeCues}
+                    onChangeRegenciaSettings={handleChangeRegenciaSettings}
                     onPreviewVoice={(txt) => void handlePreviewVoice(txt)}
-                    onApplyRegencia={() => void handleApplyRegencia()}
+                    onFlushAutoSave={() => void regenciaAutoSave.flush()}
+                    onRetryAutoSave={() => regenciaAutoSave.retry()}
+                    onRequestResetCues={() => setShowResetCuesConfirmModal(true)}
                   />
                 )}
 
@@ -1553,12 +2134,23 @@ export const App: React.FC = () => {
                     readOnly={isActiveProjectLocked}
                     lastExport={lastExport}
                     onChangeClickSettings={(cs) => {
+                      const before = draftClickRef.current;
+                      if (before) {
+                        studioHistoryRef.current.pushClick("Alterar configurações do click", before, cs);
+                      }
                       setDraftClick(cs);
-                      setClickDirty(true);
+                      setClickDirty(!studioValuesEqual(cs, activeProject!.config.click));
                     }}
                     onChangeTrimSettings={(ts) => {
+                      const before = draftTrimRef.current;
+                      studioHistoryRef.current.recordTrimCoalesced(
+                        "trim:edit",
+                        "Ajustar corte de silêncio",
+                        before,
+                        ts
+                      );
                       setDraftTrim(ts);
-                      setTrimDirty(true);
+                      setTrimDirty(!studioValuesEqual(ts, activeProject!.config.trim ?? DEFAULT_TRIM_OFF));
                     }}
                     onApplyClick={() => void handleApplyClick()}
                     onApplyTrim={() => void handleApplyTrim()}
@@ -1669,6 +2261,37 @@ export const App: React.FC = () => {
                     : hasDirtyDrafts
                       ? "Salvar alterações e iniciar"
                       : "Iniciar separação"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {showResetCuesConfirmModal && activeProject && (
+        <div className="modal-backdrop">
+          <div className="processing-card">
+            <h2 style={{ fontSize: 16, fontWeight: 700 }}>Restaurar avisos automáticos</h2>
+            <p style={{ fontSize: 12.5, color: "var(--text-secondary)", lineHeight: 1.5 }}>
+              Isso substituirá todos os avisos manuais de <strong>{activeProject.title}</strong>{" "}
+              pelos avisos detectados automaticamente a partir das partes atuais. A voz e as opções
+              da regência serão preservadas, e você poderá desfazer com <code>Ctrl+Z</code>.
+            </p>
+            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+              <button
+                ref={resetCancelBtnRef}
+                type="button"
+                className="btn btn-secondary"
+                onClick={() => setShowResetCuesConfirmModal(false)}
+              >
+                Cancelar
+              </button>
+              <button
+                id="btn-confirm-reset-cues"
+                type="button"
+                className="btn btn-primary"
+                onClick={() => void handleConfirmResetCues()}
+              >
+                Restaurar avisos
               </button>
             </div>
           </div>

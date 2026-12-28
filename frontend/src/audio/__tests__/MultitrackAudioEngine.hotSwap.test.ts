@@ -1,0 +1,154 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { MultitrackAudioEngine } from "../MultitrackAudioEngine";
+import type { StemTrackInfo, TrackMixState } from "../../types";
+
+class FakeParam {
+  value = 1;
+  setValueAtTime = vi.fn((v: number) => {
+    this.value = v;
+  });
+  linearRampToValueAtTime = vi.fn((v: number) => {
+    this.value = v;
+  });
+  setTargetAtTime = vi.fn((v: number) => {
+    this.value = v;
+  });
+  cancelScheduledValues = vi.fn();
+}
+
+class FakeGainNode {
+  gain = new FakeParam();
+  connect = vi.fn();
+  disconnect = vi.fn();
+}
+
+class FakePannerNode {
+  pan = new FakeParam();
+  connect = vi.fn();
+  disconnect = vi.fn();
+}
+
+class FakeSourceNode {
+  buffer: AudioBuffer | null = null;
+  onended: (() => void) | null = null;
+  connect = vi.fn();
+  disconnect = vi.fn();
+  start = vi.fn();
+  stop = vi.fn();
+}
+
+const createdSources: FakeSourceNode[] = [];
+
+class FakeAudioContext {
+  currentTime = 1.0;
+  state: AudioContextState = "running";
+  destination = {};
+  onstatechange: (() => void) | null = null;
+  createGain = () => new FakeGainNode();
+  createStereoPanner = () => new FakePannerNode();
+  createBufferSource = () => {
+    const s = new FakeSourceNode();
+    createdSources.push(s);
+    return s;
+  };
+  decodeAudioData = vi.fn(async () => ({
+    duration: 30,
+    numberOfChannels: 2,
+    length: 30 * 44100,
+  }));
+  resume = vi.fn(async () => {});
+  close = vi.fn(async () => {});
+}
+
+describe("MultitrackAudioEngine hotSwapTrack & authKey", () => {
+  beforeEach(() => {
+    createdSources.length = 0;
+    vi.stubGlobal("AudioContext", FakeAudioContext);
+    vi.stubGlobal("requestAnimationFrame", vi.fn(() => 1));
+    vi.stubGlobal("cancelAnimationFrame", vi.fn());
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => ({
+        ok: true,
+        arrayBuffer: async () => new ArrayBuffer(16),
+      }))
+    );
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it("hot-swaps regencia during playback without pausing drums and avoids regencia as authKey", async () => {
+    const endedCb = vi.fn();
+    const engine = new MultitrackAudioEngine(undefined, endedCb);
+
+    const tracks: StemTrackInfo[] = [
+      { id: "drums", name: "Bateria", category: "stem", color: "#fff", filename: "drums.wav", duration_sec: 30, default_volume: 1, default_pan: 0, muted: false, solo: false, peaks: [] },
+      { id: "regencia", name: "Regência", category: "guide", color: "#0ff", filename: "regencia.wav", duration_sec: 30, default_volume: 1, default_pan: 0, muted: false, solo: false, peaks: [] },
+    ];
+    const mix: Record<string, TrackMixState> = {
+      drums: { volume: 1, pan: 0, muted: false, solo: false },
+      regencia: { volume: 1, pan: 0, muted: false, solo: false },
+    };
+
+    await engine.loadProjectTracks("p1", tracks, mix, 1, undefined, "v1");
+    await engine.play(0);
+
+    expect(createdSources.length).toBe(2);
+    const drumsSrc = createdSources[0];
+    const regSrc = createdSources[1];
+    // authKey MUST be attached to drums, NOT regencia
+    expect(drumsSrc.onended).toBeTypeOf("function");
+    expect(regSrc.onended).toBeNull();
+
+    await engine.hotSwapTrack("p1", "regencia", 2, "v2");
+
+    // Band playback MUST stay running and drums source MUST NOT be stopped
+    expect(engine.getPlaying()).toBe(true);
+    expect(drumsSrc.stop).not.toHaveBeenCalled();
+    // Old regencia source stopped cleanly after 5ms crossfade; new source started
+    expect(regSrc.stop).toHaveBeenCalledTimes(1);
+    expect(createdSources.length).toBe(3);
+  });
+
+  it("ignores stale hotSwapTrack completion after project switch", async () => {
+    const engine = new MultitrackAudioEngine();
+    const tracks: StemTrackInfo[] = [
+      { id: "drums", name: "Bateria", category: "stem", color: "#fff", filename: "drums.wav", duration_sec: 30, default_volume: 1, default_pan: 0, muted: false, solo: false, peaks: [] },
+      { id: "regencia", name: "Regência", category: "guide", color: "#0ff", filename: "regencia.wav", duration_sec: 30, default_volume: 1, default_pan: 0, muted: false, solo: false, peaks: [] },
+    ];
+    const mix: Record<string, TrackMixState> = {
+      drums: { volume: 1, pan: 0, muted: false, solo: false },
+      regencia: { volume: 1, pan: 0, muted: false, solo: false },
+    };
+    await engine.loadProjectTracks("p1", tracks, mix, 1, undefined, "v1");
+
+    let resolveSwap!: (res: { ok: boolean; arrayBuffer: () => Promise<ArrayBuffer> }) => void;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(
+        () =>
+          new Promise((r) => {
+            resolveSwap = r;
+          })
+      )
+    );
+
+    const swapPromise = engine.hotSwapTrack("p1", "regencia", 2, "v2");
+
+    // Switch to project p2 while p1 swap is in flight
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => ({ ok: true, arrayBuffer: async () => new ArrayBuffer(16) }))
+    );
+    await engine.loadProjectTracks("p2", tracks, mix, 3, undefined, "v1");
+
+    resolveSwap({ ok: true, arrayBuffer: async () => new ArrayBuffer(16) });
+    await swapPromise;
+
+    expect(engine.getPlaying()).toBe(false);
+    expect(createdSources.length).toBe(0);
+  });
+});

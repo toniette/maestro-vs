@@ -2149,3 +2149,79 @@ input[type="range"].studio-slider.amber::-webkit-slider-thumb {
 .readonly-fieldset:disabled {
   opacity: 0.72;
 }
+
+/* ===================== AUTO-SAVE, UNDO/REDO & REGÊNCIA RESET ===================== */
+
+.regencia-autosave-bar {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 28px;
+  padding: 4px 10px;
+  border-radius: var(--radius-sm);
+  font-size: 11.5px;
+  font-weight: 600;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
+}
+
+.regencia-autosave-bar.status-idle .autosave-idle-hint {
+  color: var(--text-muted);
+  font-weight: 500;
+}
+
+.regencia-autosave-bar.status-saving,
+.regencia-autosave-bar.status-realigning {
+  background: rgba(245, 158, 11, 0.1);
+  border-color: rgba(245, 158, 11, 0.32);
+  color: #fde68a;
+}
+
+.regencia-autosave-bar.status-saved {
+  background: rgba(16, 185, 129, 0.1);
+  border-color: rgba(16, 185, 129, 0.35);
+  color: #6ee7b7;
+}
+
+.regencia-autosave-bar.status-error {
+  background: rgba(239, 68, 68, 0.12);
+  border-color: rgba(239, 68, 68, 0.4);
+  color: #fca5a5;
+  justify-content: space-between;
+}
+
+.regions-lock-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  background: rgba(245, 158, 11, 0.11);
+  border: 1px solid rgba(245, 158, 11, 0.38);
+  color: #fde68a;
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+
+.history-btn-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.history-btn-group .btn-icon {
+  width: 26px;
+  height: 26px;
+  padding: 0;
+}
+
+@keyframes maestro-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.spin {
+  animation: maestro-spin 0.9s linear infinite;
+}

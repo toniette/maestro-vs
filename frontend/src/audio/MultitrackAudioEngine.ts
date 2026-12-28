@@ -6,6 +6,7 @@ interface LoadedTrack {
   gainNode: GainNode;
   panNode: StereoPannerNode;
   source?: AudioBufferSourceNode;
+  fadeGain?: GainNode;
 }
 
 interface PreloadedSlot {
@@ -46,6 +47,9 @@ export class MultitrackAudioEngine {
   private loadGen = 0;
   private playbackGen = 0;
 
+  private hotSwapAborts: Map<string, AbortController> = new Map();
+  private hotSwapGens: Map<string, number> = new Map();
+
   private isPlaying = false;
   private startCtxTime = 0;
   private startOffsetSec = 0;
@@ -85,7 +89,18 @@ export class MultitrackAudioEngine {
     return this.ctx;
   }
 
+  private abortAllHotSwaps(): void {
+    for (const ab of this.hotSwapAborts.values()) {
+      ab.abort();
+    }
+    this.hotSwapAborts.clear();
+    for (const [k, v] of this.hotSwapGens.entries()) {
+      this.hotSwapGens.set(k, v + 1);
+    }
+  }
+
   private disposeActiveTracks(): void {
+    this.abortAllHotSwaps();
     for (const tr of this.tracks.values()) {
       try {
         if (tr.source) {
@@ -93,6 +108,10 @@ export class MultitrackAudioEngine {
           tr.source.stop();
           tr.source.buffer = null;
           tr.source.disconnect();
+        }
+        if (tr.fadeGain) {
+          tr.fadeGain.disconnect();
+          tr.fadeGain = undefined;
         }
         tr.gainNode.disconnect();
         tr.panNode.disconnect();
@@ -292,20 +311,57 @@ export class MultitrackAudioEngine {
     }
   }
 
-  async reloadSingleTrack(projectId: string, trackId: string, cacheBust: number): Promise<void> {
-    const wasPlaying = this.isPlaying;
-    const pos = this.getCurrentTime();
-    if (wasPlaying) this.pause();
+  async hotSwapTrack(
+    projectId: string,
+    trackId: string,
+    cacheBust: number,
+    versionKey?: string
+  ): Promise<void> {
+    this.hotSwapAborts.get(trackId)?.abort();
+    const abort = new AbortController();
+    this.hotSwapAborts.set(trackId, abort);
+    const mySwapGen = (this.hotSwapGens.get(trackId) ?? 0) + 1;
+    this.hotSwapGens.set(trackId, mySwapGen);
+    const expectedLoadGen = this.loadGen;
 
     const ctx = this.ensureContext();
-    const res = await fetch(trackWavUrl(projectId, trackId, cacheBust));
-    if (!res.ok) {
-      throw new Error("Não foi possível atualizar a faixa de áudio.");
+    let audioBuf: AudioBuffer;
+    try {
+      const res = await fetch(trackWavUrl(projectId, trackId, cacheBust), {
+        signal: abort.signal,
+      });
+      if (!res.ok) {
+        throw new Error("Não foi possível atualizar a faixa de áudio.");
+      }
+      const arrBuf = await res.arrayBuffer();
+      if (
+        abort.signal.aborted ||
+        mySwapGen !== this.hotSwapGens.get(trackId) ||
+        expectedLoadGen !== this.loadGen ||
+        this.activeProjectId !== projectId
+      ) {
+        return;
+      }
+      audioBuf = await ctx.decodeAudioData(arrBuf);
+    } catch (err) {
+      if (abort.signal.aborted || mySwapGen !== this.hotSwapGens.get(trackId)) return;
+      throw err;
+    } finally {
+      if (this.hotSwapAborts.get(trackId) === abort) {
+        this.hotSwapAborts.delete(trackId);
+      }
     }
-    const arrBuf = await res.arrayBuffer();
-    const audioBuf = await ctx.decodeAudioData(arrBuf);
 
-    const existing = this.tracks.get(trackId);
+    if (
+      abort.signal.aborted ||
+      mySwapGen !== this.hotSwapGens.get(trackId) ||
+      expectedLoadGen !== this.loadGen ||
+      this.activeProjectId !== projectId
+    ) {
+      return;
+    }
+
+    let existing = this.tracks.get(trackId);
     if (existing) {
       existing.buffer = audioBuf;
     } else {
@@ -313,8 +369,10 @@ export class MultitrackAudioEngine {
       const panNode = ctx.createStereoPanner();
       gainNode.connect(panNode);
       panNode.connect(this.masterGain!);
-      this.tracks.set(trackId, { buffer: audioBuf, gainNode, panNode });
+      existing = { buffer: audioBuf, gainNode, panNode };
+      this.tracks.set(trackId, existing);
     }
+
     let maxDur = 0;
     let totalBytes = 0;
     for (const tr of this.tracks.values()) {
@@ -323,9 +381,69 @@ export class MultitrackAudioEngine {
     }
     this.durationSec = maxDur || audioBuf.duration;
     this.activeBytes = totalBytes;
+    if (versionKey !== undefined) {
+      this.activeVersionKey = versionKey;
+    }
     this.invalidateCache(projectId);
     this.applyAllMixStates();
-    if (wasPlaying) void this.play(Math.min(pos, this.durationSec));
+
+    if (!this.isPlaying) return;
+
+    // Crossfade only this track's source over 5ms without pausing the rest of the band
+    const swapAt = Math.max(ctx.currentTime + 0.02, this.startCtxTime);
+    const offsetAtSwap = this.startOffsetSec + Math.max(0, swapAt - this.startCtxTime);
+
+    const oldSrc = existing.source;
+    const oldFade = existing.fadeGain;
+    if (oldSrc) {
+      try {
+        oldSrc.onended = () => {
+          try {
+            oldSrc.disconnect();
+            oldFade?.disconnect();
+          } catch {
+            // already disconnected
+          }
+        };
+        if (oldFade) {
+          oldFade.gain.cancelScheduledValues(swapAt);
+          oldFade.gain.setValueAtTime(1.0, swapAt);
+          oldFade.gain.linearRampToValueAtTime(0.0, swapAt + 0.005);
+        }
+        oldSrc.stop(swapAt + 0.006);
+      } catch {
+        try {
+          oldSrc.disconnect();
+          oldFade?.disconnect();
+        } catch {
+          // ignore
+        }
+      }
+      existing.source = undefined;
+      existing.fadeGain = undefined;
+    }
+
+    if (offsetAtSwap < audioBuf.duration - 0.01) {
+      const newSrc = ctx.createBufferSource();
+      newSrc.buffer = audioBuf;
+      const newFade = ctx.createGain();
+      newFade.gain.setValueAtTime(0.0, swapAt);
+      newFade.gain.linearRampToValueAtTime(1.0, swapAt + 0.005);
+      newSrc.connect(newFade);
+      newFade.connect(existing.gainNode);
+      newSrc.start(swapAt, offsetAtSwap);
+      existing.source = newSrc;
+      existing.fadeGain = newFade;
+    }
+  }
+
+  async reloadSingleTrack(
+    projectId: string,
+    trackId: string,
+    cacheBust: number,
+    versionKey?: string
+  ): Promise<void> {
+    await this.hotSwapTrack(projectId, trackId, cacheBust, versionKey);
   }
 
   async playVoicePreview(wavBytes: ArrayBuffer): Promise<void> {
@@ -384,10 +502,19 @@ export class MultitrackAudioEngine {
       Math.min(this.durationSec - 0.02, fromSec !== undefined ? fromSec : this.currentTimeSec)
     );
 
-    // Choose longest track as authoritative natural-end trigger (immune to rAF throttling)
+    // Prefer longest non-"regencia" track as authoritative natural-end trigger so hot-swapping
+    // regencia never orphans onended; fall back to "regencia" only if it is the sole track.
     let authKey: string | null = null;
     let authDur = -1;
+    let hasNonRegencia = false;
+    for (const id of this.tracks.keys()) {
+      if (id !== "regencia") {
+        hasNonRegencia = true;
+        break;
+      }
+    }
     for (const [id, tr] of this.tracks.entries()) {
+      if (hasNonRegencia && id === "regencia") continue;
       if (tr.buffer.duration > authDur) {
         authDur = tr.buffer.duration;
         authKey = id;
@@ -398,7 +525,10 @@ export class MultitrackAudioEngine {
     for (const [id, tr] of this.tracks.entries()) {
       const src = ctx.createBufferSource();
       src.buffer = tr.buffer;
-      src.connect(tr.gainNode);
+      const fadeGain = ctx.createGain();
+      fadeGain.gain.value = 1.0;
+      src.connect(fadeGain);
+      fadeGain.connect(tr.gainNode);
       if (id === authKey) {
         src.onended = () => {
           if (myPlayGen !== this.playbackGen || !this.isPlaying || this.loopEnabled) return;
@@ -410,6 +540,7 @@ export class MultitrackAudioEngine {
         src.start(scheduleAt, offset);
       }
       tr.source = src;
+      tr.fadeGain = fadeGain;
     }
 
     this.startCtxTime = scheduleAt;
@@ -471,6 +602,14 @@ export class MultitrackAudioEngine {
           // already stopped
         }
         tr.source = undefined;
+      }
+      if (tr.fadeGain) {
+        try {
+          tr.fadeGain.disconnect();
+        } catch {
+          // already disconnected
+        }
+        tr.fadeGain = undefined;
       }
     }
   }

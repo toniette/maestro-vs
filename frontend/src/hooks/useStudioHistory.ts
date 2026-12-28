@@ -1,0 +1,194 @@
+import type {
+  ClickSettings,
+  CueEvent,
+  RegenciaSettings,
+  TempoRegion,
+  TrackMixState,
+  TrimSettings,
+} from "../types";
+import { computeCueTimes } from "../utils/timelineGrid";
+import { historyDeepEqual, useUndoStack, type HistoryEntry } from "./useUndoStack";
+
+export type StudioHistoryState =
+  | { domain: "regencia"; cues: CueEvent[]; regencia: RegenciaSettings }
+  | { domain: "regions"; regions: TempoRegion[] }
+  | { domain: "click"; click: ClickSettings }
+  | { domain: "trim"; trim: TrimSettings }
+  | { domain: "mix"; mixStates: Record<string, TrackMixState>; masterVolume: number };
+
+export function cloneStudioValue<T>(val: T): T {
+  return JSON.parse(JSON.stringify(val)) as T;
+}
+
+export function studioValuesEqual(a: unknown, b: unknown): boolean {
+  return historyDeepEqual(a, b);
+}
+
+/**
+ * Re-projects stored cue musical coordinates (event_bar, event_beat, lead_beats)
+ * onto the currently committed tempo regions when restoring undo/redo snapshots.
+ */
+export function recomputeCuesForRegions(
+  cues: CueEvent[],
+  regions: TempoRegion[]
+): CueEvent[] {
+  return cues.map((cue) => {
+    const times = computeCueTimes(cue.event_bar, cue.event_beat, cue.lead_beats, regions);
+    return {
+      ...cue,
+      time_quant: times.time_quant,
+      speak_time_quant: times.speak_time_quant,
+    };
+  });
+}
+
+export function useStudioHistory(activeProjectId: string | null) {
+  const stack = useUndoStack<StudioHistoryState>(activeProjectId, 100);
+
+  return {
+    ...stack,
+    pushRegencia: (
+      label: string,
+      before: { cues: CueEvent[]; regencia: RegenciaSettings },
+      after: { cues: CueEvent[]; regencia: RegenciaSettings }
+    ) => {
+      stack.push({
+        label,
+        before: { domain: "regencia", cues: cloneStudioValue(before.cues), regencia: cloneStudioValue(before.regencia) },
+        after: { domain: "regencia", cues: cloneStudioValue(after.cues), regencia: cloneStudioValue(after.regencia) },
+      });
+    },
+    recordRegenciaCoalesced: (
+      bucketKey: string,
+      label: string,
+      before: { cues: CueEvent[]; regencia: RegenciaSettings },
+      after: { cues: CueEvent[]; regencia: RegenciaSettings },
+      windowMs = 400
+    ) => {
+      stack.recordCoalesced(
+        bucketKey,
+        { domain: "regencia", cues: cloneStudioValue(before.cues), regencia: cloneStudioValue(before.regencia) },
+        { domain: "regencia", cues: cloneStudioValue(after.cues), regencia: cloneStudioValue(after.regencia) },
+        label,
+        windowMs
+      );
+    },
+    pushRegions: (label: string, before: TempoRegion[], after: TempoRegion[]) => {
+      stack.push({
+        label,
+        before: { domain: "regions", regions: cloneStudioValue(before) },
+        after: { domain: "regions", regions: cloneStudioValue(after) },
+      });
+    },
+    recordRegionsCoalesced: (
+      bucketKey: string,
+      label: string,
+      before: TempoRegion[],
+      after: TempoRegion[]
+    ) => {
+      stack.recordCoalesced(
+        bucketKey,
+        { domain: "regions", regions: cloneStudioValue(before) },
+        { domain: "regions", regions: cloneStudioValue(after) },
+        label,
+        400
+      );
+    },
+    pushClick: (label: string, before: ClickSettings, after: ClickSettings) => {
+      stack.push({
+        label,
+        before: { domain: "click", click: cloneStudioValue(before) },
+        after: { domain: "click", click: cloneStudioValue(after) },
+      });
+    },
+    pushTrim: (label: string, before: TrimSettings, after: TrimSettings) => {
+      stack.push({
+        label,
+        before: { domain: "trim", trim: cloneStudioValue(before) },
+        after: { domain: "trim", trim: cloneStudioValue(after) },
+      });
+    },
+    recordTrimCoalesced: (
+      bucketKey: string,
+      label: string,
+      before: TrimSettings,
+      after: TrimSettings
+    ) => {
+      stack.recordCoalesced(
+        bucketKey,
+        { domain: "trim", trim: cloneStudioValue(before) },
+        { domain: "trim", trim: cloneStudioValue(after) },
+        label,
+        400
+      );
+    },
+    pushMix: (
+      label: string,
+      before: { mixStates: Record<string, TrackMixState>; masterVolume: number },
+      after: { mixStates: Record<string, TrackMixState>; masterVolume: number }
+    ) => {
+      stack.push({
+        label,
+        before: {
+          domain: "mix",
+          mixStates: cloneStudioValue(before.mixStates),
+          masterVolume: before.masterVolume,
+        },
+        after: {
+          domain: "mix",
+          mixStates: cloneStudioValue(after.mixStates),
+          masterVolume: after.masterVolume,
+        },
+      });
+    },
+    recordMixCoalesced: (
+      bucketKey: string,
+      label: string,
+      before: { mixStates: Record<string, TrackMixState>; masterVolume: number },
+      after: { mixStates: Record<string, TrackMixState>; masterVolume: number }
+    ) => {
+      stack.recordCoalesced(
+        bucketKey,
+        {
+          domain: "mix",
+          mixStates: cloneStudioValue(before.mixStates),
+          masterVolume: before.masterVolume,
+        },
+        {
+          domain: "mix",
+          mixStates: cloneStudioValue(after.mixStates),
+          masterVolume: after.masterVolume,
+        },
+        label,
+        400
+      );
+    },
+    beginMixGesture: (
+      key: string,
+      before: { mixStates: Record<string, TrackMixState>; masterVolume: number }
+    ) => {
+      stack.beginGesture(key, {
+        domain: "mix",
+        mixStates: cloneStudioValue(before.mixStates),
+        masterVolume: before.masterVolume,
+      });
+    },
+    commitMixGesture: (
+      key: string,
+      label: string,
+      after: { mixStates: Record<string, TrackMixState>; masterVolume: number }
+    ) => {
+      return stack.commitGesture(
+        key,
+        {
+          domain: "mix",
+          mixStates: cloneStudioValue(after.mixStates),
+          masterVolume: after.masterVolume,
+        },
+        label
+      );
+    },
+  };
+}
+
+export type StudioUndoEntry = HistoryEntry<StudioHistoryState>;

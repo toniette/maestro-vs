@@ -9,6 +9,8 @@ interface TrackHeaderProps {
   mix: TrackMixState;
   hasOverride?: boolean;
   onChangeMix: (trackId: string, patch: Partial<TrackMixState>) => void;
+  onMixGestureStart?: (key: string) => void;
+  onMixGestureEnd?: (key: string, label: string) => void;
 }
 
 export const TrackHeader: React.FC<TrackHeaderProps> = ({
@@ -18,6 +20,8 @@ export const TrackHeader: React.FC<TrackHeaderProps> = ({
   mix,
   hasOverride = false,
   onChangeMix,
+  onMixGestureStart,
+  onMixGestureEnd,
 }) => {
   const isShow = mode === "show";
   const hideSolo = isShow && isPlaying;
@@ -73,6 +77,9 @@ export const TrackHeader: React.FC<TrackHeaderProps> = ({
             step={0.02}
             value={mix.volume}
             onWheel={(e) => e.currentTarget.blur()}
+            onPointerDown={() => onMixGestureStart?.(`${track.id}:volume`)}
+            onPointerUp={() => onMixGestureEnd?.(`${track.id}:volume`, `Ajustar volume (${track.name})`)}
+            onPointerCancel={() => onMixGestureEnd?.(`${track.id}:volume`, `Ajustar volume (${track.name})`)}
             onChange={(e) => onChangeMix(track.id, { volume: parseFloat(e.target.value) })}
           />
           <span className="mini-label">{Math.round(mix.volume * 100)}</span>
@@ -87,6 +94,9 @@ export const TrackHeader: React.FC<TrackHeaderProps> = ({
             step={0.1}
             value={mix.pan}
             onWheel={(e) => e.currentTarget.blur()}
+            onPointerDown={() => onMixGestureStart?.(`${track.id}:pan`)}
+            onPointerUp={() => onMixGestureEnd?.(`${track.id}:pan`, `Ajustar balanço (${track.name})`)}
+            onPointerCancel={() => onMixGestureEnd?.(`${track.id}:pan`, `Ajustar balanço (${track.name})`)}
             onChange={(e) => onChangeMix(track.id, { pan: parseFloat(e.target.value) })}
           />
           <span className="mini-label">{formatPanLabel(mix.pan)}</span>

@@ -1212,15 +1212,17 @@ def rerender_guides_only(
     base_dir: Path = WORKSPACE_PROJECTS_DIR,
 ) -> ProjectMap:
     """
-    Fast re-render of Click and/or Regência tracks. Automatically escalates to full atomic
-    8-track re-alignment whenever lead_in_bars/samples or Track Name announcement geometry changes.
+    Fast re-render of Click and/or Regência tracks. Skips regenerating click.wav when only
+    regência/cues changed (and vice-versa). Automatically escalates to full atomic 8-track
+    re-alignment whenever lead_in_bars/samples or Track Name announcement geometry changes.
     """
     project = load_project_map(project_id, base_dir=base_dir)
     pdir = get_project_dir(project_id, base_dir)
     tracks_dir = pdir / "tracks"
     sr = project.sample_rate
 
-    eff_click = click_settings if click_settings is not None else project.config.click
+    prev_click = project.config.click
+    eff_click = click_settings if click_settings is not None else prev_click
     eff_reg = regencia_settings if regencia_settings is not None else project.config.regencia
 
     new_plan = plan_lead_in(
@@ -1232,12 +1234,13 @@ def rerender_guides_only(
     )
     prev_lead_in_bars = project.lead_in_bars if project.lead_in_bars > 0 else project.count_in_bars
     prev_lead_in_samples = int(round(project.count_in_duration_sec * sr))
+    lead_in_tol_samples = max(2, int(0.001 * sr))
     needs_full_realign = (
         new_plan.total_lead_in_bars != prev_lead_in_bars
-        or abs(new_plan.lead_in_samples - prev_lead_in_samples) > 1
-        or (click_settings is not None and click_settings.stop_before_tail != project.config.click.stop_before_tail)
-        or (click_settings is not None and click_settings.manual_stop_bar != project.config.click.manual_stop_bar)
-        or (click_settings is not None and click_settings.manual_stop_beat != project.config.click.manual_stop_beat)
+        or abs(new_plan.lead_in_samples - prev_lead_in_samples) > lead_in_tol_samples
+        or (click_settings is not None and click_settings.stop_before_tail != prev_click.stop_before_tail)
+        or (click_settings is not None and click_settings.manual_stop_bar != prev_click.manual_stop_bar)
+        or (click_settings is not None and click_settings.manual_stop_beat != prev_click.manual_stop_beat)
     )
 
     if needs_full_realign:
@@ -1252,6 +1255,13 @@ def rerender_guides_only(
             base_dir=base_dir,
         )
 
+    update_click = click_settings is not None
+    update_regencia = (
+        (cues is not None)
+        or (regencia_settings is not None)
+        or (click_settings is not None and click_settings.count_in_bars != prev_click.count_in_bars)
+    )
+
     project.config.click = eff_click
     project.config.regencia = eff_reg
     if cues is not None:
@@ -1264,47 +1274,60 @@ def rerender_guides_only(
     )
     click_stop_sample = project.click_stop_sample
 
-    click_audio = generate_click_track(
-        regions=project.regions,
-        total_duration_sec=total_target_samples / float(sr),
-        count_in_bars=new_plan.total_lead_in_bars,
-        sr=sr,
-        settings=project.config.click,
-        total_target_samples=total_target_samples,
-        click_stop_sample=click_stop_sample,
-    )
-    regencia_audio = generate_regencia_track(
-        cues=project.cues,
-        regions=project.regions,
-        total_duration_sec=total_target_samples / float(sr),
-        count_in_bars=new_plan.total_lead_in_bars,
-        sr=sr,
-        settings=project.config.regencia,
-        total_target_samples=total_target_samples,
-        lead_in_plan=new_plan,
-    )
+    click_audio: Optional[np.ndarray] = None
+    regencia_audio: Optional[np.ndarray] = None
+    parity_map: Dict[str, np.ndarray] = {}
 
-    click_audio = pad_or_trim(click_audio, total_target_samples)
-    regencia_audio = pad_or_trim(regencia_audio, total_target_samples)
-    _assert_sample_parity({"click": click_audio, "regencia": regencia_audio}, total_target_samples)
+    if update_click:
+        click_audio = generate_click_track(
+            regions=project.regions,
+            total_duration_sec=total_target_samples / float(sr),
+            count_in_bars=new_plan.total_lead_in_bars,
+            sr=sr,
+            settings=project.config.click,
+            total_target_samples=total_target_samples,
+            click_stop_sample=click_stop_sample,
+        )
+        click_audio = pad_or_trim(click_audio, total_target_samples)
+        parity_map["click"] = click_audio
 
-    # Atomic replacement of click.wav and regencia.wav via sibling temp files
-    tmp_click = tracks_dir / f".click_{uuid.uuid4().hex[:6]}.wav"
-    tmp_reg = tracks_dir / f".regencia_{uuid.uuid4().hex[:6]}.wav"
+    if update_regencia:
+        regencia_audio = generate_regencia_track(
+            cues=project.cues,
+            regions=project.regions,
+            total_duration_sec=total_target_samples / float(sr),
+            count_in_bars=new_plan.total_lead_in_bars,
+            sr=sr,
+            settings=project.config.regencia,
+            total_target_samples=total_target_samples,
+            lead_in_plan=new_plan,
+        )
+        regencia_audio = pad_or_trim(regencia_audio, total_target_samples)
+        parity_map["regencia"] = regencia_audio
+
+    if parity_map:
+        _assert_sample_parity(parity_map, total_target_samples)
+
+    # Atomic replacement of only the regenerated guide WAV(s) via sibling temp files
+    temp_files: List[Tuple[Path, Path, np.ndarray]] = []
+    if click_audio is not None:
+        temp_files.append((tracks_dir / f".click_{uuid.uuid4().hex[:6]}.wav", tracks_dir / "click.wav", click_audio))
+    if regencia_audio is not None:
+        temp_files.append((tracks_dir / f".regencia_{uuid.uuid4().hex[:6]}.wav", tracks_dir / "regencia.wav", regencia_audio))
     try:
-        save_audio_wav(tmp_click, click_audio, sr=sr, bit_depth=24, peak_limit=True)
-        save_audio_wav(tmp_reg, regencia_audio, sr=sr, bit_depth=24, peak_limit=True)
-        os.replace(tmp_click, tracks_dir / "click.wav")
-        os.replace(tmp_reg, tracks_dir / "regencia.wav")
+        for tmp_path, _, audio_arr in temp_files:
+            save_audio_wav(tmp_path, audio_arr, sr=sr, bit_depth=24, peak_limit=True)
+        for tmp_path, dst_path, _ in temp_files:
+            os.replace(tmp_path, dst_path)
     finally:
-        for p in (tmp_click, tmp_reg):
-            if p.exists():
-                p.unlink(missing_ok=True)
+        for tmp_path, _, _ in temp_files:
+            if tmp_path.exists():
+                tmp_path.unlink(missing_ok=True)
 
     for tr in project.tracks:
-        if tr.id == "click":
+        if tr.id == "click" and click_audio is not None:
             tr.peaks = compute_waveform_peaks(click_audio, num_points=900)
-        elif tr.id == "regencia":
+        elif tr.id == "regencia" and regencia_audio is not None:
             tr.peaks = compute_waveform_peaks(regencia_audio, num_points=900)
 
     project.announcement_bars = new_plan.announcement_bars
@@ -1322,9 +1345,169 @@ def rerender_guides_only(
 
     save_project_map(project, base_dir=base_dir)
     logger.info(
-        "Updated guides only: project=%s samples=%d announce_active=%s",
+        "Updated guides only: project=%s samples=%d click=%s regencia=%s announce_active=%s",
         project_id,
         total_target_samples,
+        update_click,
+        update_regencia,
         new_plan.announcement_active,
+    )
+    return project
+
+
+def reset_cues_from_current_regions(
+    project_id: str,
+    regencia_settings: Optional[RegenciaSettings] = None,
+    base_dir: Path = WORKSPACE_PROJECTS_DIR,
+) -> ProjectMap:
+    """
+    Re-detect automatic regência cues from the existing quantized stem WAVs against a deep copy
+    of current project.regions — keeping user-renamed regions, voice/regência settings, click.wav,
+    and all 6 stems untouched. Re-renders only regencia.wav unless optional regencia_settings
+    changes lead-in geometry.
+    """
+    project = load_project_map(project_id, base_dir=base_dir)
+    pdir = get_project_dir(project_id, base_dir)
+    tracks_dir = pdir / "tracks"
+    sr = project.sample_rate
+
+    eff_reg = (
+        regencia_settings.model_copy(deep=True)
+        if regencia_settings is not None
+        else project.config.regencia.model_copy(deep=True)
+    )
+    if eff_reg.voice in UNSUPPORTED_EDGE_VOICES:
+        eff_reg.voice = "pt-BR-AntonioNeural"
+
+    quantized_stems: Dict[str, np.ndarray] = {}
+    missing_stems: List[str] = []
+    for key in STEM_ORDER:
+        wav_path = tracks_dir / f"{key}.wav"
+        if wav_path.exists():
+            arr, _ = load_audio_stereo(wav_path, sr=sr)
+            quantized_stems[key] = arr
+        else:
+            missing_stems.append(key)
+
+    if quantized_stems and not missing_stems:
+        # Undo linked_gain_scale so analyze_structure_and_cues sees exact original dB thresholds
+        gain_scale = 1.0
+        if project.processing_telemetry is not None:
+            raw_g = float(getattr(project.processing_telemetry, "linked_gain_scale", 1.0) or 1.0)
+            if 0.05 < raw_g <= 10.0:
+                gain_scale = raw_g
+        if abs(gain_scale - 1.0) > 1e-4:
+            quantized_stems = {k: (v / gain_scale).astype(np.float32) for k, v in quantized_stems.items()}
+    else:
+        raw_stems_dir = pdir / "raw_stems"
+        raw_stems: Dict[str, np.ndarray] = {}
+        duration_orig = 0.0
+        for key in STEM_ORDER:
+            p = raw_stems_dir / f"{key}.wav"
+            if p.exists():
+                arr, _ = load_audio_stereo(p, sr=sr)
+                raw_stems[key] = arr
+                duration_orig = max(duration_orig, arr.shape[1] / float(sr))
+        if not raw_stems:
+            raise FileNotFoundError(f"Stems ausentes para o projeto {project_id}.")
+        existing_raw_bpms = [pt.raw_bpm for pt in project.bpm_curve]
+        tempo_res = build_quantized_grid_from_regions(
+            regions=sorted(project.regions, key=lambda r: r.start_bar),
+            beats_orig=project.beat_times_orig,
+            bar_raw_bpms=existing_raw_bpms,
+            duration_orig=duration_orig,
+            sr=sr,
+            count_in_bars=project.lead_in_bars if project.lead_in_bars > 0 else project.count_in_bars,
+        )
+        quantized_stems, _ = quantize_stems(raw_stems, tempo_res, sr=sr, use_rubberband=False)
+
+    total_target_samples = (
+        int(project.total_num_samples)
+        if project.total_num_samples > 0
+        else max(1, int(round(project.total_duration_sec * sr)))
+    )
+
+    new_plan = plan_lead_in(
+        click_settings=project.config.click,
+        regencia_settings=eff_reg,
+        first_reg=project.regions[0] if project.regions else None,
+        sr=sr,
+        measure_tts_fn=measure_cue_phrase_duration,
+    )
+    prev_lead_in_bars = project.lead_in_bars if project.lead_in_bars > 0 else project.count_in_bars
+    prev_lead_in_samples = int(round(project.count_in_duration_sec * sr))
+    lead_in_tol_samples = max(2, int(0.001 * sr))
+    geometry_changed = (
+        new_plan.total_lead_in_bars != prev_lead_in_bars
+        or abs(new_plan.lead_in_samples - prev_lead_in_samples) > lead_in_tol_samples
+    )
+
+    # Deep copy regions so analyze_structure_and_cues never mutates user-renamed region labels
+    regions_copy = [r.model_copy(deep=True) for r in project.regions]
+    new_cues = analyze_structure_and_cues(
+        quantized_stems=quantized_stems,
+        regions=regions_copy,
+        bar_start_times_quant=project.bar_start_times_quant,
+        count_in_duration_sec=new_plan.lead_in_samples / float(sr),
+        total_duration_quant=total_target_samples / float(sr),
+        sr=sr,
+        regencia_settings=eff_reg,
+    )
+
+    if geometry_changed:
+        return rerender_guides_only(
+            project_id=project_id,
+            cues=new_cues,
+            regencia_settings=eff_reg,
+            base_dir=base_dir,
+        )
+
+    project.config.regencia = eff_reg
+    project.cues = recompute_all_cue_times(new_cues, project.regions, new_plan.lead_in_samples / float(sr))
+
+    regencia_audio = generate_regencia_track(
+        cues=project.cues,
+        regions=project.regions,
+        total_duration_sec=total_target_samples / float(sr),
+        count_in_bars=new_plan.total_lead_in_bars,
+        sr=sr,
+        settings=project.config.regencia,
+        total_target_samples=total_target_samples,
+        lead_in_plan=new_plan,
+    )
+    regencia_audio = pad_or_trim(regencia_audio, total_target_samples)
+    _assert_sample_parity({"regencia": regencia_audio}, total_target_samples)
+
+    tmp_reg = tracks_dir / f".regencia_{uuid.uuid4().hex[:6]}.wav"
+    try:
+        save_audio_wav(tmp_reg, regencia_audio, sr=sr, bit_depth=24, peak_limit=True)
+        os.replace(tmp_reg, tracks_dir / "regencia.wav")
+    finally:
+        if tmp_reg.exists():
+            tmp_reg.unlink(missing_ok=True)
+
+    for tr in project.tracks:
+        if tr.id == "regencia":
+            tr.peaks = compute_waveform_peaks(regencia_audio, num_points=900)
+
+    project.announcement_bars = new_plan.announcement_bars
+    project.reused_announcement_bars = new_plan.reused_bars
+    project.extra_announcement_bars = new_plan.extra_announcement_bars
+    project.lead_in_bars = new_plan.total_lead_in_bars
+    project.announcement_duration_sec = new_plan.announcement_sec
+    if project.processing_telemetry is not None:
+        project.processing_telemetry.announcement_engine = new_plan.announcement_engine
+        project.processing_telemetry.announcement_duration_sec = new_plan.announcement_sec
+        project.processing_telemetry.announcement_bars = new_plan.announcement_bars
+        for w in new_plan.warnings:
+            if w not in project.processing_telemetry.warnings:
+                project.processing_telemetry.warnings.append(w)
+
+    save_project_map(project, base_dir=base_dir)
+    logger.info(
+        "Reset cues from current regions: project=%s cues=%d samples=%d",
+        project_id,
+        len(project.cues),
+        total_target_samples,
     )
     return project

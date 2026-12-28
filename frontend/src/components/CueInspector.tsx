@@ -1,8 +1,15 @@
-import React, { useMemo, useState } from "react";
-import { Plus, RefreshCw, Trash2, Volume2 } from "lucide-react";
+import React, { useMemo, useRef, useState } from "react";
+import { AlertCircle, CheckCircle2, Loader2, Plus, RotateCcw, Trash2, Volume2 } from "lucide-react";
 import type { CueCategory, CueEvent, RegenciaSettings, TempoRegion, VoiceOption } from "../types";
+import type { RegenciaSaveStatus } from "../hooks/useRegenciaAutoSave";
 import { getVoiceLabel } from "../uiLabels";
 import { computeCueTimes } from "../utils/timelineGrid";
+
+export interface CueEditMeta {
+  label: string;
+  debounceMs: number;
+  bucketKey?: string;
+}
 
 interface CueInspectorProps {
   cues: CueEvent[];
@@ -17,15 +24,19 @@ interface CueInspectorProps {
   extraAnnouncementBars: number;
   regenciaSettings: RegenciaSettings;
   voices: VoiceOption[];
-  dirty: boolean;
-  isSaving: boolean;
+  autoSaveStatus: RegenciaSaveStatus;
+  autoSaveError?: string | null;
+  regionsDirty: boolean;
+  isResettingCues: boolean;
   readOnly?: boolean;
   onSelectCue: (id: string) => void;
   onSeekToCue: (cue: CueEvent) => void;
-  onChangeCues: (cues: CueEvent[]) => void;
-  onChangeRegenciaSettings: (settings: RegenciaSettings) => void;
+  onChangeCues: (cues: CueEvent[], meta: CueEditMeta) => void;
+  onChangeRegenciaSettings: (settings: RegenciaSettings, meta: CueEditMeta) => void;
   onPreviewVoice: (text: string) => void;
-  onApplyRegencia: () => void;
+  onFlushAutoSave: () => void;
+  onRetryAutoSave: () => void;
+  onRequestResetCues: () => void;
 }
 
 const PRESET_CUES: Array<{ label: string; text: string; category: CueCategory; lead: number }> = [
@@ -71,17 +82,22 @@ export const CueInspector: React.FC<CueInspectorProps> = ({
   extraAnnouncementBars,
   regenciaSettings,
   voices,
-  dirty,
-  isSaving,
+  autoSaveStatus,
+  autoSaveError,
+  regionsDirty,
+  isResettingCues,
   readOnly = false,
   onSelectCue,
   onSeekToCue,
   onChangeCues,
   onChangeRegenciaSettings,
   onPreviewVoice,
-  onApplyRegencia,
+  onFlushAutoSave,
+  onRetryAutoSave,
+  onRequestResetCues,
 }) => {
   const [filterCat, setFilterCat] = useState<string>("all");
+  const lastNonEmptyTextRef = useRef<Map<string, string>>(new Map());
 
   const sortedCues = useMemo(() => {
     const filtered = filterCat === "all" ? cues : cues.filter((c) => c.category === filterCat);
@@ -90,7 +106,11 @@ export const CueInspector: React.FC<CueInspectorProps> = ({
 
   const selected = cues.find((c) => c.id === selectedCueId) ?? sortedCues[0] ?? null;
 
-  const updateSelected = (patch: Partial<CueEvent>) => {
+  if (selected && selected.text.trim().length > 0) {
+    lastNonEmptyTextRef.current.set(selected.id, selected.text);
+  }
+
+  const updateSelected = (patch: Partial<CueEvent>, meta: CueEditMeta) => {
     if (!selected) return;
     onChangeCues(
       cues.map((c) => {
@@ -111,7 +131,8 @@ export const CueInspector: React.FC<CueInspectorProps> = ({
           merged.speak_time_quant = times.speak_time_quant;
         }
         return merged;
-      })
+      }),
+      meta
     );
   };
 
@@ -134,18 +155,88 @@ export const CueInspector: React.FC<CueInspectorProps> = ({
       auto_detected: false,
       confidence: 1.0,
     };
-    onChangeCues([...cues, newCue]);
+    onChangeCues([...cues, newCue], {
+      label: `Adicionar aviso (${newCue.display_label})`,
+      debounceMs: 0,
+    });
     onSelectCue(newCue.id);
   };
 
   const removeSelected = () => {
     if (!selected) return;
-    onChangeCues(cues.filter((c) => c.id !== selected.id));
+    onChangeCues(
+      cues.filter((c) => c.id !== selected.id),
+      { label: `Remover aviso (${selected.display_label})`, debounceMs: 0 }
+    );
   };
 
+  const handleFlushKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (e.key === "Enter") {
+      e.currentTarget.blur();
+      onFlushAutoSave();
+    }
+  };
+
+  const handleCueTextBlur = () => {
+    if (selected && selected.text.trim() === "") {
+      const prev = lastNonEmptyTextRef.current.get(selected.id) ?? "Aviso";
+      updateSelected(
+        { text: prev, display_label: prev },
+        { label: "Editar texto do aviso", debounceMs: 0 }
+      );
+      return;
+    }
+    onFlushAutoSave();
+  };
+
+  const controlsDisabled = readOnly || regionsDirty;
+
   return (
-    <fieldset disabled={readOnly} className="readonly-fieldset">
-      <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+    <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+      {regionsDirty && !readOnly && (
+        <div className="regions-lock-banner" role="alert">
+          <AlertCircle size={13} style={{ flexShrink: 0 }} />
+          <span>
+            Você alterou as partes da música. Aplique as partes antes de editar ou arrastar os avisos.
+          </span>
+        </div>
+      )}
+
+      <div className={`regencia-autosave-bar status-${autoSaveStatus}`}>
+        {autoSaveStatus === "saving" && (
+          <>
+            <Loader2 size={12} className="spin" />
+            <span>Atualizando regência...</span>
+          </>
+        )}
+        {autoSaveStatus === "realigning" && (
+          <>
+            <Loader2 size={12} className="spin" />
+            <span>Realinhando pré-contagem...</span>
+          </>
+        )}
+        {autoSaveStatus === "saved" && (
+          <>
+            <CheckCircle2 size={12} />
+            <span>Regência salva</span>
+          </>
+        )}
+        {autoSaveStatus === "error" && (
+          <>
+            <AlertCircle size={12} />
+            <span title={autoSaveError ?? undefined}>Erro ao atualizar regência</span>
+            <button type="button" className="btn-ghost" onClick={onRetryAutoSave}>
+              Tentar novamente
+            </button>
+          </>
+        )}
+        {autoSaveStatus === "idle" && (
+          <span className="autosave-idle-hint">Salvamento automático ativo</span>
+        )}
+      </div>
+
+      <fieldset disabled={controlsDisabled} className="readonly-fieldset">
+        <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
       {/* Voice Settings */}
       <div className="inspector-section">
         <div className="section-heading">
@@ -157,7 +248,12 @@ export const CueInspector: React.FC<CueInspectorProps> = ({
           <select
             className="select"
             value={regenciaSettings.voice}
-            onChange={(e) => onChangeRegenciaSettings({ ...regenciaSettings, voice: e.target.value })}
+            onChange={(e) =>
+              onChangeRegenciaSettings(
+                { ...regenciaSettings, voice: e.target.value },
+                { label: "Alterar voz da regência", debounceMs: 0 }
+              )
+            }
           >
             {(voices.length > 0
               ? voices
@@ -178,7 +274,10 @@ export const CueInspector: React.FC<CueInspectorProps> = ({
             type="checkbox"
             checked={regenciaSettings.include_count_in}
             onChange={(e) =>
-              onChangeRegenciaSettings({ ...regenciaSettings, include_count_in: e.target.checked })
+              onChangeRegenciaSettings(
+                { ...regenciaSettings, include_count_in: e.target.checked },
+                { label: "Alternar contagem falada", debounceMs: 0 }
+              )
             }
           />
         </label>
@@ -190,10 +289,13 @@ export const CueInspector: React.FC<CueInspectorProps> = ({
               type="checkbox"
               checked={Boolean(regenciaSettings.announce_track_name)}
               onChange={(e) =>
-                onChangeRegenciaSettings({
-                  ...regenciaSettings,
-                  announce_track_name: e.target.checked,
-                })
+                onChangeRegenciaSettings(
+                  {
+                    ...regenciaSettings,
+                    announce_track_name: e.target.checked,
+                  },
+                  { label: "Alternar anúncio do nome da música", debounceMs: 0 }
+                )
               }
             />
           </label>
@@ -207,11 +309,20 @@ export const CueInspector: React.FC<CueInspectorProps> = ({
                   placeholder="Ex.: Então Foge"
                   value={regenciaSettings.track_name_text ?? ""}
                   onChange={(e) =>
-                    onChangeRegenciaSettings({
-                      ...regenciaSettings,
-                      track_name_text: e.target.value,
-                    })
+                    onChangeRegenciaSettings(
+                      {
+                        ...regenciaSettings,
+                        track_name_text: e.target.value,
+                      },
+                      {
+                        label: "Editar texto do anúncio",
+                        debounceMs: 450,
+                        bucketKey: "regencia:track_name_text",
+                      }
+                    )
                   }
+                  onBlur={onFlushAutoSave}
+                  onKeyDown={handleFlushKeyDown}
                 />
                 <button
                   className="btn btn-secondary btn-sm"
@@ -283,8 +394,17 @@ export const CueInspector: React.FC<CueInspectorProps> = ({
               className="input"
               value={selected.text}
               onChange={(e) =>
-                updateSelected({ text: e.target.value, display_label: e.target.value })
+                updateSelected(
+                  { text: e.target.value, display_label: e.target.value },
+                  {
+                    label: "Editar texto do aviso",
+                    debounceMs: 450,
+                    bucketKey: `cue:${selected.id}:text`,
+                  }
+                )
               }
+              onBlur={handleCueTextBlur}
+              onKeyDown={handleFlushKeyDown}
             />
           </div>
 
@@ -294,7 +414,12 @@ export const CueInspector: React.FC<CueInspectorProps> = ({
               <select
                 className="select"
                 value={selected.category}
-                onChange={(e) => updateSelected({ category: e.target.value as CueCategory })}
+                onChange={(e) =>
+                  updateSelected(
+                    { category: e.target.value as CueCategory },
+                    { label: "Alterar categoria do aviso", debounceMs: 0 }
+                  )
+                }
               >
                 {Object.entries(CATEGORY_LABELS).map(([k, lbl]) => (
                   <option key={k} value={k}>
@@ -312,7 +437,18 @@ export const CueInspector: React.FC<CueInspectorProps> = ({
                 max={8}
                 step={0.5}
                 value={selected.lead_beats}
-                onChange={(e) => updateSelected({ lead_beats: Math.max(0, parseFloat(e.target.value) || 0) })}
+                onChange={(e) =>
+                  updateSelected(
+                    { lead_beats: Math.max(0, parseFloat(e.target.value) || 0) },
+                    {
+                      label: "Alterar antecipação do aviso",
+                      debounceMs: 450,
+                      bucketKey: `cue:${selected.id}:lead_beats`,
+                    }
+                  )
+                }
+                onBlur={onFlushAutoSave}
+                onKeyDown={handleFlushKeyDown}
               />
             </div>
           </div>
@@ -327,10 +463,19 @@ export const CueInspector: React.FC<CueInspectorProps> = ({
                 max={totalBars}
                 value={selected.event_bar}
                 onChange={(e) =>
-                  updateSelected({
-                    event_bar: Math.max(1, Math.min(totalBars, parseInt(e.target.value, 10) || 1)),
-                  })
+                  updateSelected(
+                    {
+                      event_bar: Math.max(1, Math.min(totalBars, parseInt(e.target.value, 10) || 1)),
+                    },
+                    {
+                      label: "Alterar compasso do aviso",
+                      debounceMs: 450,
+                      bucketKey: `cue:${selected.id}:event_bar`,
+                    }
+                  )
                 }
+                onBlur={onFlushAutoSave}
+                onKeyDown={handleFlushKeyDown}
               />
             </div>
             <div className="field">
@@ -345,8 +490,17 @@ export const CueInspector: React.FC<CueInspectorProps> = ({
                 step={1}
                 value={selected.event_beat}
                 onChange={(e) =>
-                  updateSelected({ event_beat: Math.max(1, parseFloat(e.target.value) || 1) })
+                  updateSelected(
+                    { event_beat: Math.max(1, parseFloat(e.target.value) || 1) },
+                    {
+                      label: "Alterar tempo do aviso",
+                      debounceMs: 450,
+                      bucketKey: `cue:${selected.id}:event_beat`,
+                    }
+                  )
                 }
+                onBlur={onFlushAutoSave}
+                onKeyDown={handleFlushKeyDown}
               />
             </div>
           </div>
@@ -356,40 +510,48 @@ export const CueInspector: React.FC<CueInspectorProps> = ({
             <input
               type="checkbox"
               checked={selected.enabled}
-              onChange={(e) => updateSelected({ enabled: e.target.checked })}
+              onChange={(e) =>
+                updateSelected(
+                  { enabled: e.target.checked },
+                  { label: "Ativar/desativar aviso", debounceMs: 0 }
+                )
+              }
             />
           </label>
         </div>
       )}
 
-      {/* Render Action */}
-      <button
-        id="btn-apply-regencia"
-        className={`btn ${dirty ? "btn-primary" : "btn-emerald"}`}
-        disabled={isSaving}
-        onClick={onApplyRegencia}
-      >
-        <RefreshCw size={14} />
-        {isSaving ? "Atualizando Regência..." : dirty ? "Salvar e Atualizar Regência" : "Atualizar Faixa de Regência"}
-      </button>
-
       {/* Cue List */}
       <div className="inspector-section">
-        <div className="section-heading">
+        <div className="section-heading" style={{ gap: 6, flexWrap: "wrap" }}>
           <span>Todos os Avisos ({sortedCues.length})</span>
-          <select
-            className="select"
-            style={{ width: 124, padding: "2px 6px", fontSize: 11 }}
-            value={filterCat}
-            onChange={(e) => setFilterCat(e.target.value)}
-          >
-            <option value="all">Todas</option>
-            {Object.entries(CATEGORY_LABELS).map(([k, lbl]) => (
-              <option key={k} value={k}>
-                {lbl}
-              </option>
-            ))}
-          </select>
+          <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+            <button
+              id="btn-reset-cues"
+              type="button"
+              className="btn btn-secondary btn-sm"
+              style={{ padding: "2px 8px", fontSize: 10.5 }}
+              disabled={controlsDisabled || isResettingCues}
+              onClick={onRequestResetCues}
+              title="Restaurar os avisos detectados automaticamente mantendo voz e opções"
+            >
+              <RotateCcw size={11} />
+              {isResettingCues ? "Restaurando..." : "Restaurar avisos automáticos"}
+            </button>
+            <select
+              className="select"
+              style={{ width: 104, padding: "2px 6px", fontSize: 11 }}
+              value={filterCat}
+              onChange={(e) => setFilterCat(e.target.value)}
+            >
+              <option value="all">Todas</option>
+              {Object.entries(CATEGORY_LABELS).map(([k, lbl]) => (
+                <option key={k} value={k}>
+                  {lbl}
+                </option>
+              ))}
+            </select>
+          </div>
         </div>
 
         <div className="item-list">
@@ -418,7 +580,8 @@ export const CueInspector: React.FC<CueInspectorProps> = ({
           ))}
         </div>
       </div>
-      </div>
-    </fieldset>
+        </div>
+      </fieldset>
+    </div>
   );
 };

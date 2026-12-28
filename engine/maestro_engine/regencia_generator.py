@@ -6,6 +6,8 @@ import importlib.util
 import shutil
 import subprocess
 import tempfile
+import threading
+from collections import OrderedDict
 from pathlib import Path
 from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
 
@@ -47,6 +49,32 @@ def get_available_voices() -> List[Dict[str, object]]:
     return voices
 
 DEFAULT_CACHE_DIR = Path(__file__).resolve().parent.parent / ".tts_cache"
+_POLISHED_CLIP_CACHE_MAX = 256
+_CLIP_CACHE_LOCK = threading.Lock()
+_POLISHED_CLIP_CACHE: "OrderedDict[Tuple[str, str, int, str], Tuple[np.ndarray, str, float]]" = OrderedDict()
+
+
+def _clip_cache_get(key: Tuple[str, str, int, str]) -> Optional[Tuple[np.ndarray, str, float]]:
+    with _CLIP_CACHE_LOCK:
+        hit = _POLISHED_CLIP_CACHE.get(key)
+        if hit is None:
+            return None
+        _POLISHED_CLIP_CACHE.move_to_end(key)
+        arr, eng, dur = hit
+        return arr.copy(), eng, dur
+
+
+def _clip_cache_put(key: Tuple[str, str, int, str], arr: np.ndarray, eng: str, dur: float) -> None:
+    with _CLIP_CACHE_LOCK:
+        _POLISHED_CLIP_CACHE[key] = (arr.copy(), eng, dur)
+        _POLISHED_CLIP_CACHE.move_to_end(key)
+        while len(_POLISHED_CLIP_CACHE) > _POLISHED_CLIP_CACHE_MAX:
+            _POLISHED_CLIP_CACHE.popitem(last=False)
+
+
+def clear_polished_clip_cache() -> None:
+    with _CLIP_CACHE_LOCK:
+        _POLISHED_CLIP_CACHE.clear()
 
 
 def _polish_cue_voice(mono: np.ndarray, sr: int) -> np.ndarray:
@@ -209,30 +237,85 @@ def synthesize_cue_phrase_with_meta(
     neural_candidates = _resolve_neural_candidates(voice)
     if neural_candidates:
         for cand in neural_candidates:
+            mem_key = (cand, rate, sr, normalized_text)
+            mem_hit = _clip_cache_get(mem_key)
+            if mem_hit is not None:
+                return mem_hit
             cached_wav = _cache_path(cand)
             if cached_wav.exists() and cached_wav.stat().st_size > 200:
                 audio, _ = load_audio_stereo(cached_wav, sr=sr)
                 polished = _polish_cue_voice(to_mono(audio), sr)
-                return polished, "edge-tts", len(polished) / float(max(1, sr))
-        for cand in neural_candidates:
-            cached_wav = _cache_path(cand)
+                dur = len(polished) / float(max(1, sr))
+                _clip_cache_put(mem_key, polished, "edge-tts", dur)
+                return polished, "edge-tts", dur
             if _synth_edge_tts_to_wav(text, cand, rate, cached_wav, sr) and cached_wav.exists() and cached_wav.stat().st_size > 200:
                 audio, _ = load_audio_stereo(cached_wav, sr=sr)
                 polished = _polish_cue_voice(to_mono(audio), sr)
-                return polished, "edge-tts", len(polished) / float(max(1, sr))
+                dur = len(polished) / float(max(1, sr))
+                _clip_cache_put(mem_key, polished, "edge-tts", dur)
+                return polished, "edge-tts", dur
 
+    espeak_key = ("offline-espeak-pt-br", rate, sr, normalized_text)
+    espeak_hit = _clip_cache_get(espeak_key)
+    if espeak_hit is not None:
+        return espeak_hit
     espeak_wav = _cache_path("offline-espeak-pt-br")
     if espeak_wav.exists() and espeak_wav.stat().st_size > 200:
         audio, _ = load_audio_stereo(espeak_wav, sr=sr)
         polished = _polish_cue_voice(to_mono(audio), sr)
-        return polished, "espeak-ng", len(polished) / float(max(1, sr))
+        dur = len(polished) / float(max(1, sr))
+        _clip_cache_put(espeak_key, polished, "espeak-ng", dur)
+        return polished, "espeak-ng", dur
     if _synth_espeak_to_wav(text, espeak_wav, sr) and espeak_wav.exists() and espeak_wav.stat().st_size > 200:
         audio, _ = load_audio_stereo(espeak_wav, sr=sr)
         polished = _polish_cue_voice(to_mono(audio), sr)
-        return polished, "espeak-ng", len(polished) / float(max(1, sr))
+        dur = len(polished) / float(max(1, sr))
+        _clip_cache_put(espeak_key, polished, "espeak-ng", dur)
+        return polished, "espeak-ng", dur
 
     beep = _synth_beep_fallback(sr)
     return beep, "beep_fallback", len(beep) / float(max(1, sr))
+
+
+def prewarm_regencia_phrases(
+    cues: List[CueEvent],
+    regencia_settings: RegenciaSettings,
+    sr: int,
+    cache_dir: Path = DEFAULT_CACHE_DIR,
+) -> None:
+    """
+    Pre-synthesize and cache all unique spoken phrases needed for a regência render
+    so callers can perform network TTS I/O outside per-project filesystem locks.
+    """
+    seen: set[Tuple[str, str]] = set()
+
+    def _warm(phrase: str, rate: str) -> None:
+        cleaned = (phrase or "").strip()
+        if not cleaned:
+            return
+        k = (rate, cleaned.lower())
+        if k in seen:
+            return
+        seen.add(k)
+        try:
+            synthesize_cue_phrase_with_meta(
+                cleaned,
+                regencia_settings.voice,
+                rate,
+                sr,
+                cache_dir=cache_dir,
+            )
+        except Exception:
+            pass
+
+    if regencia_settings.announce_track_name and (regencia_settings.track_name_text or "").strip():
+        _warm(regencia_settings.track_name_text or "", regencia_settings.speech_rate)
+    if regencia_settings.include_count_in:
+        for w in ("Um", "Dois", "Três", "Quatro"):
+            _warm(w, "+18%")
+    for cue in cues:
+        if cue.enabled and cue.text.strip():
+            _warm(cue.text, regencia_settings.speech_rate)
 
 
 def measure_cue_phrase_duration(

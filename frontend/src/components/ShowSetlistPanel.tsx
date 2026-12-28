@@ -6,10 +6,12 @@ import {
   Edit3,
   ListMusic,
   Plus,
+  Redo2,
   RotateCcw,
   SkipBack,
   SkipForward,
   Trash2,
+  Undo2,
 } from "lucide-react";
 import type { ProjectMap, ShowItem, ShowSongItem } from "../types";
 import type { ShowMixScope, UseShowModeResult } from "../hooks/useShowMode";
@@ -25,6 +27,8 @@ interface ShowSetlistPanelProps {
   onNextSong: () => void;
   onResetOverridesAndApply: () => void;
   onPromoteMixToShow: () => void;
+  onUndoShow?: () => void;
+  onRedoShow?: () => void;
 }
 
 export const ShowSetlistPanel: React.FC<ShowSetlistPanelProps> = ({
@@ -38,6 +42,8 @@ export const ShowSetlistPanel: React.FC<ShowSetlistPanelProps> = ({
   onNextSong,
   onResetOverridesAndApply,
   onPromoteMixToShow,
+  onUndoShow,
+  onRedoShow,
 }) => {
   const [editing, setEditing] = useState(false);
   const [newShowName, setNewShowName] = useState("");
@@ -62,15 +68,47 @@ export const ShowSetlistPanel: React.FC<ShowSetlistPanelProps> = ({
           <span style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 700, fontSize: 13 }}>
             <ListMusic size={15} color="#f59e0b" /> Planos de Show
           </span>
-          <span className="show-save-badge">
-            {showMode.saveStatus === "saving"
-              ? "Salvando..."
-              : showMode.saveStatus === "saved"
-                ? "Salvo"
-                : showMode.saveStatus === "error"
-                  ? "Erro ao salvar"
-                  : ""}
-          </span>
+          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+            <span className="show-save-badge">
+              {showMode.saveStatus === "saving"
+                ? "Salvando..."
+                : showMode.saveStatus === "saved"
+                  ? "Salvo"
+                  : showMode.saveStatus === "error"
+                    ? "Erro ao salvar"
+                    : ""}
+            </span>
+            <div className="history-btn-group">
+              <button
+                id="btn-show-undo"
+                type="button"
+                className="btn btn-secondary btn-icon"
+                disabled={!showMode.canUndo}
+                onClick={(e) => {
+                  e.currentTarget.blur();
+                  onUndoShow?.();
+                }}
+                title={showMode.undoLabel ? `Desfazer: ${showMode.undoLabel} (Ctrl+Z)` : "Nada para desfazer (Ctrl+Z)"}
+                aria-label="Desfazer"
+              >
+                <Undo2 size={12} />
+              </button>
+              <button
+                id="btn-show-redo"
+                type="button"
+                className="btn btn-secondary btn-icon"
+                disabled={!showMode.canRedo}
+                onClick={(e) => {
+                  e.currentTarget.blur();
+                  onRedoShow?.();
+                }}
+                title={showMode.redoLabel ? `Refazer: ${showMode.redoLabel} (Ctrl+Shift+Z)` : "Nada para refazer (Ctrl+Shift+Z)"}
+                aria-label="Refazer"
+              >
+                <Redo2 size={12} />
+              </button>
+            </div>
+          </div>
         </div>
 
         <div style={{ display: "flex", gap: 6 }}>

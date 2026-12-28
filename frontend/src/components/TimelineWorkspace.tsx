@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { Activity, GripVertical, Headphones, Layers, Mic, ZoomIn, ZoomOut } from "lucide-react";
+import { Activity, GripVertical, Headphones, Layers, Mic, Redo2, Undo2, ZoomIn, ZoomOut } from "lucide-react";
 import type { AppMode, CueEvent, ProjectMap, TempoRegion, TrackMixState } from "../types";
 import { TrackHeader } from "./TrackHeader";
 import { quantTimeToSnappedBarBeat } from "../utils/timelineGrid";
@@ -10,6 +10,8 @@ interface TimelineWorkspaceProps {
   mixStates: Record<string, TrackMixState>;
   overrideTrackIds?: Set<string>;
   onChangeMix: (trackId: string, patch: Partial<TrackMixState>) => void;
+  onMixGestureStart?: (key: string) => void;
+  onMixGestureEnd?: (key: string, label: string) => void;
   onApplyStageSplit: () => void;
   onResetStereoPan: () => void;
   currentTime: number;
@@ -22,7 +24,12 @@ interface TimelineWorkspaceProps {
   onSelectCue: (id: string) => void;
   onMoveCue?: (cueId: string, patch: Pick<CueEvent, "event_bar" | "event_beat" | "time_quant" | "speak_time_quant">) => void;
   regionsDirty?: boolean;
-  cuesDirty?: boolean;
+  canUndo?: boolean;
+  canRedo?: boolean;
+  undoLabel?: string | null;
+  redoLabel?: string | null;
+  onUndo?: () => void;
+  onRedo?: () => void;
   onSeek: (sec: number) => void;
   isLoadingAudio: boolean;
 }
@@ -79,6 +86,8 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
   mixStates,
   overrideTrackIds,
   onChangeMix,
+  onMixGestureStart,
+  onMixGestureEnd,
   onApplyStageSplit,
   onResetStereoPan,
   currentTime,
@@ -91,7 +100,12 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
   onSelectCue,
   onMoveCue,
   regionsDirty = false,
-  cuesDirty = false,
+  canUndo = false,
+  canRedo = false,
+  undoLabel = null,
+  redoLabel = null,
+  onUndo,
+  onRedo,
   onSeek,
   isLoadingAudio,
 }) => {
@@ -304,9 +318,6 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
           <span className="badge-stat">
             Avisos: <strong>{project.cues.filter((c) => c.enabled).length}</strong>
           </span>
-          {!isShow && cuesDirty && (
-            <span className="status-pill warn">Avisos com alterações não salvas</span>
-          )}
           {!isShow && regionsDirty && (
             <span className="status-pill warn">Aplique as regiões para arrastar avisos</span>
           )}
@@ -319,6 +330,38 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
         </div>
 
         <div className="toolbar-group">
+          {!isShow && (onUndo || onRedo) && (
+            <div className="history-btn-group">
+              <button
+                id="btn-studio-undo"
+                type="button"
+                className="btn btn-secondary btn-icon"
+                disabled={!canUndo}
+                onClick={(e) => {
+                  e.currentTarget.blur();
+                  onUndo?.();
+                }}
+                title={undoLabel ? `Desfazer: ${undoLabel} (Ctrl+Z)` : "Nada para desfazer (Ctrl+Z)"}
+                aria-label="Desfazer"
+              >
+                <Undo2 size={13} />
+              </button>
+              <button
+                id="btn-studio-redo"
+                type="button"
+                className="btn btn-secondary btn-icon"
+                disabled={!canRedo}
+                onClick={(e) => {
+                  e.currentTarget.blur();
+                  onRedo?.();
+                }}
+                title={redoLabel ? `Refazer: ${redoLabel} (Ctrl+Shift+Z)` : "Nada para refazer (Ctrl+Shift+Z)"}
+                aria-label="Refazer"
+              >
+                <Redo2 size={13} />
+              </button>
+            </div>
+          )}
           <button
             type="button"
             className="btn btn-secondary btn-sm"
@@ -407,6 +450,8 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
                 }
               }
               onChangeMix={onChangeMix}
+              onMixGestureStart={onMixGestureStart}
+              onMixGestureEnd={onMixGestureEnd}
             />
           ))}
         </div>

@@ -195,6 +195,19 @@ export async function updateCues(
   );
 }
 
+export async function resetProjectCues(
+  projectId: string,
+  regencia?: RegenciaSettings
+): Promise<ProjectMap> {
+  return handleJson<ProjectMap>(
+    await fetch(apiUrl(`/api/projects/${projectId}/cues/reset`), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(regencia ? { regencia } : {}),
+    })
+  );
+}
+
 export async function updateClick(
   projectId: string,
   click: ClickSettings
