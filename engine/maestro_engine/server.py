@@ -43,6 +43,7 @@ from .models import (
 )
 from .pipeline import (
     WORKSPACE_PROJECTS_DIR,
+    analyze_project_loudness,
     ensure_regencia_wav_materialized,
     get_project_dir,
     list_projects,
@@ -55,13 +56,23 @@ from .pipeline import (
     reset_cues_from_current_regions,
     run_full_pipeline,
     run_multitrack_pipeline,
+    save_project_map,
     set_project_regencia_source,
+    validate_project_id,
 )
+from .pitch_transposer import (
+    SUPPORTED_SEMITONES,
+    find_cached_transposition,
+    resolve_track_wav_for_transpose,
+    transpose_project_stems,
+)
+from .stems_catalog import ALL_KNOWN_TRACK_IDS
 from .regencia_generator import (
     get_available_voices,
     get_clip_wav_bytes_by_key,
     get_phrase_clip_meta,
     is_edge_tts_available,
+    is_edge_tts_circuit_open,
     is_espeak_available,
     prewarm_regencia_phrases,
     synthesize_cue_phrase,
@@ -71,6 +82,7 @@ from .separation_backends import (
     detect_compute_device,
     get_backend_capabilities,
 )
+from .show_backup import export_show_backup, import_show_backup
 from .show_plans import (
     ShowPlan,
     delete_show_plan,
@@ -106,6 +118,8 @@ JOBS_LOCK = JOB_QUEUE._lock
 PROJECT_LOCKS: Dict[str, threading.Lock] = {}
 PROJECT_LOCKS_GUARD = threading.Lock()
 MAX_UPLOAD_BYTES = int(os.environ.get("MAESTRO_MAX_UPLOAD_MB", "500")) * 1024 * 1024
+MAX_SHOW_BACKUP_UPLOAD_BYTES = 16 * 1024 * 1024 * 1024
+BACKUP_TTL_SEC = 3600
 
 
 def _get_project_lock(project_id: str) -> threading.Lock:
@@ -125,10 +139,24 @@ SHOW_LOCKS: Dict[str, threading.Lock] = {}
 SHOW_LOCKS_GUARD = threading.Lock()
 
 
+def _cleanup_expired_show_backups() -> None:
+    bdir = SHOWS_BASE_DIR / ".backups"
+    if not bdir.exists():
+        return
+    now_ts = datetime.now(timezone.utc).timestamp()
+    for fp in bdir.glob("*.maestroshow.zip"):
+        try:
+            if now_ts - fp.stat().st_mtime > BACKUP_TTL_SEC:
+                fp.unlink()
+        except OSError:
+            pass
+
+
 @app.on_event("startup")
 def _on_startup() -> None:
     try:
         startup_cleanup(PROJECTS_BASE_DIR)
+        _cleanup_expired_show_backups()
     except Exception as exc:
         logger.warning("startup_cleanup failed: %s", exc)
 
@@ -283,24 +311,33 @@ def api_list_projects():
     return list_projects(base_dir=PROJECTS_BASE_DIR)
 
 
+def _safe_pid(project_id: str) -> str:
+    try:
+        return validate_project_id(project_id, base_dir=PROJECTS_BASE_DIR)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
 @app.get("/api/projects/{project_id}", response_model=ProjectMap)
 def api_get_project(project_id: str):
+    safe_id = _safe_pid(project_id)
     try:
-        return load_project_map(project_id, base_dir=PROJECTS_BASE_DIR)
+        return load_project_map(safe_id, base_dir=PROJECTS_BASE_DIR)
     except FileNotFoundError:
         raise HTTPException(status_code=404, detail="Projeto não encontrado.")
 
 
 @app.delete("/api/projects/{project_id}")
 def api_delete_project(project_id: str):
-    _ensure_project_not_busy(project_id)
-    with _get_project_lock(project_id):
-        _ensure_project_not_busy(project_id)
-        pdir = get_project_dir(project_id, base_dir=PROJECTS_BASE_DIR)
+    safe_id = _safe_pid(project_id)
+    _ensure_project_not_busy(safe_id)
+    with _get_project_lock(safe_id):
+        _ensure_project_not_busy(safe_id)
+        pdir = get_project_dir(safe_id, base_dir=PROJECTS_BASE_DIR)
         if not pdir.exists():
             raise HTTPException(status_code=404, detail="Projeto não encontrado.")
         shutil.rmtree(pdir, ignore_errors=True)
-        return {"deleted": True, "project_id": project_id}
+        return {"deleted": True, "project_id": safe_id}
 
 
 MAX_MULTITRACK_UPLOAD_BYTES = 3 * 1024 * 1024 * 1024  # 3 GiB aggregate cap
@@ -618,6 +655,7 @@ def api_create_demo(payload: DemoRequestPayload = Body(default_factory=DemoReque
 
 @app.post("/api/projects/{project_id}/reseparate")
 def api_reseparate_project(project_id: str, payload: ReseparatePayload = Body(default_factory=ReseparatePayload)):
+    project_id = _safe_pid(project_id)
     try:
         proj = load_project_map(project_id, base_dir=PROJECTS_BASE_DIR)
     except FileNotFoundError:
@@ -732,14 +770,236 @@ def api_delete_show(show_id: str):
             raise HTTPException(status_code=404, detail="Plano de show não encontrado.")
 
 
+class TransposePayload(BaseModel):
+    semitones: int
+    transpose_drums: bool = False
+
+
+class UpdateKeyPayload(BaseModel):
+    musical_key: Optional[str] = None
+
+
+@app.put("/api/projects/{project_id}/key", response_model=ProjectMap)
+def api_update_project_key(project_id: str, payload: UpdateKeyPayload):
+    safe_id = _safe_pid(project_id)
+    with _get_project_lock(safe_id):
+        try:
+            proj = load_project_map(safe_id, base_dir=PROJECTS_BASE_DIR)
+            raw_key = (payload.musical_key or "").strip()
+            proj.musical_key = raw_key[:16] if raw_key else None
+            save_project_map(proj, base_dir=PROJECTS_BASE_DIR)
+            return proj
+        except FileNotFoundError:
+            raise HTTPException(status_code=404, detail="Projeto não encontrado.")
+
+
+@app.post("/api/projects/{project_id}/transpose")
+def api_transpose_project(project_id: str, payload: TransposePayload):
+    safe_id = _safe_pid(project_id)
+    s = int(payload.semitones)
+    if s not in SUPPORTED_SEMITONES:
+        raise HTTPException(status_code=400, detail="Transposição inválida. Use entre -6 e +6 semitons.")
+    if JOB_QUEUE.playback_guard.has_active_show_lease():
+        raise HTTPException(status_code=409, detail="Aguarde o fim da reprodução para ajustar o tom.")
+    _ensure_project_not_busy(safe_id)
+
+    with _get_project_lock(safe_id):
+        try:
+            proj = load_project_map(safe_id, base_dir=PROJECTS_BASE_DIR)
+        except FileNotFoundError:
+            raise HTTPException(status_code=404, detail="Projeto não encontrado.")
+
+        if s == 0:
+            proj.transpose_semitones = 0
+            proj.transpose_drums = bool(payload.transpose_drums)
+            save_project_map(proj, base_dir=PROJECTS_BASE_DIR)
+            return Response(content=proj.model_dump_json(), media_type="application/json", status_code=200)
+
+        cached = find_cached_transposition(proj, s, bool(payload.transpose_drums))
+        if cached is not None:
+            proj.transpose_semitones = s
+            proj.transpose_drums = bool(payload.transpose_drums)
+            save_project_map(proj, base_dir=PROJECTS_BASE_DIR)
+            return Response(content=proj.model_dump_json(), media_type="application/json", status_code=200)
+
+        if not shutil.which("rubberband"):
+            raise HTTPException(
+                status_code=503,
+                detail="Ferramenta de ajuste de tom indisponível neste computador.",
+            )
+
+    job_id = f"job_{uuid.uuid4().hex[:10]}"
+    tdrums = bool(payload.transpose_drums)
+
+    def _runner(cancel_evt, progress_cb, process_cb):
+        pdir_local = get_project_dir(safe_id, base_dir=PROJECTS_BASE_DIR)
+        with _get_project_lock(safe_id):
+            proj_local = load_project_map(safe_id, base_dir=PROJECTS_BASE_DIR)
+        entry = transpose_project_stems(
+            pdir=pdir_local,
+            project=proj_local,
+            semitones=s,
+            transpose_drums=tdrums,
+            cancel_event=cancel_evt,
+            progress_cb=progress_cb,
+            process_cb=process_cb,
+        )
+        with _get_project_lock(safe_id):
+            proj_fresh = load_project_map(safe_id, base_dir=PROJECTS_BASE_DIR)
+            existing_list = [
+                c for c in proj_fresh.cached_transpositions
+                if not (c.semitones == entry.semitones and bool(c.transpose_drums) == bool(entry.transpose_drums))
+            ]
+            existing_list.append(entry)
+            proj_fresh.cached_transpositions = existing_list
+            proj_fresh.transpose_semitones = s
+            proj_fresh.transpose_drums = tdrums
+            save_project_map(proj_fresh, base_dir=PROJECTS_BASE_DIR)
+
+    try:
+        job = JOB_QUEUE.enqueue(
+            job_id=job_id,
+            project_id=safe_id,
+            title=proj.title,
+            kind="transpose",
+            separation_engine=SeparationEngine.NONE,
+            runner=_runner,
+        )
+    except QueueFullError as exc:
+        raise HTTPException(status_code=429, detail=str(exc))
+    except ProjectBusyError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    return Response(content=job.model_dump_json(), media_type="application/json", status_code=202)
+
+
+class ExportShowBackupPayload(BaseModel):
+    mode: Literal["metadata", "full"] = "full"
+    include_raw_stems: bool = False
+    output_path: Optional[str] = None
+
+
+@app.post("/api/shows/{show_id}/export-backup")
+def api_export_show_backup(show_id: str, payload: ExportShowBackupPayload = Body(default_factory=ExportShowBackupPayload)):
+    try:
+        safe_sid = validate_show_id(show_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    _cleanup_expired_show_backups()
+    allow_local = os.environ.get("MAESTRO_ALLOW_LOCAL_EXPORT_DIR") == "1"
+    if payload.output_path and allow_local:
+        out_path = Path(payload.output_path).resolve()
+        filename = out_path.name
+        download_url = None
+    else:
+        bdir = SHOWS_BASE_DIR / ".backups"
+        bdir.mkdir(parents=True, exist_ok=True)
+        backup_id = f"{safe_sid}_{uuid.uuid4().hex[:8]}"
+        filename = f"{backup_id}.maestroshow.zip"
+        out_path = bdir / filename
+        download_url = f"/api/shows/{safe_sid}/backups/{filename}"
+
+    try:
+        res = export_show_backup(
+            show_id=safe_sid,
+            mode=payload.mode,
+            out_path=out_path,
+            shows_dir=SHOWS_BASE_DIR,
+            projects_dir=PROJECTS_BASE_DIR,
+            include_raw_stems=payload.include_raw_stems,
+        )
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="Plano de show não encontrado.")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    return {
+        "filename": filename,
+        "download_url": download_url,
+        "path": str(res.zip_path),
+        "size_bytes": res.size_bytes,
+        "missing_project_ids": res.missing_project_ids,
+        "warnings": res.warnings,
+    }
+
+
+@app.get("/api/shows/{show_id}/backups/{filename}")
+def api_download_show_backup(show_id: str, filename: str):
+    try:
+        safe_sid = validate_show_id(show_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    if "/" in filename or "\\" in filename or ".." in filename or not filename.endswith(".maestroshow.zip"):
+        raise HTTPException(status_code=400, detail="Nome de arquivo inválido.")
+    target = (SHOWS_BASE_DIR / ".backups" / filename).resolve()
+    base = (SHOWS_BASE_DIR / ".backups").resolve()
+    if not target.is_relative_to(base) or not target.exists():
+        raise HTTPException(status_code=404, detail="Pacote de show não encontrado ou expirado.")
+    return FileResponse(path=str(target), media_type="application/zip", filename=filename)
+
+
+@app.post("/api/shows/import-backup")
+async def api_import_show_backup(
+    file: UploadFile = File(...),
+    conflict_policy: Literal["create_new", "skip_existing"] = Form("create_new"),
+):
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(delete=False, suffix=".zip") as tmp:
+            tmp_path = Path(tmp.name)
+            written = 0
+            while True:
+                chunk = await file.read(1024 * 1024)
+                if not chunk:
+                    break
+                written += len(chunk)
+                if written > MAX_SHOW_BACKUP_UPLOAD_BYTES:
+                    raise HTTPException(status_code=413, detail="Pacote excede o limite de 16 GB.")
+                tmp.write(chunk)
+        res = await run_in_threadpool(
+            import_show_backup,
+            zip_path=tmp_path,
+            shows_dir=SHOWS_BASE_DIR,
+            projects_dir=PROJECTS_BASE_DIR,
+            conflict_policy=conflict_policy,
+        )
+        return {
+            "show": res.show.model_dump(),
+            "imported_project_ids": res.imported_project_ids,
+            "warnings": res.warnings,
+        }
+    except HTTPException:
+        raise
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    finally:
+        if tmp_path is not None and tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
+
+@app.post("/api/projects/{project_id}/analyze-loudness", response_model=ProjectMap)
+def api_analyze_loudness(project_id: str):
+    safe_id = _safe_pid(project_id)
+    with _get_project_lock(safe_id):
+        try:
+            return analyze_project_loudness(safe_id, base_dir=PROJECTS_BASE_DIR)
+        except FileNotFoundError:
+            raise HTTPException(status_code=404, detail="Projeto não encontrado.")
+        except Exception as exc:
+            logger.exception("Failed to analyze loudness: project_id=%s", safe_id)
+            raise HTTPException(status_code=500, detail=str(exc))
+
+
 @app.put("/api/projects/{project_id}/regencia-source", response_model=ProjectMap)
 def api_set_regencia_source(project_id: str, payload: RegenciaSourcePayload):
-    _ensure_project_not_busy(project_id)
-    with _get_project_lock(project_id):
-        _ensure_project_not_busy(project_id)
+    safe_id = _safe_pid(project_id)
+    _ensure_project_not_busy(safe_id)
+    with _get_project_lock(safe_id):
+        _ensure_project_not_busy(safe_id)
         try:
             return set_project_regencia_source(
-                project_id=project_id,
+                project_id=safe_id,
                 source=payload.source,
                 base_dir=PROJECTS_BASE_DIR,
             )
@@ -749,34 +1009,68 @@ def api_set_regencia_source(project_id: str, payload: RegenciaSourcePayload):
             raise HTTPException(status_code=400, detail=str(exc))
 
 
+_ALLOWED_WAV_TRACK_IDS = set(ALL_KNOWN_TRACK_IDS) | {"regencia_original"}
+
+
 @app.get("/api/projects/{project_id}/tracks/{track_id}.wav")
-def api_get_track_wav(project_id: str, track_id: str):
-    with _get_project_lock(project_id):
+def api_get_track_wav(
+    project_id: str,
+    track_id: str,
+    v: Optional[str] = None,
+    transpose: int = 0,
+    drums: int = 0,
+):
+    safe_id = _safe_pid(project_id)
+    if track_id not in _ALLOWED_WAV_TRACK_IDS:
+        raise HTTPException(status_code=400, detail=f"Identificador de faixa inválido: '{track_id}'.")
+    st = int(transpose)
+    if st not in SUPPORTED_SEMITONES:
+        raise HTTPException(status_code=400, detail="Transposição inválida. Use entre -6 e +6 semitons.")
+    with _get_project_lock(safe_id):
         if track_id == "regencia":
             try:
-                ensure_regencia_wav_materialized(project_id, base_dir=PROJECTS_BASE_DIR)
+                ensure_regencia_wav_materialized(safe_id, base_dir=PROJECTS_BASE_DIR)
             except FileNotFoundError:
                 raise HTTPException(status_code=404, detail="Projeto não encontrado.")
-        pdir = get_project_dir(project_id, base_dir=PROJECTS_BASE_DIR)
-        wav_path = pdir / "tracks" / f"{track_id}.wav"
+        pdir = get_project_dir(safe_id, base_dir=PROJECTS_BASE_DIR)
+        if st != 0:
+            try:
+                proj = load_project_map(safe_id, base_dir=PROJECTS_BASE_DIR)
+                wav_path = resolve_track_wav_for_transpose(
+                    pdir,
+                    proj,
+                    track_id,
+                    st,
+                    transpose_drums=bool(drums),
+                )
+            except FileNotFoundError:
+                raise HTTPException(status_code=404, detail="Projeto não encontrado.")
+        else:
+            wav_path = pdir / "tracks" / f"{track_id}.wav"
         if not wav_path.exists():
             raise HTTPException(status_code=404, detail=f"Faixa '{track_id}' não encontrada.")
+        cache_hdr = (
+            "private, max-age=31536000, immutable"
+            if (v is not None and v.strip())
+            else "no-store"
+        )
         return FileResponse(
             path=str(wav_path),
             media_type="audio/wav",
             filename=f"{track_id}.wav",
-            headers={"Cache-Control": "no-store"},
+            headers={"Cache-Control": cache_hdr},
         )
 
 
 @app.put("/api/projects/{project_id}/regions", response_model=ProjectMap)
 def api_update_regions(project_id: str, payload: UpdateRegionsPayload):
-    _ensure_project_not_busy(project_id)
-    with _get_project_lock(project_id):
-        _ensure_project_not_busy(project_id)
+    safe_id = _safe_pid(project_id)
+    _ensure_project_not_busy(safe_id)
+    with _get_project_lock(safe_id):
+        _ensure_project_not_busy(safe_id)
         try:
             return rerender_regions_and_quantization(
-                project_id=project_id,
+                project_id=safe_id,
                 new_regions=payload.regions,
                 click_settings=payload.click,
                 regencia_settings=payload.regencia,
@@ -785,7 +1079,7 @@ def api_update_regions(project_id: str, payload: UpdateRegionsPayload):
         except FileNotFoundError:
             raise HTTPException(status_code=404, detail="Projeto não encontrado.")
         except Exception as exc:
-            logger.exception("Failed to update regions: project_id=%s", project_id)
+            logger.exception("Failed to update regions: project_id=%s", safe_id)
             raise HTTPException(status_code=500, detail=str(exc))
 
 
@@ -795,68 +1089,71 @@ class ResetCuesPayload(BaseModel):
 
 @app.put("/api/projects/{project_id}/cues", response_model=ProjectMap)
 def api_update_cues(project_id: str, payload: UpdateCuesPayload):
-    _ensure_project_not_busy(project_id)
+    safe_id = _safe_pid(project_id)
+    _ensure_project_not_busy(safe_id)
     # Prewarm TTS phrases outside _get_project_lock so network retries never block WAV reads
     try:
-        snapshot = load_project_map(project_id, base_dir=PROJECTS_BASE_DIR)
+        snapshot = load_project_map(safe_id, base_dir=PROJECTS_BASE_DIR)
     except FileNotFoundError:
         raise HTTPException(status_code=404, detail="Projeto não encontrado.")
     eff_reg = payload.regencia if payload.regencia is not None else snapshot.config.regencia
-    prewarm_regencia_phrases(payload.cues, eff_reg, sr=snapshot.sample_rate)
+    prewarm_regencia_phrases(payload.cues, eff_reg, sr=snapshot.sample_rate, regions=snapshot.regions)
 
-    with _get_project_lock(project_id):
-        _ensure_project_not_busy(project_id)
+    with _get_project_lock(safe_id):
+        _ensure_project_not_busy(safe_id)
         try:
             updated = rerender_guides_only(
-                project_id=project_id,
+                project_id=safe_id,
                 cues=payload.cues,
                 regencia_settings=payload.regencia,
                 base_dir=PROJECTS_BASE_DIR,
                 defer_regencia_wav=payload.defer_wav,
             )
             if payload.defer_wav and updated.regencia_wav_dirty:
-                _schedule_regencia_materialization(project_id, delay_sec=2.0)
+                _schedule_regencia_materialization(safe_id, delay_sec=2.0)
             return updated
         except FileNotFoundError:
             raise HTTPException(status_code=404, detail="Projeto não encontrado.")
         except Exception as exc:
-            logger.exception("Failed to update cues: project_id=%s", project_id)
+            logger.exception("Failed to update cues: project_id=%s", safe_id)
             raise HTTPException(status_code=500, detail=str(exc))
 
 
 @app.post("/api/projects/{project_id}/cues/reset", response_model=ProjectMap)
 def api_reset_cues(project_id: str, payload: Optional[ResetCuesPayload] = Body(default=None)):
-    _ensure_project_not_busy(project_id)
-    with _get_project_lock(project_id):
-        _ensure_project_not_busy(project_id)
+    safe_id = _safe_pid(project_id)
+    _ensure_project_not_busy(safe_id)
+    with _get_project_lock(safe_id):
+        _ensure_project_not_busy(safe_id)
         try:
             return reset_cues_from_current_regions(
-                project_id=project_id,
+                project_id=safe_id,
                 regencia_settings=payload.regencia if payload is not None else None,
                 base_dir=PROJECTS_BASE_DIR,
             )
         except FileNotFoundError:
             raise HTTPException(status_code=404, detail="Projeto não encontrado.")
         except Exception as exc:
-            logger.exception("Failed to reset cues: project_id=%s", project_id)
+            logger.exception("Failed to reset cues: project_id=%s", safe_id)
             raise HTTPException(status_code=500, detail=str(exc))
 
 
 @app.put("/api/projects/{project_id}/click", response_model=ProjectMap)
 def api_update_click(project_id: str, click_settings: ClickSettings):
-    _ensure_project_not_busy(project_id)
-    with _get_project_lock(project_id):
-        _ensure_project_not_busy(project_id)
+    safe_id = _safe_pid(project_id)
+    _ensure_project_not_busy(safe_id)
+    with _get_project_lock(safe_id):
+        _ensure_project_not_busy(safe_id)
         try:
             return rerender_guides_only(
-                project_id=project_id,
+                project_id=safe_id,
                 click_settings=click_settings,
                 base_dir=PROJECTS_BASE_DIR,
             )
         except FileNotFoundError:
             raise HTTPException(status_code=404, detail="Projeto não encontrado.")
         except Exception as exc:
-            logger.exception("Failed to update click: project_id=%s", project_id)
+            logger.exception("Failed to update click: project_id=%s", safe_id)
             raise HTTPException(status_code=500, detail=str(exc))
 
 
@@ -867,6 +1164,7 @@ class UpdateTrimPayload(BaseModel):
 
 @app.put("/api/projects/{project_id}/trim", response_model=ProjectMap)
 def api_update_trim(project_id: str, payload: dict = Body(...)):
+    project_id = _safe_pid(project_id)
     _ensure_project_not_busy(project_id)
     if "trim" in payload and isinstance(payload["trim"], dict):
         parsed = UpdateTrimPayload.model_validate(payload)
@@ -893,6 +1191,7 @@ def api_update_trim(project_id: str, payload: dict = Body(...)):
 
 @app.post("/api/projects/{project_id}/reanalyze", response_model=ProjectMap)
 def api_reanalyze_project(project_id: str):
+    project_id = _safe_pid(project_id)
     _ensure_project_not_busy(project_id)
     with _get_project_lock(project_id):
         _ensure_project_not_busy(project_id)
@@ -913,6 +1212,8 @@ def api_voice_clips_manifest(payload: VoiceClipManifestPayload):
     seen: set[tuple[str, str]] = set()
     clips = []
     sr = max(8000, min(96000, int(payload.sample_rate or 44100)))
+    skip_edge = is_edge_tts_circuit_open()
+    consecutive_non_neural = 0
     for item in payload.items:
         txt = (item.text or "").strip()
         if not txt:
@@ -922,7 +1223,14 @@ def api_voice_clips_manifest(payload: VoiceClipManifestPayload):
         if dedup in seen:
             continue
         seen.add(dedup)
-        clips.append(get_phrase_clip_meta(txt, payload.voice, rate, sr))
+        meta = get_phrase_clip_meta(txt, payload.voice, rate, sr, skip_edge_tts=skip_edge)
+        clips.append(meta)
+        if meta.get("engine_used") != "edge-tts" and payload.voice != "offline-espeak-pt-br":
+            consecutive_non_neural += 1
+            if is_edge_tts_circuit_open() or consecutive_non_neural >= 2:
+                skip_edge = True
+        else:
+            consecutive_non_neural = 0
     return {"clips": clips}
 
 
@@ -952,31 +1260,38 @@ def api_preview_voice(payload: VoicePreviewPayload):
 
 @app.post("/api/projects/{project_id}/export")
 def api_export_project(project_id: str, request: ExportRequest):
-    _ensure_project_not_busy(project_id)
-    with _get_project_lock(project_id):
-        _ensure_project_not_busy(project_id)
+    safe_id = _safe_pid(project_id)
+    _ensure_project_not_busy(safe_id)
+    with _get_project_lock(safe_id):
+        _ensure_project_not_busy(safe_id)
         try:
-            project = ensure_regencia_wav_materialized(project_id, base_dir=PROJECTS_BASE_DIR)
-            pdir = get_project_dir(project_id, base_dir=PROJECTS_BASE_DIR)
-            export_path, files = export_project_multitrack(pdir, project, request)
+            project = ensure_regencia_wav_materialized(safe_id, base_dir=PROJECTS_BASE_DIR)
+            pdir = get_project_dir(safe_id, base_dir=PROJECTS_BASE_DIR)
+            eff_req = request
+            if request.output_dir and os.environ.get("MAESTRO_ALLOW_LOCAL_EXPORT_DIR") != "1":
+                eff_req = request.model_copy(update={"output_dir": None})
+            export_path, files = export_project_multitrack(pdir, project, eff_req)
             is_zip = export_path.suffix.lower() == ".zip"
             return {
                 "success": True,
                 "path": str(export_path),
                 "is_zip": is_zip,
-                "download_url": f"/api/projects/{project_id}/exports/{export_path.name}" if is_zip else None,
+                "download_url": f"/api/projects/{safe_id}/exports/{export_path.name}" if is_zip else None,
                 "files": files,
             }
         except FileNotFoundError:
             raise HTTPException(status_code=404, detail="Projeto não encontrado.")
         except Exception as exc:
-            logger.exception("Failed to export project: project_id=%s", project_id)
+            logger.exception("Failed to export project: project_id=%s", safe_id)
             raise HTTPException(status_code=500, detail=str(exc))
 
 
 @app.get("/api/projects/{project_id}/exports/{filename}")
 def api_download_export(project_id: str, filename: str):
-    pdir = get_project_dir(project_id, base_dir=PROJECTS_BASE_DIR)
+    safe_id = _safe_pid(project_id)
+    if Path(filename).name != filename or ".." in filename:
+        raise HTTPException(status_code=400, detail="Nome de arquivo inválido.")
+    pdir = get_project_dir(safe_id, base_dir=PROJECTS_BASE_DIR)
     file_path = pdir / "exports" / Path(filename).name
     if not file_path.exists():
         raise HTTPException(status_code=404, detail="Arquivo de exportação não encontrado.")

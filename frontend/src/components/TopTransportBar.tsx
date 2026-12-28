@@ -4,6 +4,8 @@ import {
   FolderPlus,
   Keyboard,
   ListMusic,
+  Lock,
+  OctagonAlert,
   Pause,
   Play,
   Radio,
@@ -11,6 +13,8 @@ import {
   Repeat,
   SlidersHorizontal,
   Square,
+  Trash2,
+  Unlock,
   Volume2,
   Waves,
 } from "lucide-react";
@@ -26,6 +30,8 @@ interface TopTransportBarProps {
   projects: ProjectMap[];
   activeProject: ProjectMap | null;
   onSelectProject: (id: string) => void;
+  onRequestDeleteProject?: () => void;
+  isDeletingProject?: boolean;
   onOpenImport: () => void;
   onOpenReseparate: () => void;
   onOpenExportTab: () => void;
@@ -40,8 +46,12 @@ interface TopTransportBarProps {
   activeRegion: TempoRegion | null;
   upcomingCue: CueEvent | null;
   loopRegion: boolean;
+  stageLocked?: boolean;
+  panicActive?: boolean;
   onTogglePlay: () => void;
   onStop: () => void;
+  onPanicFade?: () => void;
+  onToggleStageLock?: () => void;
   onToggleLoop: () => void;
   masterVolume: number;
   engine?: MultitrackAudioEngine | null;
@@ -64,6 +74,8 @@ export const TopTransportBar: React.FC<TopTransportBarProps> = ({
   projects,
   activeProject,
   onSelectProject,
+  onRequestDeleteProject,
+  isDeletingProject = false,
   onOpenImport,
   onOpenReseparate,
   onOpenExportTab,
@@ -78,8 +90,12 @@ export const TopTransportBar: React.FC<TopTransportBarProps> = ({
   activeRegion,
   upcomingCue,
   loopRegion,
+  stageLocked = false,
+  panicActive = false,
   onTogglePlay,
   onStop,
+  onPanicFade,
+  onToggleStageLock,
   onToggleLoop,
   masterVolume,
   engine = null,
@@ -88,6 +104,30 @@ export const TopTransportBar: React.FC<TopTransportBarProps> = ({
   onMasterGestureEnd,
 }) => {
   const isShow = mode === "show";
+  const [stopArmed, setStopArmed] = React.useState(false);
+  const stopArmTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
+  React.useEffect(() => {
+    if (!isPlaying && stopArmed) setStopArmed(false);
+    return () => {
+      if (stopArmTimerRef.current !== null) clearTimeout(stopArmTimerRef.current);
+    };
+  }, [isPlaying, stopArmed]);
+  const handleStopClick = (e: React.MouseEvent<HTMLButtonElement>) => {
+    e.currentTarget.blur();
+    if (isPlaying && (isShow || stageLocked)) {
+      if (stopArmed) {
+        if (stopArmTimerRef.current !== null) clearTimeout(stopArmTimerRef.current);
+        setStopArmed(false);
+        onStop();
+        return;
+      }
+      setStopArmed(true);
+      if (stopArmTimerRef.current !== null) clearTimeout(stopArmTimerRef.current);
+      stopArmTimerRef.current = setTimeout(() => setStopArmed(false), 1800);
+      return;
+    }
+    onStop();
+  };
   const barStr = currentBarBeat.isCountIn
     ? String(currentBarBeat.bar)
     : String(currentBarBeat.bar).padStart(3, "0");
@@ -95,7 +135,7 @@ export const TopTransportBar: React.FC<TopTransportBarProps> = ({
   return (
     <header className={`transport-bar ${isShow ? "show-mode" : ""}`}>
       <div className="transport-left">
-        <div className="brand-mark">
+        <div className="brand-mark" title="MaestroVS">
           <div className="brand-emblem" aria-hidden="true">
             <Waves size={17} strokeWidth={2.4} />
           </div>
@@ -151,6 +191,26 @@ export const TopTransportBar: React.FC<TopTransportBarProps> = ({
                 ))}
               </select>
             )}
+            {activeProject && onRequestDeleteProject && (
+              <button
+                id="btn-delete-song"
+                type="button"
+                className="btn btn-secondary btn-sm btn-icon-danger"
+                onClick={(e) => {
+                  e.currentTarget.blur();
+                  onRequestDeleteProject();
+                }}
+                disabled={isActiveProjectLocked || isDeletingProject || isLoadingAudio}
+                title={
+                  isActiveProjectLocked
+                    ? "Aguarde o processamento desta música terminar para excluí-la"
+                    : `Excluir "${activeProject.title}"`
+                }
+                aria-label={`Excluir música ${activeProject.title}`}
+              >
+                <Trash2 size={14} />
+              </button>
+            )}
             <button
               id="btn-new-song"
               type="button"
@@ -184,16 +244,52 @@ export const TopTransportBar: React.FC<TopTransportBarProps> = ({
             <button
               id="btn-transport-stop"
               type="button"
-              className={`transport-btn ${isShow ? "stage-lg" : ""}`}
-              onClick={(e) => {
-                e.currentTarget.blur();
-                onStop();
-              }}
+              className={`transport-btn ${isShow ? "stage-lg" : ""} ${stopArmed ? "stop-armed" : ""}`}
+              onClick={handleStopClick}
               disabled={isLoadingAudio}
-              title="Parar e voltar ao início"
+              title={
+                stopArmed
+                  ? "Clique novamente para parar"
+                  : isShow && isPlaying
+                    ? "Clique duas vezes para parar durante o show"
+                    : "Parar e voltar ao início"
+              }
             >
               <Square size={isShow ? 16 : 14} />
             </button>
+            {onPanicFade && (
+              <button
+                id="btn-transport-panic"
+                type="button"
+                className={`btn btn-sm transport-panic-btn ${panicActive ? "pulsing" : ""}`}
+                onClick={(e) => {
+                  e.currentTarget.blur();
+                  onPanicFade();
+                }}
+                disabled={!isPlaying && !panicActive}
+                title="Pânico: fade de emergência (Shift + Esc)"
+                aria-label="Pânico (fade de emergência)"
+              >
+                <OctagonAlert size={13} />
+                <span>{panicActive ? "Parar agora" : "Pânico"}</span>
+              </button>
+            )}
+            {isShow && onToggleStageLock && (
+              <button
+                id="btn-stage-lock"
+                type="button"
+                className={`btn btn-sm stage-lock-btn ${stageLocked ? "locked" : "btn-secondary"}`}
+                onClick={(e) => {
+                  e.currentTarget.blur();
+                  onToggleStageLock();
+                }}
+                title={stageLocked ? "Destravar controles de palco" : "Travar controles durante o show"}
+                aria-label={stageLocked ? "Palco Travado" : "Travar Palco"}
+              >
+                {stageLocked ? <Lock size={13} /> : <Unlock size={13} />}
+                <span>{stageLocked ? "Palco Travado" : "Travar Palco"}</span>
+              </button>
+            )}
             {isLoadingAudio && audioLoadProgress && (
               <span className="status-pill warn" style={{ whiteSpace: "nowrap" }}>
                 Áudio {audioLoadProgress.loaded}/{audioLoadProgress.total}

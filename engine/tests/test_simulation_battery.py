@@ -296,3 +296,182 @@ def test_full_trim_negative_margin_overhang_recovery_and_click_stop_torture(tmp_
     )
     exp_frames = {f: sf.info(str(exp_dir / f)).frames for f in files if f.endswith(".wav")}
     assert len(set(exp_frames.values())) == 1
+
+
+def test_6_8_compound_ballad_avoids_2_3_hemiola_and_noisy_intro_downbeat():
+    sr = 44100
+    bpm = 174.0  # 58 BPM dotted-quarter
+    head_noise_sec = 3.5
+    song = _make_metered_song(
+        sr=sr,
+        bpm=bpm,
+        ts_num=6,
+        ts_den=8,
+        bars=18,
+        head_silence_sec=head_noise_sec,
+        tail_silence_sec=1.0,
+    )
+    # Overlay crisp 6/8 acoustic guitar-style eighth-note arpeggio plucks on every beat
+    beat_dur = 60.0 / bpm
+    pluck_freqs = [261.63, 329.63, 392.00, 523.25, 392.00, 329.63]
+    pluck_len = int(0.18 * sr)
+    tp = np.arange(pluck_len, dtype=np.float32) / float(sr)
+    pluck_env = np.minimum(1.0, tp / 0.008) * np.exp(-tp * 18.0)
+    for bar in range(18):
+        for b in range(6):
+            s0 = int(round((head_noise_sec + (bar * 6 + b) * beat_dur) * sr))
+            if s0 < song.shape[1]:
+                ln = min(pluck_len, song.shape[1] - s0)
+                f = pluck_freqs[b]
+                amp = 0.34 if b == 0 else (0.28 if b == 3 else 0.24)
+                pluck = (amp * np.sin(2.0 * np.pi * f * tp[:ln]) * pluck_env[:ln]).astype(np.float32)
+                song[:, s0 : s0 + ln] += np.stack([pluck, pluck], axis=0)
+    # Inject loud crowd/applause burst in the first 3.2s to test downbeat robustness
+    rng = np.random.default_rng(123)
+    noise_len = int(3.2 * sr)
+    noise = rng.standard_normal(noise_len).astype(np.float32) * 0.45
+    song[:, :noise_len] += np.stack([noise, noise], axis=0)
+    peak = float(np.max(np.abs(song)))
+    if peak > 0.98:
+        song *= 0.95 / peak
+
+    res = tempo_quantizer.analyze_tempo_regions(
+        stems={k: song if k == "drums" else np.zeros_like(song) for k in CANONICAL_STEMS[:1]},
+        full_audio=song,
+        sr=sr,
+    )
+    assert len(res.regions) == 1
+    reg = res.regions[0]
+    meter = (reg.time_signature_num, reg.time_signature_den)
+    # Must NEVER trap at 4/4 or the 110..122 BPM 2:3 hemiola cross-rhythm:
+    # accept 6/8 @ 170..176 BPM or its exact bar-equivalent 3/4 @ 85..88 BPM (both 2.069s/bar).
+    assert not (110.0 <= reg.target_bpm <= 122.0), (
+        f"Trapped on 2:3 cross-rhythm alias: {meter} @ {reg.target_bpm} BPM"
+    )
+    assert (
+        (meter == (6, 8) and 170.0 <= reg.target_bpm <= 176.0)
+        or (meter == (3, 4) and 85.0 <= reg.target_bpm <= 88.0)
+    ), f"Expected 6/8 @ ~174 BPM (or equivalent 3/4 @ ~87 BPM), got {meter} @ {reg.target_bpm} BPM"
+
+    # Downbeats after the noisy intro must land tightly on true 2.069s bar starts
+    bar_dur = 6.0 * 60.0 / bpm
+    beat_times = np.asarray(res.beat_times_orig, dtype=np.float64)
+    downbeats = beat_times[:: reg.time_signature_num]
+    body_dbs = downbeats[downbeats >= head_noise_sec - 0.1]
+    assert len(body_dbs) >= 6
+    phase_errs = ((body_dbs - head_noise_sec + 0.5 * bar_dur) % bar_dur) - 0.5 * bar_dur
+    assert float(np.median(np.abs(phase_errs))) < 0.08, (
+        f"Downbeat misaligned after noisy intro: median phase err={np.median(np.abs(phase_errs)):.3f}s"
+    )
+
+    # Direct 3:2 guard check: a 174 BPM 6/8 envelope with crisp 1-beat pulses + 3/6-beat accents
+    # must resolve to 172..176 BPM (never locking onto the 116 BPM 2:3 cross-rhythm).
+    hop = 256
+    fps = sr / float(hop)
+    env_len = int(40.0 * fps)
+    oenv = np.zeros(env_len, dtype=np.float32)
+    kenv = np.zeros(env_len, dtype=np.float32)
+    period_frames = fps * 60.0 / 174.0
+    for k in range(int(env_len / period_frames)):
+        idx = int(round(k * period_frames))
+        if idx >= env_len:
+            break
+        oenv[idx] = 1.0 if (k % 6 == 0) else (0.78 if (k % 3 == 0) else 0.52)
+        kenv[idx] = 1.0 if (k % 6 == 0) else (0.55 if (k % 3 == 0) else 0.18)
+    _, _, g_bpm, _ = tempo_quantizer._estimate_local_tempo_curve(oenv, sr=sr, hop_length=hop, kick_env=kenv)
+    assert not (110.0 <= g_bpm <= 122.0), f"Trapped on 116 BPM 2:3 cross-rhythm: {g_bpm}"
+    assert (172.0 <= g_bpm <= 176.0) or (85.0 <= g_bpm <= 88.0), (
+        f"Expected 174 BPM 6/8 pulse (or exact 1/2 alias 87 BPM), got {g_bpm}"
+    )
+
+
+def test_trim_preserves_tempo_and_bars_even_with_stale_beat_times_orig(tmp_path: Path, monkeypatch):
+    sr = 44100
+    song = _make_metered_song(
+        sr=sr,
+        bpm=173.0,
+        ts_num=6,
+        ts_den=8,
+        bars=16,
+        head_silence_sec=1.0,
+        tail_silence_sec=1.0,
+    )
+    src_wav = tmp_path / "stale_beats_6_8.wav"
+    audio_io.save_audio_wav(src_wav, song, sr=sr, bit_depth=24, peak_limit=False)
+    projects_dir = tmp_path / "projects"
+
+    monkeypatch.setattr(
+        regencia_generator,
+        "synthesize_cue_phrase_with_meta",
+        lambda text, v, r, _sr, cache_dir=None: (np.zeros(int(0.2 * _sr), dtype=np.float32), "edge-tts", 0.2),
+    )
+    monkeypatch.setattr(pipeline, "measure_cue_phrase_duration", lambda text, v, r, s: (0.2, "edge-tts"))
+
+    proj = pipeline.run_full_pipeline(
+        source_audio_path=src_wav,
+        title="Stale Beats Guard",
+        config=ProcessingConfig(
+            separation_engine=SeparationEngine.FAST_DSP,
+            click=ClickSettings(count_in_bars=1, stop_before_tail=False),
+            regencia=RegenciaSettings(voice="pt-BR-AntonioNeural"),
+            trim=TrimSettings(enabled=False, mode="manual"),
+        ),
+        base_dir=projects_dir,
+    )
+    # Force a clean 6/8 @ 173 BPM region matching source duration and deliberately corrupt
+    # project.beat_times_orig to 2/3 of the true beat count (reproducing the legacy 116 vs 173 BPM bug).
+    src_dur = proj.source_num_samples / float(sr)
+    true_bars = max(4, int(round(src_dur / (6.0 * 60.0 / 173.0))))
+    reg_68 = proj.regions[0].model_copy(
+        update={
+            "start_bar": 1,
+            "end_bar": 1 + true_bars,
+            "original_bpm": 173.2,
+            "target_bpm": 173.0,
+            "time_signature_num": 6,
+            "time_signature_den": 8,
+            "start_time_orig": 0.0,
+            "end_time_orig": round(src_dur, 4),
+        }
+    )
+    stale_count = max(8, int(round(true_bars * 6 * (2.0 / 3.0))))
+    proj.regions = [reg_68]
+    proj.beat_times_orig = [round(i * (src_dur / stale_count), 4) for i in range(stale_count)]
+    pipeline.save_project_map(proj, base_dir=projects_dir)
+
+    # Move start trim forward and back; region bar count must NEVER shrink to 2/3!
+    fwd = pipeline.rerender_trim_and_lead_in(
+        proj.project_id,
+        TrimSettings(
+            enabled=True,
+            mode="manual",
+            start_sample=int(2.2 * sr),
+            end_sample=proj.source_num_samples,
+            extra_head_beats=0,
+        ),
+        base_dir=projects_dir,
+    )
+    assert fwd.regions[0].end_bar - fwd.regions[0].start_bar == true_bars
+    assert fwd.regions[0].time_signature_num == 6
+    assert fwd.regions[0].time_signature_den == 8
+    anchors = fwd.orig_to_quant_anchors
+    ratios = [
+        ((anchors[i][0] - anchors[i - 1][0]) / sr) / (anchors[i][1] - anchors[i - 1][1])
+        for i in range(1, len(anchors))
+        if (anchors[i][1] - anchors[i - 1][1]) > 0.1
+    ]
+    assert 0.90 <= float(np.median(ratios)) <= 1.10, f"Unexpected speed ratio after trim: {np.median(ratios):.3f}"
+
+    back = pipeline.rerender_trim_and_lead_in(
+        proj.project_id,
+        TrimSettings(
+            enabled=True,
+            mode="manual",
+            start_sample=0,
+            end_sample=proj.source_num_samples,
+            extra_head_beats=0,
+        ),
+        base_dir=projects_dir,
+    )
+    assert back.regions[0].end_bar - back.regions[0].start_bar == true_bars
+    assert abs(back.total_duration_sec - back.count_in_duration_sec - src_dur) / src_dur <= 0.08

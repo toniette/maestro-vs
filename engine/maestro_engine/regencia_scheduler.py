@@ -1,11 +1,24 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import Dict, List, Optional, Sequence
+from dataclasses import dataclass, field
+from typing import Dict, List, Optional, Sequence, Tuple
 
+from .count_in_patterns import (
+    COUNT_WORDS_PT,
+    DEFAULT_COUNT_IN_PATTERN,
+    advance_click_beats,
+    bpm_to_count_in_rate,
+    expand_count_in_steps,
+    get_count_in_span_beats,
+)
 from .models import CueEvent, RegenciaSettings, TempoRegion
+from .tempo_quantizer import bar_beat_to_quant_time
 
-COUNT_WORDS_PT = ("Um", "Dois", "Três", "Quatro", "Cinco", "Seis")
+OUT_OF_WINDOW_EPS_SEC = -0.005
+RESERVATION_PAD_SEC = 0.06
+PASS2_MIN_FIT_SEC = 0.25
+ANNOUNCEMENT_START_SEC = 0.05
+ANNOUNCEMENT_GUARD_SEC = 0.08
 
 
 def normalize_phrase_key(rate: str, text: str) -> str:
@@ -20,6 +33,399 @@ class ScheduledRegenciaClip:
     start_sec: float
     max_duration_sec: float
     gain: float
+    cue_id: Optional[str] = None
+    cue_kind: str = "spoken"
+
+
+@dataclass(frozen=True)
+class BlockSpan:
+    start_sec: float
+    end_sec: float
+
+
+@dataclass(frozen=True)
+class SkippedOverlapSlot:
+    cue_id: str
+    bar: int
+    beat: float
+    text: str
+
+
+@dataclass(frozen=True)
+class RegenciaScheduleResult:
+    clips: List[ScheduledRegenciaClip] = field(default_factory=list)
+    out_of_window_ids: List[str] = field(default_factory=list)
+    suppressed_cue_ids: List[str] = field(default_factory=list)
+    skipped_overlap_slots: List[SkippedOverlapSlot] = field(default_factory=list)
+    block_spans_by_cue_id: Dict[str, BlockSpan] = field(default_factory=dict)
+    announcement_suppressed: bool = False
+
+
+def _region_for_bar(bar: int, regions: Sequence[TempoRegion]) -> TempoRegion:
+    for reg in regions:
+        if reg.start_bar <= bar < reg.end_bar:
+            return reg
+    return regions[0] if bar < regions[0].start_bar else regions[-1]
+
+
+def _overlaps(a0: float, a1: float, b0: float, b1: float) -> bool:
+    return a0 < b1 and b0 < a1
+
+
+def _find_free_slot_before_deadline(
+    preferred_start: float,
+    desired_dur: float,
+    deadline: float,
+    occupied_intervals: Sequence[Tuple[float, float]],
+    min_fit_sec: float = PASS2_MIN_FIT_SEC,
+) -> Optional[Tuple[float, float]]:
+    """
+    Find a non-overlapping placement inside [0, deadline] relative to Pass-1 reservations
+    and already-scheduled Pass-2 intervals.
+    Returns (start_sec, max_duration_sec) or None if no >= min_fit_sec slot exists.
+    """
+    if deadline <= 0.0:
+        return None
+
+    sorted_occ = sorted(occupied_intervals, key=lambda iv: (iv[0], iv[1]))
+    # Merge overlapping occupied intervals
+    merged: List[Tuple[float, float]] = []
+    for s0, s1 in sorted_occ:
+        if s1 <= 0.0:
+            continue
+        cs0 = max(0.0, s0)
+        if merged and cs0 <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], s1))
+        else:
+            merged.append((cs0, s1))
+
+    # Build free intervals inside [0.0, deadline]
+    free_gaps: List[Tuple[float, float]] = []
+    cur = 0.0
+    for s0, s1 in merged:
+        if s0 >= deadline:
+            break
+        if s0 > cur:
+            free_gaps.append((cur, min(deadline, s0)))
+        cur = max(cur, s1)
+    if cur < deadline:
+        free_gaps.append((cur, deadline))
+
+    if not free_gaps:
+        return None
+
+    # 1) Try preferred_start inside any free gap (or pushing slightly right inside same/later gap)
+    best_right: Optional[Tuple[float, float]] = None
+    for g0, g1 in free_gaps:
+        if g1 <= preferred_start and g1 - g0 < min_fit_sec:
+            continue
+        if g0 <= preferred_start < g1:
+            avail = g1 - preferred_start
+            if avail >= min_fit_sec:
+                return preferred_start, avail
+        elif g0 > preferred_start:
+            avail = g1 - g0
+            if avail >= min_fit_sec and best_right is None:
+                best_right = (g0, avail)
+
+    if best_right is not None:
+        return best_right
+
+    # 2) Pull earlier into the latest free gap ending at or before preferred_start
+    for g0, g1 in reversed(free_gaps):
+        if g1 <= preferred_start + 1e-6:
+            avail = g1 - g0
+            if avail >= min_fit_sec:
+                start = max(g0, g1 - desired_dur)
+                return start, g1 - start
+
+    # 3) If preferred_start sat inside an occupied block but an earlier gap fits
+    for g0, g1 in reversed(free_gaps):
+        if g0 < preferred_start:
+            avail = g1 - g0
+            if avail >= min_fit_sec:
+                start = max(g0, g1 - desired_dur)
+                return start, g1 - start
+
+    return None
+
+
+def build_regencia_schedule_with_result(
+    cues: Sequence[CueEvent],
+    regions: Sequence[TempoRegion],
+    settings: RegenciaSettings,
+    lead_in_bars: int,
+    count_in_bars_config: int,
+    announcement_active: bool,
+    announcement_text: str,
+    count_in_start_sec: float,
+    total_duration_sec: float,
+    clip_durations: Dict[str, float],
+    announcement_is_beep: bool = False,
+    total_lead_in_beats: Optional[int] = None,
+) -> RegenciaScheduleResult:
+    """
+    Two-pass deterministic cue placement scheduler mirrored 1:1 in frontend regenciaScheduler.ts.
+
+    Pass 1 (Hard-Locked Count-Ins & Bounded Announcement):
+      - Schedules enabled in-window count_in blocks strictly on Click beats across region boundaries.
+      - Out-of-window blocks (block_start_sec < -0.005) are muted whole and recorded in out_of_window_ids.
+      - Overlapping later count-in slots are skipped and recorded in skipped_overlap_slots.
+      - Registers one contiguous reservation [block_start - 0.06, block_end + 0.06] per active block.
+      - Places Track Name announcement at t=0.05s bounded by min(earliest_count_in, first_reg_start) - 0.08.
+
+    Pass 2 (Elastic Regular Spoken Cues):
+      - Schedules enabled spoken cues outside Pass-1 reservations and prior Pass-2 cues (+0.06s pad).
+      - Pulls earlier / trims only if >= 0.25s fits before the reservation; never pushes past own time_quant.
+    """
+    del lead_in_bars, count_in_bars_config, total_lead_in_beats  # Retired legacy implicit params
+
+    total_limit = max(0.0, float(total_duration_sec))
+    if total_limit <= 0.0:
+        return RegenciaScheduleResult()
+
+    clips: List[ScheduledRegenciaClip] = []
+    out_of_window_ids: List[str] = []
+    suppressed_cue_ids: List[str] = []
+    skipped_overlap_slots: List[SkippedOverlapSlot] = []
+    block_spans_by_cue_id: Dict[str, BlockSpan] = {}
+    announcement_suppressed = False
+
+    lead_in_sec = float(regions[0].start_time_quant) if regions else 0.0
+
+    # --- PASS 1: Hard-Locked Count-In Blocks ---
+    count_in_cues = [
+        c for c in cues if c.enabled and getattr(c, "cue_kind", "spoken") == "count_in"
+    ]
+    count_in_entries: List[Tuple[float, CueEvent]] = []
+    for c in count_in_cues:
+        if regions:
+            b_start = bar_beat_to_quant_time(
+                c.event_bar, c.event_beat, list(regions), lead_in_sec, clamp_zero=False
+            )
+        else:
+            b_start = float(c.time_quant)
+        if b_start < OUT_OF_WINDOW_EPS_SEC:
+            out_of_window_ids.append(c.id)
+            continue
+        if b_start >= total_limit:
+            continue
+        count_in_entries.append((b_start, c))
+
+    count_in_entries.sort(key=lambda pair: (pair[0], pair[1].id))
+
+    occupied_beat_keys: set[Tuple[int, int]] = set()
+    pass1_reservations: List[Tuple[float, float]] = []
+    earliest_count_in_start: Optional[float] = None
+
+    for raw_block_start, cue in count_in_entries:
+        block_start = max(0.0, raw_block_start)
+        if not regions:
+            continue
+        start_reg = _region_for_bar(cue.event_bar, regions)
+        pattern_id = cue.count_in_pattern or DEFAULT_COUNT_IN_PATTERN
+        steps = expand_count_in_steps(pattern_id, start_reg.time_signature_num)
+        span_beats = get_count_in_span_beats(pattern_id, start_reg.time_signature_num)
+        end_bar, end_beat = advance_click_beats(
+            cue.event_bar, cue.event_beat, span_beats, regions
+        )
+        block_end = min(
+            total_limit,
+            max(
+                block_start,
+                bar_beat_to_quant_time(end_bar, end_beat, list(regions), lead_in_sec, clamp_zero=False),
+            ),
+        )
+        block_spans_by_cue_id[cue.id] = BlockSpan(
+            start_sec=round(block_start, 6),
+            end_sec=round(block_end, 6),
+        )
+        if earliest_count_in_start is None or block_start < earliest_count_in_start:
+            earliest_count_in_start = block_start
+
+        for idx, step in enumerate(steps):
+            s_bar, s_beat = advance_click_beats(
+                cue.event_bar, cue.event_beat, step.beat_offset, regions
+            )
+            step_start = max(
+                0.0,
+                bar_beat_to_quant_time(s_bar, s_beat, list(regions), lead_in_sec, clamp_zero=False),
+            )
+            if step_start >= total_limit:
+                continue
+            slot_key = (s_bar, int(round(s_beat * 1000.0)))
+            if slot_key in occupied_beat_keys:
+                skipped_overlap_slots.append(
+                    SkippedOverlapSlot(
+                        cue_id=cue.id,
+                        bar=s_bar,
+                        beat=s_beat,
+                        text=step.word,
+                    )
+                )
+                continue
+            occupied_beat_keys.add(slot_key)
+
+            local_reg = _region_for_bar(s_bar, regions)
+            local_beat_dur = 60.0 / max(30.0, float(local_reg.target_bpm))
+            if idx + 1 < len(steps):
+                n_bar, n_beat = advance_click_beats(
+                    cue.event_bar, cue.event_beat, steps[idx + 1].beat_offset, regions
+                )
+                next_start = max(
+                    step_start,
+                    bar_beat_to_quant_time(n_bar, n_beat, list(regions), lead_in_sec, clamp_zero=False),
+                )
+                slot_gap = max(0.0, next_start - step_start)
+            else:
+                slot_gap = local_beat_dur
+
+            rate = bpm_to_count_in_rate(local_reg.target_bpm)
+            p_key = normalize_phrase_key(rate, step.word)
+            max_dur = min(max(0.0, slot_gap - 0.02), local_beat_dur * 0.85, total_limit - step_start)
+            if max_dur <= 0.0:
+                continue
+
+            clips.append(
+                ScheduledRegenciaClip(
+                    phrase_key=p_key,
+                    text=step.word,
+                    rate=rate,
+                    start_sec=round(step_start, 6),
+                    max_duration_sec=round(max_dur, 6),
+                    gain=0.95,
+                    cue_id=cue.id,
+                    cue_kind="count_in",
+                )
+            )
+
+        # Contiguous reservation window blocks regular cues from slipping inside spaced gaps
+        pass1_reservations.append(
+            (max(0.0, block_start - RESERVATION_PAD_SEC), min(total_limit, block_end + RESERVATION_PAD_SEC))
+        )
+
+    # --- PASS 1b: Bounded Track Name Announcement ---
+    ann_clean = (announcement_text or "").strip()
+    if announcement_active and not announcement_is_beep and ann_clean:
+        p_key = normalize_phrase_key(settings.speech_rate, ann_clean)
+        dur = float(clip_durations.get(p_key, 0.0))
+        bound_candidates: List[float] = [total_limit]
+        if earliest_count_in_start is not None:
+            bound_candidates.append(earliest_count_in_start - ANNOUNCEMENT_GUARD_SEC)
+        if regions:
+            bound_candidates.append(float(regions[0].start_time_quant) - ANNOUNCEMENT_GUARD_SEC)
+        safe_max_end = min(bound_candidates)
+        max_dur = safe_max_end - ANNOUNCEMENT_START_SEC
+        if dur <= 0.0 or max_dur <= 0.0:
+            announcement_suppressed = True
+        else:
+            clips.append(
+                ScheduledRegenciaClip(
+                    phrase_key=p_key,
+                    text=ann_clean,
+                    rate=settings.speech_rate,
+                    start_sec=ANNOUNCEMENT_START_SEC,
+                    max_duration_sec=round(max_dur, 6),
+                    gain=1.0,
+                    cue_id=None,
+                    cue_kind="announcement",
+                )
+            )
+            ann_end = ANNOUNCEMENT_START_SEC + min(dur, max_dur)
+            pass1_reservations.append(
+                (0.0, min(total_limit, ann_end + RESERVATION_PAD_SEC))
+            )
+
+    # --- PASS 2: Elastic Regular Spoken Cues ---
+    occupied_intervals: List[Tuple[float, float]] = list(pass1_reservations)
+    regular_cues = [
+        c
+        for c in cues
+        if c.enabled
+        and getattr(c, "cue_kind", "spoken") != "count_in"
+        and (c.text or "").strip()
+    ]
+    regular_cues.sort(
+        key=lambda c: (float(c.speak_time_quant), int(c.event_bar), float(c.event_beat), c.id)
+    )
+
+    for cue in regular_cues:
+        if regions:
+            t_event = bar_beat_to_quant_time(
+                cue.event_bar, cue.event_beat, list(regions), lead_in_sec, clamp_zero=False
+            )
+            ev_reg = _region_for_bar(cue.event_bar, regions)
+            lead_sec = float(cue.lead_beats) * (60.0 / max(30.0, float(ev_reg.target_bpm)))
+            t_speak_raw = t_event - lead_sec
+        else:
+            t_event = float(cue.time_quant)
+            t_speak_raw = float(cue.speak_time_quant)
+
+        if t_event >= total_limit:
+            continue
+
+        # Check out-of-window negative cue
+        if t_speak_raw < OUT_OF_WINDOW_EPS_SEC and t_event < PASS2_MIN_FIT_SEC:
+            out_of_window_ids.append(cue.id)
+            continue
+
+        cue_text = cue.text.strip()
+        p_key = normalize_phrase_key(settings.speech_rate, cue_text)
+        dur = float(clip_durations.get(p_key, 0.5))
+
+        preferred_start = max(0.0, t_speak_raw)
+        # Never push a pre-event cue past its own musical event timestamp
+        deadline = min(total_limit, max(0.0, t_event)) if float(cue.lead_beats) > 0.0 and t_event > 0.0 else total_limit
+        if float(cue.lead_beats) > 0.0 and t_event <= PASS2_MIN_FIT_SEC:
+            # Negative cue with no room before event timestamp
+            out_of_window_ids.append(cue.id)
+            continue
+
+        placement = _find_free_slot_before_deadline(
+            preferred_start=preferred_start,
+            desired_dur=dur,
+            deadline=deadline,
+            occupied_intervals=occupied_intervals,
+            min_fit_sec=PASS2_MIN_FIT_SEC,
+        )
+        if placement is None:
+            # If the raw speak time itself was before 0.0 and there's no room at all, mark out_of_window; otherwise suppressed
+            if t_speak_raw < OUT_OF_WINDOW_EPS_SEC:
+                out_of_window_ids.append(cue.id)
+            else:
+                suppressed_cue_ids.append(cue.id)
+            continue
+
+        start_sec, avail_dur = placement
+        if start_sec >= total_limit:
+            continue
+        actual_dur = min(dur, avail_dur)
+        clips.append(
+            ScheduledRegenciaClip(
+                phrase_key=p_key,
+                text=cue_text,
+                rate=settings.speech_rate,
+                start_sec=round(start_sec, 6),
+                max_duration_sec=round(avail_dur, 6),
+                gain=1.0,
+                cue_id=cue.id,
+                cue_kind="spoken",
+            )
+        )
+        occupied_intervals.append(
+            (max(0.0, start_sec - RESERVATION_PAD_SEC), min(total_limit, start_sec + actual_dur + RESERVATION_PAD_SEC))
+        )
+
+    clips.sort(key=lambda cl: (cl.start_sec, 0 if cl.cue_kind == "count_in" else 1, cl.cue_id or ""))
+
+    return RegenciaScheduleResult(
+        clips=clips,
+        out_of_window_ids=out_of_window_ids,
+        suppressed_cue_ids=suppressed_cue_ids,
+        skipped_overlap_slots=skipped_overlap_slots,
+        block_spans_by_cue_id=block_spans_by_cue_id,
+        announcement_suppressed=announcement_suppressed,
+    )
 
 
 def build_regencia_schedule(
@@ -36,146 +442,21 @@ def build_regencia_schedule(
     announcement_is_beep: bool = False,
     total_lead_in_beats: Optional[int] = None,
 ) -> List[ScheduledRegenciaClip]:
-    """
-    Pure deterministic cue placement schedule mirrored 1:1 in frontend regenciaScheduler.ts.
-    - Places optional Track Name announcement at t=0.05s inside lead-in window.
-    - Places beat-synced count-in during the final pre-Bar-1 bar when enabled.
-    - Schedules adjacent cues sequentially (+0.06s anti-overlap gap) as individual cached
-      clips — NO 0.55s composite string merging — so moving cues stays 100% cache-hit.
-    """
-    total_limit = max(0.0, float(total_duration_sec))
-    if total_limit <= 0.0:
-        return []
-
-    schedule: List[ScheduledRegenciaClip] = []
-    announcement_end_sec = 0.0
-
-    # 0) Optional Track Name Announcement
-    ann_clean = (announcement_text or "").strip()
-    if announcement_active and not announcement_is_beep and ann_clean:
-        p_key = normalize_phrase_key(settings.speech_rate, ann_clean)
-        dur = float(clip_durations.get(p_key, 0.0))
-        safe_max_end = max(0.05, count_in_start_sec - 0.08) if regions else total_limit
-        max_dur = max(0.0, min(total_limit, safe_max_end) - 0.05)
-        if dur > 0.0 and max_dur > 0.0:
-            schedule.append(
-                ScheduledRegenciaClip(
-                    phrase_key=p_key,
-                    text=ann_clean,
-                    rate=settings.speech_rate,
-                    start_sec=0.05,
-                    max_duration_sec=round(max_dur, 6),
-                    gain=1.0,
-                )
-            )
-            announcement_end_sec = 0.05 + min(dur, max_dur)
-
-    # 1) Beat-synced spoken Count-In during the final pre-Bar-1 bar (auto-activates when total >= 1 bar)
-    occupied_until_sec = announcement_end_sec
-    n_beats_first = int(regions[0].time_signature_num) if regions else 4
-    eff_lead_in_beats = (
-        int(total_lead_in_beats)
-        if total_lead_in_beats is not None
-        else int(lead_in_bars) * n_beats_first
-    )
-    has_spoken_count_in = (
-        bool(settings.include_count_in)
-        and eff_lead_in_beats >= n_beats_first
-        and len(regions) > 0
-    )
-    if has_spoken_count_in:
-        first_reg = regions[0]
-        beat_dur = 60.0 / max(30.0, float(first_reg.target_bpm))
-        n_beats = int(first_reg.time_signature_num)
-        count_words = COUNT_WORDS_PT[:n_beats]
-        bar_start_sec = max(0.0, float(count_in_start_sec))
-        for b_idx, word in enumerate(count_words):
-            start_sec = bar_start_sec + b_idx * beat_dur
-            if start_sec >= total_limit:
-                continue
-            p_key = normalize_phrase_key("+18%", word)
-            dur = float(clip_durations.get(p_key, 0.25))
-            max_dur = min(beat_dur * 0.85, total_limit - start_sec)
-            if max_dur <= 0.0:
-                continue
-            schedule.append(
-                ScheduledRegenciaClip(
-                    phrase_key=p_key,
-                    text=word,
-                    rate="+18%",
-                    start_sec=round(start_sec, 6),
-                    max_duration_sec=round(max_dur, 6),
-                    gain=0.95,
-                )
-            )
-            occupied_until_sec = max(
-                occupied_until_sec,
-                min(total_limit, start_sec + min(dur, max_dur)),
-            )
-
-    # 2) Active Cues (sequential, individual clips, deterministic anti-overlap)
-    active_cues = [
-        c
-        for c in cues
-        if c.enabled and (c.text or "").strip() and float(c.time_quant) < total_limit
-    ]
-    active_cues.sort(key=lambda c: (float(c.speak_time_quant), int(c.event_bar), float(c.event_beat)))
-
-    announce_guard_sec = (announcement_end_sec + 0.15) if announcement_end_sec > 0.0 else 0.0
-    last_end_sec = occupied_until_sec
-
-    for cue in active_cues:
-        t_speak = float(cue.speak_time_quant)
-        if int(cue.event_bar) == 1:
-            if announcement_active and t_speak < announce_guard_sec:
-                free_slot_end = (
-                    (count_in_start_sec - 0.15)
-                    if has_spoken_count_in
-                    else ((float(regions[0].start_time_quant) - 0.15) if regions else 0.0)
-                )
-                if announce_guard_sec + 0.35 <= free_slot_end:
-                    t_speak = announce_guard_sec
-                else:
-                    continue
-            elif has_spoken_count_in:
-                cat_val = cue.category.value if hasattr(cue.category, "value") else str(cue.category)
-                free_before_count_in = float(count_in_start_sec)
-                if free_before_count_in < 0.45 and cat_val == "estrutura":
-                    continue
-                if t_speak < occupied_until_sec:
-                    if free_before_count_in >= 0.45 and not announcement_active:
-                        t_speak = 0.05
-                    else:
-                        continue
-        if t_speak >= total_limit:
-            continue
-
-        start_sec = max(t_speak, last_end_sec + 0.06) if t_speak >= last_end_sec - 0.8 else t_speak
-        if announcement_active and start_sec < announce_guard_sec:
-            start_sec = announce_guard_sec
-        if start_sec >= total_limit:
-            continue
-
-        cue_text = cue.text.strip()
-        p_key = normalize_phrase_key(settings.speech_rate, cue_text)
-        dur = float(clip_durations.get(p_key, 0.5))
-        max_dur = max(0.0, total_limit - start_sec)
-        if max_dur <= 0.0:
-            continue
-
-        schedule.append(
-            ScheduledRegenciaClip(
-                phrase_key=p_key,
-                text=cue_text,
-                rate=settings.speech_rate,
-                start_sec=round(start_sec, 6),
-                max_duration_sec=round(max_dur, 6),
-                gain=1.0,
-            )
-        )
-        last_end_sec = max(last_end_sec, min(total_limit, start_sec + min(dur, max_dur)))
-
-    return schedule
+    """Compatibility wrapper returning scheduled clip list."""
+    return build_regencia_schedule_with_result(
+        cues=cues,
+        regions=regions,
+        settings=settings,
+        lead_in_bars=lead_in_bars,
+        count_in_bars_config=count_in_bars_config,
+        announcement_active=announcement_active,
+        announcement_text=announcement_text,
+        count_in_start_sec=count_in_start_sec,
+        total_duration_sec=total_duration_sec,
+        clip_durations=clip_durations,
+        announcement_is_beep=announcement_is_beep,
+        total_lead_in_beats=total_lead_in_beats,
+    ).clips
 
 
 def compose_regencia_peaks_from_schedule(

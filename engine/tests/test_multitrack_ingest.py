@@ -193,7 +193,7 @@ def test_multitrack_pipeline_omit_empty_stems_click_oracle_and_regencia_toggle(t
         base_dir=projects_dir,
     )
 
-    assert proj.schema_version == 4
+    assert proj.schema_version == 5
     assert proj.import_mode == "multitrack"
     assert proj.has_original_regencia is True
     assert proj.active_regencia_source == "original"

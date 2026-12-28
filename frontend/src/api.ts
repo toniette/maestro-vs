@@ -358,8 +358,65 @@ export async function exportMultitrack(
   );
 }
 
-export function trackWavUrl(projectId: string, trackId: string, cacheBust: number): string {
-  return apiUrl(`/api/projects/${projectId}/tracks/${trackId}.wav?v=${cacheBust}`);
+export function trackWavUrl(
+  projectId: string,
+  trackId: string,
+  cacheBust: string | number,
+  transpose?: number,
+  transposeDrums?: boolean
+): string {
+  const params = new URLSearchParams({ v: String(cacheBust) });
+  if (transpose !== undefined && transpose !== 0) {
+    params.set("transpose", String(Math.round(transpose)));
+    if (transposeDrums) params.set("drums", "1");
+  }
+  return apiUrl(`/api/projects/${projectId}/tracks/${trackId}.wav?${params.toString()}`);
+}
+
+export async function analyzeProjectLoudness(projectId: string): Promise<ProjectMap> {
+  return handleJson<ProjectMap>(
+    await fetch(apiUrl(`/api/projects/${projectId}/analyze-loudness`), { method: "POST" })
+  );
+}
+
+export async function updateProjectKey(
+  projectId: string,
+  musicalKey: string | null
+): Promise<ProjectMap> {
+  return handleJson<ProjectMap>(
+    await fetch(apiUrl(`/api/projects/${projectId}/key`), {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ musical_key: musicalKey }),
+    })
+  );
+}
+
+export async function transposeProject(
+  projectId: string,
+  semitones: number,
+  transposeDrums = false
+): Promise<{ status: number; project?: ProjectMap; job?: JobProgress }> {
+  const res = await fetch(apiUrl(`/api/projects/${projectId}/transpose`), {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ semitones, transpose_drums: transposeDrums }),
+  });
+  if (!res.ok) {
+    let detail = `Erro ${res.status}`;
+    try {
+      const data = (await res.json()) as { detail?: string };
+      if (data?.detail) detail = data.detail;
+    } catch {
+      // ignore
+    }
+    throw new Error(detail);
+  }
+  const data = await res.json();
+  if (res.status === 202) {
+    return { status: 202, job: data as JobProgress };
+  }
+  return { status: 200, project: data as ProjectMap };
 }
 
 export async function fetchShows(): Promise<ShowPlan[]> {
@@ -386,6 +443,24 @@ export async function updateShow(showId: string, plan: ShowPlan): Promise<ShowPl
   );
 }
 
+export function updateShowKeepalive(showId: string, plan: ShowPlan): boolean {
+  const body = JSON.stringify(plan);
+  if (new Blob([body]).size > 60 * 1024) {
+    return false;
+  }
+  try {
+    void fetch(apiUrl(`/api/shows/${showId}`), {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body,
+      keepalive: true,
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export async function duplicateShow(showId: string): Promise<ShowPlan> {
   return handleJson<ShowPlan>(
     await fetch(apiUrl(`/api/shows/${showId}/duplicate`), { method: "POST" })
@@ -394,4 +469,43 @@ export async function duplicateShow(showId: string): Promise<ShowPlan> {
 
 export async function deleteShow(showId: string): Promise<void> {
   await handleJson(await fetch(apiUrl(`/api/shows/${showId}`), { method: "DELETE" }));
+}
+
+export async function exportShowBackup(
+  showId: string,
+  payload: { mode: "metadata" | "full"; include_raw_stems?: boolean; output_path?: string | null }
+): Promise<{
+  filename: string;
+  download_url: string | null;
+  path: string;
+  size_bytes: number;
+  missing_project_ids: string[];
+  warnings: string[];
+}> {
+  return handleJson(
+    await fetch(apiUrl(`/api/shows/${showId}/export-backup`), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    })
+  );
+}
+
+export async function importShowBackupFile(
+  file: File,
+  conflictPolicy: "create_new" | "skip_existing" = "create_new"
+): Promise<{
+  show: ShowPlan;
+  imported_project_ids: string[];
+  warnings: string[];
+}> {
+  const form = new FormData();
+  form.append("file", file);
+  form.append("conflict_policy", conflictPolicy);
+  return handleJson(
+    await fetch(apiUrl("/api/shows/import-backup"), {
+      method: "POST",
+      body: form,
+    })
+  );
 }

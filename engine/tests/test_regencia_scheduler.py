@@ -1,17 +1,26 @@
 from __future__ import annotations
 
+import json
 import os
 import time
 from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
+import pytest
 from fastapi.testclient import TestClient
+from pydantic import ValidationError
 
 import maestro_engine.pipeline as pipeline_mod
 import maestro_engine.regencia_generator as reg_gen
 import maestro_engine.server as server_mod
 from maestro_engine.audio_io import save_audio_wav
+from maestro_engine.count_in_patterns import (
+    advance_click_beats,
+    bpm_to_count_in_rate,
+    expand_count_in_steps,
+    rate_to_espeak_wpm,
+)
 from maestro_engine.models import (
     ClickSettings,
     CueCategory,
@@ -21,12 +30,16 @@ from maestro_engine.models import (
     RegenciaSettings,
     StemTrackInfo,
     TempoRegion,
+    migrate_project_map,
 )
 from maestro_engine.regencia_scheduler import (
     build_regencia_schedule,
+    build_regencia_schedule_with_result,
     compose_regencia_peaks_from_schedule,
     normalize_phrase_key,
 )
+
+GOLDEN_PATH = Path(__file__).parent / "fixtures" / "regencia_count_in_golden.json"
 
 
 def _golden_regions() -> list[TempoRegion]:
@@ -49,117 +62,135 @@ def _golden_regions() -> list[TempoRegion]:
     ]
 
 
-def _golden_cues() -> list[CueEvent]:
-    return [
-        # Bar-1 structure cue whose speak_time collides with announcement (0.2 < 1.40)
-        # -> shifted cleanly into free gap [1.40, 1.85] before count-in starts at 2.0s
+def _count_in_cue(cue_id: str = "ci_1", bar: int = -1, beat: float = 1.0, pattern: str = "bar_1") -> CueEvent:
+    return CueEvent(
+        id=cue_id,
+        text="Contagem",
+        display_label="Contagem 4/4",
+        category=CueCategory.COUNT_IN,
+        cue_kind="count_in",
+        count_in_pattern=pattern,
+        event_bar=bar,
+        event_beat=beat,
+        lead_beats=0.0,
+        time_quant=0.0,
+        speak_time_quant=0.0,
+        enabled=True,
+    )
+
+
+def test_shared_golden_fixture_parity():
+    data = json.loads(GOLDEN_PATH.read_text(encoding="utf-8"))
+
+    for case in data["bpm_rate_cases"]:
+        rate = bpm_to_count_in_rate(case["bpm"])
+        assert rate == case["expected_rate"]
+        assert rate_to_espeak_wpm(rate) == case["expected_espeak_wpm"]
+
+    for pat in data["pattern_matrix"]:
+        steps = expand_count_in_steps(pat["pattern"], pat["num"])
+        assert [s.word for s in steps] == pat["words"]
+        assert [s.beat_offset for s in steps] == [float(o) for o in pat["offsets"]]
+
+    for sc in data["schedule_cases"]:
+        regions = [TempoRegion(**r) for r in sc["regions"]]
+        cues = [CueEvent(**c) for c in sc["cues"]]
+        settings = RegenciaSettings(**sc["settings"])
+        res = build_regencia_schedule_with_result(
+            cues=cues,
+            regions=regions,
+            settings=settings,
+            lead_in_bars=0,
+            count_in_bars_config=0,
+            announcement_active=sc["announcement_active"],
+            announcement_text=sc["announcement_text"],
+            count_in_start_sec=0.0,
+            total_duration_sec=sc["total_duration_sec"],
+            clip_durations=sc["clip_durations"],
+        )
+        assert [c.text for c in res.clips] == sc["expected_texts"], sc["name"]
+        for got, exp in zip(res.clips, sc["expected_starts"]):
+            assert abs(got.start_sec - exp) <= 1e-6, f"{sc['name']}: {got.text} {got.start_sec} != {exp}"
+        assert res.suppressed_cue_ids == sc["expected_suppressed_ids"], sc["name"]
+        assert res.out_of_window_ids == sc["expected_out_of_window_ids"], sc["name"]
+        assert res.announcement_suppressed == sc["expected_announcement_suppressed"], sc["name"]
+
+
+def test_event_bar_zero_and_unknown_pattern_rejected():
+    with pytest.raises(ValidationError):
         CueEvent(
-            id="c_intro",
+            id="bad_zero",
             text="Intro",
             display_label="Intro",
-            category=CueCategory.STRUCTURE,
-            event_bar=1,
-            event_beat=1.0,
-            lead_beats=2.0,
-            time_quant=4.0,
-            speak_time_quant=0.2,
-            enabled=True,
-        ),
-        # Two closely-spaced cues (0.2s apart) — MUST stay separate sequential clips (+0.06s gap), NO composite string merge!
+            event_bar=0,
+        )
+    with pytest.raises(ValidationError):
         CueEvent(
-            id="c_refrao",
-            text="Refrão",
-            display_label="Refrão",
-            category=CueCategory.STRUCTURE,
-            event_bar=5,
-            event_beat=1.0,
-            lead_beats=2.0,
-            time_quant=12.0,
-            speak_time_quant=11.0,
-            enabled=True,
-        ),
-        CueEvent(
-            id="c_bat",
-            text="Entra bateria",
-            display_label="Entra bateria",
-            category=CueCategory.ENTRANCE,
-            event_bar=5,
-            event_beat=1.0,
-            lead_beats=1.6,
-            time_quant=12.0,
-            speak_time_quant=11.2,
-            enabled=True,
-        ),
-        # Past total duration — skipped
-        CueEvent(
-            id="c_tail",
-            text="Final",
-            display_label="Final",
-            category=CueCategory.STRUCTURE,
-            event_bar=12,
-            event_beat=1.0,
-            lead_beats=2.0,
-            time_quant=26.0,
-            speak_time_quant=25.0,
-            enabled=True,
-        ),
-    ]
+            id="bad_pat",
+            text="Contagem",
+            display_label="Contagem",
+            cue_kind="count_in",
+            count_in_pattern="nonexistent_pattern",
+            event_bar=-1,
+        )
 
 
-def test_golden_schedule_sequential_no_merge_and_announcement_guard():
-    regions = _golden_regions()
-    cues = _golden_cues()
-    settings = RegenciaSettings(
-        voice="pt-BR-AntonioNeural",
-        speech_rate="+10%",
-        include_count_in=True,
-        announce_track_name=True,
-        track_name_text="Minha Música",
-        volume=0.95,
-    )
-    durations = {
-        normalize_phrase_key("+10%", "Minha Música"): 1.2,
-        normalize_phrase_key("+18%", "Um"): 0.22,
-        normalize_phrase_key("+18%", "Dois"): 0.24,
-        normalize_phrase_key("+18%", "Três"): 0.24,
-        normalize_phrase_key("+18%", "Quatro"): 0.26,
-        normalize_phrase_key("+10%", "Intro"): 0.45,
-        normalize_phrase_key("+10%", "Refrão"): 0.50,
-        normalize_phrase_key("+10%", "Entra bateria"): 0.70,
+def test_v4_to_v5_migration_is_one_shot_and_idempotent():
+    raw_v4 = {
+        "schema_version": 4,
+        "project_id": "vs_mig_v4",
+        "title": "Old v4",
+        "source_filename": "x.wav",
+        "created_at": "2026-12-27T00:00:00+00:00",
+        "lead_in_bars": 1,
+        "lead_in_beats": 0,  # Fallback to lead_in_bars * n_beats_first
+        "config": {"regencia": {"include_count_in": True, "include_structure": False}},
+        "regions": [
+            {
+                "id": "r1", "name": "-", "start_bar": 1, "end_bar": 5,
+                "original_bpm": 120.0, "target_bpm": 120.0,
+                "time_signature_num": 4, "time_signature_den": 4,
+            }
+        ],
+        "cues": [],
     }
-    sched = build_regencia_schedule(
-        cues=cues,
-        regions=regions,
-        settings=settings,
-        lead_in_bars=2,
-        count_in_bars_config=1,
-        announcement_active=True,
-        announcement_text="Minha Música",
-        count_in_start_sec=2.0,
-        total_duration_sec=20.0,
-        clip_durations=durations,
-        announcement_is_beep=False,
-    )
+    mig = migrate_project_map(raw_v4)
+    assert mig["schema_version"] == 5
+    assert len(mig["cues"]) == 1
+    assert mig["cues"][0]["cue_kind"] == "count_in"
+    assert mig["cues"][0]["event_bar"] == -1
+    assert mig["cues"][0]["category"] == "contagem"
 
-    assert [s.text for s in sched] == [
-        "Minha Música",
-        "Um",
-        "Dois",
-        "Três",
-        "Quatro",
-        "Intro",
-        "Refrão",
-        "Entra bateria",
+    # Deleting count-in and re-migrating v5 MUST NOT resurrect it
+    mig["cues"] = []
+    mig2 = migrate_project_map(mig)
+    assert mig2["schema_version"] == 5
+    assert mig2["cues"] == []
+
+
+def test_advance_click_beats_zero_less_and_cross_region_fractional():
+    regs = [
+        TempoRegion(
+            id="r1", name="A", start_bar=1, end_bar=3,
+            original_bpm=100.0, target_bpm=100.0,
+            time_signature_num=3, time_signature_den=4,
+            start_time_orig=0.0, end_time_orig=3.6,
+            start_time_quant=1.8, end_time_quant=5.4,
+        ),
+        TempoRegion(
+            id="r2", name="B", start_bar=3, end_bar=6,
+            original_bpm=120.0, target_bpm=120.0,
+            time_signature_num=4, time_signature_den=4,
+            start_time_orig=3.6, end_time_orig=9.6,
+            start_time_quant=5.4, end_time_quant=11.4,
+        ),
     ]
-    assert sched[0].start_sec == 0.05
-    assert sched[0].max_duration_sec == 1.87  # (2.0 - 0.08) - 0.05
-    assert sched[1].start_sec == 2.0
-    assert sched[4].start_sec == 3.5
-    # Bar-1 Intro shifted after announcement guard (0.05 + 1.2 + 0.15 = 1.40)
-    assert abs(sched[5].start_sec - 1.4) < 1e-6
-    # Adjacent cues MUST stay separate with +0.06s gap (11.0 + 0.50 + 0.06 = 11.56)
-    assert abs(sched[6].start_sec - 11.0) < 1e-6
-    assert abs(sched[7].start_sec - 11.56) < 1e-6
+    # -1:3 + 1 -> 1:1 (skips Bar 0)
+    assert advance_click_beats(-1, 3.0, 1.0, regs) == (1, 1.0)
+    # Fractional 1.5 inside 3/4
+    assert advance_click_beats(1, 1.0, 1.5, regs) == (1, 2.5)
+    # Crossing from 3/4 region into 4/4 region
+    assert advance_click_beats(2, 2.0, 3.0, regs) == (3, 2.0)
 
 
 def test_compose_regencia_peaks_projects_mini_peaks():
@@ -173,8 +204,8 @@ def test_compose_regencia_peaks_projects_mini_peaks():
                 event_bar=2,
                 event_beat=1.0,
                 lead_beats=0.0,
-                time_quant=5.0,
-                speak_time_quant=5.0,
+                time_quant=6.0,
+                speak_time_quant=6.0,
                 enabled=True,
             )
         ],
@@ -197,14 +228,25 @@ def test_compose_regencia_peaks_projects_mini_peaks():
     )
     assert len(peaks) == 100
     assert peaks[0] == 0.0
-    assert peaks[50] == 0.4  # 0.8 * 0.5
+    # Bar 2 beat 1 in _golden_regions() (start_time_quant=4.0, 4/4 @ 120 BPM) = 6.0s -> bin 60
+    assert peaks[60] == 0.4  # 0.8 * 0.5
     assert peaks[99] == 0.0
+
+
+def test_truncation_fade_copies_without_mutating_cached_clip():
+    src = np.ones(4410, dtype=np.float32) * 0.8
+    orig = src.copy()
+    seg = reg_gen._apply_truncation_fade_copy(src[:1000].copy(), 44100)
+    assert np.allclose(src, orig)
+    assert seg[-1] == 0.0
+    assert seg[0] == pytest.approx(0.8)
 
 
 def test_voice_clip_manifest_and_clip_download_endpoints(tmp_path: Path):
     reg_gen.clear_polished_clip_cache()
+    reg_gen.reset_edge_tts_circuit()
     client = TestClient(server_mod.app)
-    fake_clip = (0.3 * np.ones(2205, dtype=np.float32))
+    fake_clip = 0.3 * np.ones(2205, dtype=np.float32)
 
     with patch.object(reg_gen, "synthesize_cue_phrase_with_meta", return_value=(fake_clip, "edge-tts", 0.1)):
         resp = client.post(
@@ -216,7 +258,7 @@ def test_voice_clip_manifest_and_clip_download_endpoints(tmp_path: Path):
                 "items": [
                     {"text": "Refrão"},
                     {"text": "refrão"},  # deduplicated
-                    {"text": "Um", "rate": "+18%"},
+                    {"text": "Um", "rate": "+22%"},
                 ],
             },
         )
@@ -303,7 +345,7 @@ def test_defer_wav_skips_write_and_materializes_on_track_get(tmp_path: Path):
                 filename="regencia.wav",
                 duration_sec=8.0,
                 default_volume=0.95,
-                default_pan=-1.0,
+                default_pan=0.0,
                 peaks=[0.0] * 16,
             )
         ],
@@ -331,76 +373,21 @@ def test_defer_wav_skips_write_and_materializes_on_track_get(tmp_path: Path):
             assert reg_wav.stat().st_mtime > old_mtime + 1.0
 
 
-def test_golden_negative_bar_extra_head_beats_cases():
-    settings_no_ann = RegenciaSettings(
-        voice="pt-BR-AntonioNeural",
-        speech_rate="+10%",
-        include_count_in=True,
-        announce_track_name=False,
-        volume=0.95,
-    )
-    settings_ann = settings_no_ann.model_copy(
-        update={"announce_track_name": True, "track_name_text": "Minha Música"}
-    )
-    durations = {
-        normalize_phrase_key("+10%", "Minha Música"): 1.2,
-        normalize_phrase_key("+18%", "Um"): 0.22,
-        normalize_phrase_key("+18%", "Dois"): 0.24,
-        normalize_phrase_key("+18%", "Três"): 0.24,
-        normalize_phrase_key("+18%", "Quatro"): 0.26,
-        normalize_phrase_key("+10%", "Intro"): 0.45,
-    }
-
-    # Case A: extra_head_beats = 2 (< 1 full bar, count_in_bars=0) -> Click-only (no spoken count-in)
-    reg_2 = [_golden_regions()[0].model_copy(update={"start_time_quant": 1.0, "end_time_quant": 17.0})]
-    sched_2 = build_regencia_schedule(
-        cues=[],
-        regions=reg_2,
-        settings=settings_no_ann,
-        lead_in_bars=1,
-        count_in_bars_config=0,
-        announcement_active=False,
-        announcement_text="",
-        count_in_start_sec=0.0,
-        total_duration_sec=17.0,
-        clip_durations=durations,
-        total_lead_in_beats=2,
-    )
-    assert sched_2 == []
-
-    # Case B: extra_head_beats = 4 (== 1 full bar, count_in_bars=0) -> spoken count-in auto-activates at -1:1 (0.0s)
+def test_pass1_priority_and_out_of_window_count_in():
     reg_4 = [_golden_regions()[0].model_copy(update={"start_time_quant": 2.0, "end_time_quant": 18.0})]
-    sched_4 = build_regencia_schedule(
-        cues=[],
+    res = build_regencia_schedule_with_result(
+        cues=[_count_in_cue("ci_out", bar=-2), _count_in_cue("ci_ok", bar=-1)],
         regions=reg_4,
-        settings=settings_no_ann,
+        settings=RegenciaSettings(include_count_in=False, announce_track_name=True, track_name_text="Música"),
         lead_in_bars=1,
-        count_in_bars_config=0,
-        announcement_active=False,
-        announcement_text="",
-        count_in_start_sec=0.0,
-        total_duration_sec=18.0,
-        clip_durations=durations,
-        total_lead_in_beats=4,
-    )
-    assert [s.text for s in sched_4] == ["Um", "Dois", "Três", "Quatro"]
-    assert [s.start_sec for s in sched_4] == [0.0, 0.5, 1.0, 1.5]
-
-    # Case C: extra_head_beats = 8 (count_in_bars=0) + announcement fixed at 0.05s, count-in anchored at -1:1 (2.0s)
-    sched_8 = build_regencia_schedule(
-        cues=[_golden_cues()[0]],
-        regions=_golden_regions(),
-        settings=settings_ann,
-        lead_in_bars=2,
         count_in_bars_config=0,
         announcement_active=True,
-        announcement_text="Minha Música",
-        count_in_start_sec=2.0,
-        total_duration_sec=20.0,
-        clip_durations=durations,
-        total_lead_in_beats=8,
+        announcement_text="Música",
+        count_in_start_sec=0.0,
+        total_duration_sec=18.0,
+        clip_durations={normalize_phrase_key("+12%", "Música"): 1.0},
     )
-    assert [s.text for s in sched_8] == ["Minha Música", "Um", "Dois", "Três", "Quatro", "Intro"]
-    assert sched_8[0].start_sec == 0.05
-    assert [s.start_sec for s in sched_8[1:5]] == [2.0, 2.5, 3.0, 3.5]
-    assert abs(sched_8[5].start_sec - 1.4) < 1e-6
+    assert [s.text for s in res.clips] == ["Um", "Dois", "Três", "Quatro"]
+    assert [s.start_sec for s in res.clips] == [0.0, 0.5, 1.0, 1.5]
+    assert res.out_of_window_ids == ["ci_out"]
+    assert res.announcement_suppressed is True

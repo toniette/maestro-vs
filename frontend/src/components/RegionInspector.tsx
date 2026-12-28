@@ -3,6 +3,7 @@ import { GitMerge, RefreshCw, Scissors } from "lucide-react";
 import type { ProcessingTelemetry, TempoRegion } from "../types";
 import { getQuantizationLabel } from "../uiLabels";
 import { changeRegionMeterPreservingBeats } from "../utils/timelineGrid";
+import { KeyTransposeControl } from "./KeyTransposeControl";
 import { NumericInput } from "./NumericInput";
 
 interface RegionInspectorProps {
@@ -14,6 +15,13 @@ interface RegionInspectorProps {
   dirty: boolean;
   isSaving: boolean;
   readOnly?: boolean;
+  musicalKey?: string | null;
+  transposeSemitones?: number;
+  transposeDrums?: boolean;
+  isTransposing?: boolean;
+  transposeUnavailableReason?: string | null;
+  onChangeMusicalKey?: (key: string | null) => void;
+  onChangeTranspose?: (semitones: number, transposeDrums: boolean) => void;
   onSelectRegion: (id: string) => void;
   onChangeRegions: (regions: TempoRegion[]) => void;
   onApplyQuantization: () => void;
@@ -34,6 +42,13 @@ export const RegionInspector: React.FC<RegionInspectorProps> = ({
   dirty,
   isSaving,
   readOnly = false,
+  musicalKey = null,
+  transposeSemitones = 0,
+  transposeDrums = false,
+  isTransposing = false,
+  transposeUnavailableReason = null,
+  onChangeMusicalKey,
+  onChangeTranspose,
   onSelectRegion,
   onChangeRegions,
   onApplyQuantization,
@@ -208,6 +223,19 @@ export const RegionInspector: React.FC<RegionInspectorProps> = ({
             </button>
           </div>
         </div>
+      )}
+
+      {onChangeMusicalKey && onChangeTranspose && (
+        <KeyTransposeControl
+          musicalKey={musicalKey}
+          transposeSemitones={transposeSemitones}
+          transposeDrums={transposeDrums}
+          isBusy={isTransposing}
+          unavailableReason={transposeUnavailableReason}
+          disabled={readOnly}
+          onChangeMusicalKey={onChangeMusicalKey}
+          onChangeTranspose={onChangeTranspose}
+        />
       )}
 
       <div className="inspector-section">

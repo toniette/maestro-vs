@@ -1,10 +1,20 @@
 from __future__ import annotations
 
 from enum import Enum
+import logging
+import uuid
 from typing import Any, Dict, List, Literal, Optional, Tuple
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator, model_validator
 
+from .count_in_patterns import (
+    DEFAULT_COUNT_IN_PATTERN,
+    format_count_in_canonical_text,
+    format_count_in_display_label,
+    is_valid_count_in_pattern,
+)
 from .stems_catalog import ALL_TRACK_IDS
+
+logger = logging.getLogger(__name__)
 
 
 class SeparationEngine(str, Enum):
@@ -93,7 +103,8 @@ class CueCategory(str, Enum):
     FILL = "virada"               # Virada, Virada de bateria
     PHRASE = "frase"              # Frase de guitarra, Frase de teclado, Convenção
     BREAK = "pausa"               # Pausa, Break, Volta banda
-    TEMPO = "andamento"           # Sobe andamento, Segura andamento, Contagem
+    TEMPO = "andamento"           # Sobe andamento, Segura andamento
+    COUNT_IN = "contagem"         # Bloco de contagem arrastável (ex.: Um, Dois, Três, Quatro)
     CUSTOM = "personalizado"
 
 
@@ -120,7 +131,9 @@ class CueEvent(BaseModel):
     text: str                           # Spoken Portuguese text, e.g. "Refrão", "Entra guitarra"
     display_label: str                  # Short label for timeline flag
     category: CueCategory = CueCategory.STRUCTURE
-    event_bar: int = Field(ge=1)        # Bar where the musical event happens (1-indexed)
+    cue_kind: Literal["spoken", "count_in"] = "spoken"
+    count_in_pattern: Optional[str] = None
+    event_bar: int                      # Zero-less bar (..., -2, -1, 1, 2, ... — never 0)
     event_beat: float = Field(ge=1.0, default=1.0)  # Beat within bar (1.0 .. time_sig_num)
     lead_beats: float = 2.0             # How many beats BEFORE event_bar/beat the cue starts speaking
     time_quant: float = 0.0             # Computed timestamp of the musical event on quantized timeline (incl. count-in)
@@ -129,6 +142,31 @@ class CueEvent(BaseModel):
     auto_detected: bool = True
     confidence: float = 0.85
     instrument: Optional[str] = None
+
+    @field_validator("event_bar")
+    @classmethod
+    def _validate_zero_less_bar(cls, value: int) -> int:
+        if int(value) == 0:
+            raise ValueError("event_bar cannot be 0 (bars use zero-less numbering: ..., -2, -1, 1, 2, ...).")
+        return int(value)
+
+    @model_validator(mode="after")
+    def _validate_cue_kind_fields(self) -> "CueEvent":
+        if self.cue_kind == "count_in":
+            pat = self.count_in_pattern or DEFAULT_COUNT_IN_PATTERN
+            if not is_valid_count_in_pattern(pat):
+                raise ValueError(f"Unknown count_in_pattern: '{pat}'.")
+            self.count_in_pattern = pat
+            self.category = CueCategory.COUNT_IN
+            self.lead_beats = 0.0
+            if not (self.text or "").strip():
+                self.text = format_count_in_canonical_text(pat)
+            if not (self.display_label or "").strip():
+                self.display_label = format_count_in_display_label(pat, 4, 4)
+        else:
+            if self.count_in_pattern is not None:
+                raise ValueError("count_in_pattern must be null when cue_kind == 'spoken'.")
+        return self
 
 
 class StemTrackInfo(BaseModel):
@@ -159,7 +197,7 @@ class ClickSettings(BaseModel):
 class RegenciaSettings(BaseModel):
     voice: str = "pt-BR-AntonioNeural"
     speech_rate: str = "+12%"           # Slightly crisp/snappy MD delivery
-    include_count_in: bool = True
+    include_count_in: bool = True       # Deprecated: retained solely for v4 -> v5 migration input
     announce_track_name: bool = False
     track_name_text: str = Field(default="", max_length=80)
     include_structure: bool = True
@@ -190,7 +228,7 @@ class BpmCurvePoint(BaseModel):
 
 
 class ProjectMap(BaseModel):
-    schema_version: int = 4
+    schema_version: int = 5
     project_id: str
     title: str
     source_filename: str
@@ -236,10 +274,29 @@ class ProjectMap(BaseModel):
     has_original_regencia: bool = False
     active_regencia_source: Literal["generated", "original"] = "generated"
     original_regencia_peaks: List[float] = Field(default_factory=list)
+    # Wave 2 additive optional fields (schema_version=5)
+    loudness_lufs: Optional[float] = None
+    true_peak_db: Optional[float] = None
+    musical_key: Optional[str] = Field(default=None, max_length=16)
+    # Wave 3 additive optional fields (schema_version=5)
+    transpose_semitones: int = Field(default=0, ge=-6, le=6)
+    transpose_drums: bool = False
+    cached_transpositions: List["TranspositionCacheEntry"] = Field(default_factory=list)
+
+
+class TranspositionCacheEntry(BaseModel):
+    semitones: int = Field(ge=-6, le=6)
+    transpose_drums: bool = False
+    dir_key: str
+    loudness_lufs: Optional[float] = None
+    true_peak_db: Optional[float] = None
+
+
+ProjectMap.model_rebuild()
 
 
 def migrate_project_map(raw: Dict[str, Any]) -> Dict[str, Any]:
-    """Idempotently migrate legacy schema_version 1/2/3 project JSON dicts to schema_version=4."""
+    """Idempotently migrate legacy schema_version 1/2/3/4 project JSON dicts to schema_version=5."""
     data = dict(raw)
     version = int(data.get("schema_version") or 1)
     if version < 2:
@@ -291,6 +348,60 @@ def migrate_project_map(raw: Dict[str, Any]) -> Dict[str, Any]:
         data.setdefault("has_original_regencia", False)
         data.setdefault("active_regencia_source", "generated")
         data.setdefault("original_regencia_peaks", [])
+        version = 4
+
+    if version < 5:
+        data["schema_version"] = 5
+        cfg_v5 = dict(data.get("config") or {})
+        reg_v5 = dict(cfg_v5.get("regencia") or {})
+        include_ci = bool(reg_v5.get("include_count_in", True))
+        regions_v5 = data.get("regions") or []
+        cues_v5 = list(data.get("cues") or [])
+        has_existing_ci = any(
+            isinstance(c, dict) and c.get("cue_kind") == "count_in" for c in cues_v5
+        )
+        migrated_ci = False
+        eff_lead_in_beats = 0
+        if regions_v5 and isinstance(regions_v5[0], dict):
+            n_beats_first = max(1, int(regions_v5[0].get("time_signature_num") or 4))
+            den_first = max(1, int(regions_v5[0].get("time_signature_den") or 4))
+            raw_lib = int(data.get("lead_in_beats") or 0)
+            fallback_bars = max(
+                int(data.get("lead_in_bars") or 0),
+                int(data.get("count_in_bars") or 0),
+            )
+            eff_lead_in_beats = raw_lib if raw_lib > 0 else fallback_bars * n_beats_first
+            if include_ci and eff_lead_in_beats >= n_beats_first and not has_existing_ci:
+                cues_v5.insert(
+                    0,
+                    {
+                        "id": f"cue_ci_{uuid.uuid4().hex[:8]}",
+                        "text": format_count_in_canonical_text(DEFAULT_COUNT_IN_PATTERN),
+                        "display_label": format_count_in_display_label(
+                            DEFAULT_COUNT_IN_PATTERN, n_beats_first, den_first
+                        ),
+                        "category": CueCategory.COUNT_IN.value,
+                        "cue_kind": "count_in",
+                        "count_in_pattern": DEFAULT_COUNT_IN_PATTERN,
+                        "event_bar": -1,
+                        "event_beat": 1.0,
+                        "lead_beats": 0.0,
+                        "time_quant": float(data.get("count_in_start_sec") or 0.0),
+                        "speak_time_quant": float(data.get("count_in_start_sec") or 0.0),
+                        "enabled": True,
+                        "auto_detected": True,
+                        "confidence": 1.0,
+                        "instrument": None,
+                    },
+                )
+                data["cues"] = cues_v5
+                migrated_ci = True
+        logger.info(
+            "Migrated project to schema_version=5: project_id=%s migrated_count_in=%s eff_lead_in_beats=%d",
+            data.get("project_id", ""),
+            migrated_ci,
+            eff_lead_in_beats,
+        )
 
     data.setdefault("regencia_wav_dirty", False)
     data.setdefault("trimmed_leading_bars", 0)
@@ -350,7 +461,7 @@ class JobProgress(BaseModel):
     job_id: str
     project_id: str
     title: str = ""
-    kind: Literal["import", "demo", "reseparate"] = "import"
+    kind: Literal["import", "demo", "reseparate", "transpose"] = "import"
     lane: Literal["heavy", "fast"] = "heavy"
     separation_engine: Optional[str] = None
     queue_position: Optional[int] = None
@@ -383,4 +494,7 @@ class ExportRequest(BaseModel):
     include_vs_mix: bool = True         # 10_VS_Mix_Sem_Click.wav
     exclude_vocals_from_vs_mix: bool = False
     track_gains: Dict[str, float] = Field(default_factory=dict)
+    vs_trim_db: float = 0.0
+    transpose_semitones: int = Field(default=0, ge=-6, le=6)
+    transpose_drums: bool = False
     as_zip: bool = True

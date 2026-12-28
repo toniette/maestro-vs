@@ -1,0 +1,138 @@
+{
+  "bpm_rate_cases": [
+    { "bpm": 80.0, "expected_rate": "+0%", "expected_espeak_wpm": 172 },
+    { "bpm": 114.9, "expected_rate": "+0%", "expected_espeak_wpm": 172 },
+    { "bpm": 115.0, "expected_rate": "+22%", "expected_espeak_wpm": 210 },
+    { "bpm": 173.0, "expected_rate": "+22%", "expected_espeak_wpm": 210 }
+  ],
+  "pattern_matrix": [
+    { "pattern": "bar_1", "num": 2, "words": ["Um", "Dois"], "offsets": [0, 1] },
+    { "pattern": "bar_1", "num": 3, "words": ["Um", "Dois", "Três"], "offsets": [0, 1, 2] },
+    { "pattern": "bar_1", "num": 4, "words": ["Um", "Dois", "Três", "Quatro"], "offsets": [0, 1, 2, 3] },
+    { "pattern": "bar_1", "num": 5, "words": ["Um", "Dois", "Três", "Quatro", "Cinco"], "offsets": [0, 1, 2, 3, 4] },
+    { "pattern": "bar_1", "num": 6, "words": ["Um", "Dois", "Três", "Quatro", "Cinco", "Seis"], "offsets": [0, 1, 2, 3, 4, 5] },
+    { "pattern": "bars_2_half", "num": 4, "words": ["Um", "Dois", "Um", "Dois", "Três", "Quatro"], "offsets": [0, 2, 4, 5, 6, 7] },
+    { "pattern": "bars_2_half", "num": 6, "words": ["Um", "Quatro", "Um", "Dois", "Três", "Quatro", "Cinco", "Seis"], "offsets": [0, 3, 6, 7, 8, 9, 10, 11] },
+    { "pattern": "half_bar_last", "num": 3, "words": ["Dois", "Três"], "offsets": [0, 1] },
+    { "pattern": "half_bar_last", "num": 4, "words": ["Três", "Quatro"], "offsets": [0, 1] },
+    { "pattern": "half_bar_last", "num": 6, "words": ["Quatro", "Cinco", "Seis"], "offsets": [0, 1, 2] },
+    { "pattern": "spaced_2", "num": 3, "words": ["Um", "Dois"], "offsets": [0, 1.5] },
+    { "pattern": "spaced_2", "num": 4, "words": ["Um", "Dois"], "offsets": [0, 2] },
+    { "pattern": "spaced_2", "num": 6, "words": ["Um", "Dois"], "offsets": [0, 3] }
+  ],
+  "schedule_cases": [
+    {
+      "name": "announcement_and_explicit_count_in_bar_minus1_plus_sequential_cues",
+      "regions": [
+        {
+          "id": "r1", "name": "Intro", "start_bar": 1, "end_bar": 9,
+          "original_bpm": 120.0, "target_bpm": 120.0,
+          "time_signature_num": 4, "time_signature_den": 4,
+          "start_time_orig": 0.0, "end_time_orig": 16.0,
+          "start_time_quant": 4.0, "end_time_quant": 20.0,
+          "color": "#d97706", "section_type": "parte"
+        }
+      ],
+      "cues": [
+        {
+          "id": "ci_1", "text": "Contagem 1 compasso", "display_label": "Contagem 4/4",
+          "category": "contagem", "cue_kind": "count_in", "count_in_pattern": "bar_1",
+          "event_bar": -1, "event_beat": 1.0, "lead_beats": 0.0,
+          "time_quant": 2.0, "speak_time_quant": 2.0, "enabled": true, "auto_detected": true, "confidence": 1.0
+        },
+        {
+          "id": "c_intro", "text": "Intro", "display_label": "Intro",
+          "category": "estrutura", "cue_kind": "spoken", "count_in_pattern": null,
+          "event_bar": 1, "event_beat": 1.0, "lead_beats": 2.0,
+          "time_quant": 4.0, "speak_time_quant": 3.0, "enabled": true, "auto_detected": true, "confidence": 0.9
+        },
+        {
+          "id": "c_refrao", "text": "Refrão", "display_label": "Refrão",
+          "category": "estrutura", "cue_kind": "spoken", "count_in_pattern": null,
+          "event_bar": 5, "event_beat": 1.0, "lead_beats": 2.0,
+          "time_quant": 12.0, "speak_time_quant": 11.0, "enabled": true, "auto_detected": true, "confidence": 0.9
+        },
+        {
+          "id": "c_bat", "text": "Entra bateria", "display_label": "Entra bateria",
+          "category": "entrada", "cue_kind": "spoken", "count_in_pattern": null,
+          "event_bar": 5, "event_beat": 1.0, "lead_beats": 1.6,
+          "time_quant": 12.0, "speak_time_quant": 11.2, "enabled": true, "auto_detected": true, "confidence": 0.9
+        }
+      ],
+      "settings": {
+        "voice": "pt-BR-AntonioNeural", "speech_rate": "+10%", "include_count_in": false,
+        "announce_track_name": true, "track_name_text": "Minha Música",
+        "include_structure": true, "include_entrances": true, "include_solos": true,
+        "include_fills": true, "include_phrases": true, "include_breaks": true,
+        "include_tempo_changes": true, "volume": 0.95
+      },
+      "total_duration_sec": 20.0,
+      "announcement_active": true,
+      "announcement_text": "Minha Música",
+      "clip_durations": {
+        "+10%|minha música": 1.2,
+        "+22%|um": 0.22,
+        "+22%|dois": 0.24,
+        "+22%|três": 0.24,
+        "+22%|quatro": 0.26,
+        "+10%|intro": 0.45,
+        "+10%|refrão": 0.50,
+        "+10%|entra bateria": 0.70
+      },
+      "expected_texts": ["Minha Música", "Intro", "Um", "Dois", "Três", "Quatro", "Refrão", "Entra bateria"],
+      "expected_starts": [0.05, 1.49, 2.0, 2.5, 3.0, 3.5, 11.0, 11.56],
+      "expected_suppressed_ids": [],
+      "expected_out_of_window_ids": [],
+      "expected_announcement_suppressed": false
+    },
+    {
+      "name": "out_of_window_negative_count_in_and_announcement_suppressed",
+      "regions": [
+        {
+          "id": "r1", "name": "-", "start_bar": 1, "end_bar": 9,
+          "original_bpm": 120.0, "target_bpm": 120.0,
+          "time_signature_num": 4, "time_signature_den": 4,
+          "start_time_orig": 0.0, "end_time_orig": 16.0,
+          "start_time_quant": 2.0, "end_time_quant": 18.0,
+          "color": "#d97706", "section_type": "parte"
+        }
+      ],
+      "cues": [
+        {
+          "id": "ci_out", "text": "Contagem 1 compasso", "display_label": "Contagem 4/4",
+          "category": "contagem", "cue_kind": "count_in", "count_in_pattern": "bar_1",
+          "event_bar": -2, "event_beat": 1.0, "lead_beats": 0.0,
+          "time_quant": -2.0, "speak_time_quant": -2.0, "enabled": true, "auto_detected": false, "confidence": 1.0
+        },
+        {
+          "id": "ci_ok", "text": "Contagem 1 compasso", "display_label": "Contagem 4/4",
+          "category": "contagem", "cue_kind": "count_in", "count_in_pattern": "bar_1",
+          "event_bar": -1, "event_beat": 1.0, "lead_beats": 0.0,
+          "time_quant": 0.0, "speak_time_quant": 0.0, "enabled": true, "auto_detected": true, "confidence": 1.0
+        }
+      ],
+      "settings": {
+        "voice": "pt-BR-AntonioNeural", "speech_rate": "+10%", "include_count_in": false,
+        "announce_track_name": true, "track_name_text": "Minha Música",
+        "include_structure": true, "include_entrances": true, "include_solos": true,
+        "include_fills": true, "include_phrases": true, "include_breaks": true,
+        "include_tempo_changes": true, "volume": 0.95
+      },
+      "total_duration_sec": 18.0,
+      "announcement_active": true,
+      "announcement_text": "Minha Música",
+      "clip_durations": {
+        "+10%|minha música": 1.2,
+        "+22%|um": 0.22,
+        "+22%|dois": 0.24,
+        "+22%|três": 0.24,
+        "+22%|quatro": 0.26
+      },
+      "expected_texts": ["Um", "Dois", "Três", "Quatro"],
+      "expected_starts": [0.0, 0.5, 1.0, 1.5],
+      "expected_suppressed_ids": [],
+      "expected_out_of_window_ids": ["ci_out"],
+      "expected_announcement_suppressed": true
+    }
+  ]
+}

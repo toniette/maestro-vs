@@ -121,15 +121,13 @@ def plan_lead_in(
             if raw_needed > MAX_EXTRA_ANNOUNCEMENT_BARS + max(0, base_count_in):
                 needed_bars = MAX_EXTRA_ANNOUNCEMENT_BARS + max(0, base_count_in)
                 warnings.append(
-                    f"Anúncio excede o limite de expansão de pré-roll; limitado a {needed_bars} compasso(s)."
+                    f"Anúncio excede o limite de expansão de entrada; limitado a {needed_bars} compasso(s)."
                 )
             else:
                 needed_bars = raw_needed
 
-    spoken_requested = bool(regencia_settings.include_count_in) and (
-        base_count_in >= 1 or extra_beats >= n_beats
-    )
-    spoken_count_in_reserved = 1 if (spoken_requested and base_count_in >= 1) else 0
+    # Decoupled from live project.cues[] so dragging/adding/removing count-in blocks never shifts lead_in_bars.
+    spoken_count_in_reserved = 1 if base_count_in >= 1 else 0
     free_existing_bars = max(0, base_count_in - spoken_count_in_reserved)
 
     if announcement_active:
@@ -147,7 +145,7 @@ def plan_lead_in(
     lead_in_samples = int(round(lead_in_sec * sr))
     total_lead_in_bars = int(math.ceil(total_lead_in_beats / float(n_beats))) if total_lead_in_beats > 0 else 0
 
-    spoken_count_in_active = bool(regencia_settings.include_count_in) and total_lead_in_beats >= n_beats
+    spoken_count_in_active = total_lead_in_beats >= n_beats
     if spoken_count_in_active:
         count_in_start_sec = max(0.0, lead_in_sec - bar_dur)
     else:

@@ -160,10 +160,59 @@ interface PreloadedSlot {
   byteSize: number;
 }
 
-const MAX_PRELOAD_TOTAL_BYTES = 1.6 * 1024 * 1024 * 1024; // 1.6 GiB cap across active + next
+const MAX_PRELOAD_TOTAL_BYTES = 1.4 * 1024 * 1024 * 1024; // 1.4 GiB cap across active + next
+const GUIDE_TRACK_IDS = new Set(["click", "regencia", "regencia_original"]);
+const GUIDE_VOLUME_STORAGE_KEY = "maestro_guide_volume_v1";
+const AUDIO_OUTPUT_STORAGE_KEY = "maestro_audio_output_id";
+const DEFAULT_GUIDE_VOLUME = 0.501; // -6.0 dB preserves legacy balance against globalTrackTrimDb=-6
+const SCHEDULER_INTERVAL_MS = 25;
+const LOOKAHEAD_SEC = 0.12;
+const CROSSFADE_SEC = 0.007;
+const LATE_ARM_CUTOFF_SEC = 0.015;
+
+export interface SinkableAudioContext extends AudioContext {
+  sinkId?: string;
+  setSinkId?: (id: string) => Promise<void>;
+  addEventListener(type: "sinkchange", listener: EventListener): void;
+  removeEventListener(type: "sinkchange", listener: EventListener): void;
+}
+
+export interface AudioOutputDevice {
+  deviceId: string;
+  label: string;
+}
+
+function isGuideTrack(trackId: string): boolean {
+  return GUIDE_TRACK_IDS.has(trackId);
+}
+
+function readStoredGuideVolume(): number {
+  try {
+    const raw = typeof localStorage !== "undefined" ? localStorage.getItem(GUIDE_VOLUME_STORAGE_KEY) : null;
+    if (raw === null) return DEFAULT_GUIDE_VOLUME;
+    const parsed = Number(raw);
+    if (Number.isFinite(parsed) && parsed >= 0 && parsed <= 1.5) return parsed;
+  } catch {
+    // ignore storage errors
+  }
+  return DEFAULT_GUIDE_VOLUME;
+}
 
 function estimateBufferBytes(buf: AudioBuffer): number {
   return buf.numberOfChannels * buf.length * 4;
+}
+
+function downmixToMonoBuffer(ctx: AudioContext, buf: AudioBuffer): AudioBuffer {
+  if (buf.numberOfChannels <= 1) return buf;
+  const mono = ctx.createBuffer(1, buf.length, buf.sampleRate);
+  const dst = mono.getChannelData(0);
+  const chCount = buf.numberOfChannels;
+  for (let c = 0; c < chCount; c++) {
+    const src = buf.getChannelData(c);
+    const scale = 1 / chCount;
+    for (let i = 0; i < buf.length; i++) dst[i] += src[i] * scale;
+  }
+  return mono;
 }
 
 /**
@@ -174,9 +223,21 @@ function estimateBufferBytes(buf: AudioBuffer): number {
  */
 export class MultitrackAudioEngine {
   private ctx: AudioContext | null = null;
+  private musicBusGain: GainNode | null = null;
+  private musicPanicGain: GainNode | null = null;
   private masterGain: GainNode | null = null;
   private previewFadeGain: GainNode | null = null;
   private masterSafetyLimiter: DynamicsCompressorNode | null = null;
+  private guideBusGain: GainNode | null = null;
+  private guidePanicGain: GainNode | null = null;
+  private guideSafetyLimiter: DynamicsCompressorNode | null = null;
+  private guideVolume = readStoredGuideVolume();
+  private songLoudnessTrimDb = 0;
+  private songLoudnessTrimLinear = 1.0;
+  private panicGen = 0;
+  private panicActive = false;
+  private panicTimer: ReturnType<typeof setTimeout> | null = null;
+  private onPanicStateChange?: (active: boolean) => void;
   private previewStartSec: number | null = null;
   private previewEndSec: number | null = null;
   private previewTailFadeSec = 0;
@@ -196,12 +257,14 @@ export class MultitrackAudioEngine {
 
   // Sparse Regência clip-pool playback (eliminates 50-80 MB regencia.wav roundtrips)
   private regenciaClipBuffers: Map<string, AudioBuffer> = new Map();
+  private regenciaPinnedKeys: Set<string> = new Set();
   private regenciaSchedule: ScheduledRegenciaClip[] = [];
   private regenciaVolumeScale = 1.0;
   private regenciaSparseEnabled = false;
   private regenciaSourceMode: "generated" | "original" = "generated";
   private regenciaOriginalBuffer: AudioBuffer | null = null;
   private activeRegenciaClipNodes: Array<{ src: AudioBufferSourceNode; gain: GainNode }> = [];
+  private activePreviewNodes: Array<{ src: AudioBufferSourceNode; gain: GainNode }> = [];
 
   private activeProjectId: string | null = null;
   private activeVersionKey = "";
@@ -230,8 +293,20 @@ export class MultitrackAudioEngine {
   private loopEnabled = false;
   private loopStartSec = 0;
   private loopEndSec = 0;
+  private loopExiting = false;
+  private loopExitBoundaries: number[] = [];
+  private queuedJump: { targetSec: number; boundarySec: number } | null = null;
+  private queuedJumpListener?: (targetSec: number | null) => void;
+  private outgoingSources: Set<AudioBufferSourceNode> = new Set();
+  private scheduledClipKeys: Set<string> = new Set();
+  private lastSpliceKey = "";
 
-  private rafId: number | null = null;
+  private loopTimerId: ReturnType<typeof setInterval> | null = null;
+  private outputDeviceId = "";
+  private onOutputDeviceFallback?: (message: string) => void;
+  private deviceChangeHandler: (() => void) | null = null;
+  private sinkChangeHandler: (() => void) | null = null;
+  private activeTransposeSemitones = 0;
   private onTimeUpdate?: (timeSec: number, playing: boolean) => void;
   private onPlaybackEnded?: () => void;
   private onAudioStateChange?: (state: AudioContextState) => void;
@@ -252,13 +327,30 @@ export class MultitrackAudioEngine {
       this.ctx.onstatechange = () => {
         if (this.ctx) this.onAudioStateChange?.(this.ctx.state);
       };
+
+      const musicBus = this.ctx.createGain();
+      musicBus.gain.value = 1.0;
+      const musicPanic = this.ctx.createGain();
+      musicPanic.gain.value = 1.0;
       this.masterGain = this.ctx.createGain();
       this.masterGain.gain.value = this.masterVolume;
 
       const previewGain = this.ctx.createGain();
       previewGain.gain.value = 1.0;
+      musicBus.connect(musicPanic);
+      musicPanic.connect(this.masterGain);
       this.masterGain.connect(previewGain);
+      this.musicBusGain = musicBus;
+      this.musicPanicGain = musicPanic;
       this.previewFadeGain = previewGain;
+
+      const guideBus = this.ctx.createGain();
+      guideBus.gain.value = this.guideVolume;
+      const guidePanic = this.ctx.createGain();
+      guidePanic.gain.value = 1.0;
+      guideBus.connect(guidePanic);
+      this.guideBusGain = guideBus;
+      this.guidePanicGain = guidePanic;
 
       if (typeof this.ctx.createDynamicsCompressor === "function") {
         const limiter = this.ctx.createDynamicsCompressor();
@@ -270,8 +362,19 @@ export class MultitrackAudioEngine {
         previewGain.connect(limiter);
         limiter.connect(this.ctx.destination);
         this.masterSafetyLimiter = limiter;
+
+        const gLimiter = this.ctx.createDynamicsCompressor();
+        gLimiter.threshold.value = -0.5;
+        gLimiter.knee.value = 0;
+        gLimiter.ratio.value = 20;
+        gLimiter.attack.value = 0.001;
+        gLimiter.release.value = 0.05;
+        guidePanic.connect(gLimiter);
+        gLimiter.connect(this.ctx.destination);
+        this.guideSafetyLimiter = gLimiter;
       } else {
         previewGain.connect(this.ctx.destination);
+        guidePanic.connect(this.ctx.destination);
       }
 
       this.silentSinkGain = this.ctx.createGain();
@@ -280,8 +383,147 @@ export class MultitrackAudioEngine {
 
       this.masterMeterTap = this.createMeterTap(this.ctx, this.masterGain, true);
       void this.initMeterWorklet(this.ctx);
+
+      try {
+        const storedOut = typeof localStorage !== "undefined" ? localStorage.getItem(AUDIO_OUTPUT_STORAGE_KEY) : null;
+        if (storedOut) {
+          this.outputDeviceId = storedOut;
+          const sinkCtx = this.ctx as SinkableAudioContext;
+          if (typeof sinkCtx.setSinkId === "function") {
+            void sinkCtx.setSinkId(storedOut).catch(() => {
+              this.handleOutputFallback("Dispositivo desconectado — voltando para a saída padrão");
+            });
+          }
+        }
+      } catch {
+        // ignore storage errors
+      }
+      this.attachOutputDeviceListeners(this.ctx as SinkableAudioContext);
     }
     return this.ctx;
+  }
+
+  private attachOutputDeviceListeners(ctx: SinkableAudioContext): void {
+    if (!this.sinkChangeHandler && typeof ctx.addEventListener === "function") {
+      this.sinkChangeHandler = () => {
+        if (!this.outputDeviceId) return;
+        const sinkCtx = this.ctx as SinkableAudioContext | null;
+        if (sinkCtx && sinkCtx.sinkId !== undefined && sinkCtx.sinkId !== this.outputDeviceId) {
+          this.handleOutputFallback("Dispositivo desconectado — voltando para a saída padrão");
+        }
+      };
+      ctx.addEventListener("sinkchange", this.sinkChangeHandler);
+    }
+    if (
+      !this.deviceChangeHandler &&
+      typeof navigator !== "undefined" &&
+      navigator.mediaDevices &&
+      typeof navigator.mediaDevices.addEventListener === "function"
+    ) {
+      this.deviceChangeHandler = () => {
+        if (!this.outputDeviceId) return;
+        void navigator.mediaDevices.enumerateDevices().then((devices) => {
+          const stillPresent = devices.some(
+            (d) => d.kind === "audiooutput" && d.deviceId === this.outputDeviceId
+          );
+          if (!stillPresent) {
+            this.handleOutputFallback("Dispositivo desconectado — voltando para a saída padrão");
+          }
+        }).catch(() => {});
+      };
+      navigator.mediaDevices.addEventListener("devicechange", this.deviceChangeHandler);
+    }
+  }
+
+  private handleOutputFallback(msg: string): void {
+    this.outputDeviceId = "";
+    try {
+      if (typeof localStorage !== "undefined") {
+        localStorage.removeItem(AUDIO_OUTPUT_STORAGE_KEY);
+      }
+    } catch {
+      // ignore
+    }
+    const sinkCtx = this.ctx as SinkableAudioContext | null;
+    if (sinkCtx && typeof sinkCtx.setSinkId === "function") {
+      void sinkCtx.setSinkId("").catch(() => {});
+    }
+    this.onOutputDeviceFallback?.(msg);
+  }
+
+  setOutputDeviceFallbackListener(cb?: (message: string) => void): void {
+    this.onOutputDeviceFallback = cb;
+  }
+
+  getOutputDeviceId(): string {
+    return this.outputDeviceId;
+  }
+
+  isOutputSelectionSupported(): boolean {
+    const sinkCtx = this.ctx as SinkableAudioContext | null;
+    if (sinkCtx) return typeof sinkCtx.setSinkId === "function";
+    return typeof AudioContext !== "undefined" && typeof (AudioContext.prototype as unknown as SinkableAudioContext).setSinkId === "function";
+  }
+
+  async enumerateAudioOutputs(): Promise<AudioOutputDevice[]> {
+    if (typeof navigator === "undefined" || !navigator.mediaDevices?.enumerateDevices) {
+      return [{ deviceId: "", label: "Saída padrão do sistema" }];
+    }
+    let stream: MediaStream | null = null;
+    try {
+      if (typeof navigator.mediaDevices.getUserMedia === "function") {
+        stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      }
+    } catch {
+      // Output-only stage rigs or denied permission still enumerate devices below
+    } finally {
+      if (stream) {
+        for (const t of stream.getTracks()) {
+          try {
+            t.stop();
+          } catch {
+            // ignore
+          }
+        }
+      }
+    }
+    try {
+      const devices = await navigator.mediaDevices.enumerateDevices();
+      const outputs = devices.filter((d) => d.kind === "audiooutput");
+      const list: AudioOutputDevice[] = [{ deviceId: "", label: "Saída padrão do sistema" }];
+      let numbered = 1;
+      for (const d of outputs) {
+        if (!d.deviceId || d.deviceId === "default") continue;
+        const lbl = d.label && d.label.trim() ? d.label.trim() : `Saída ${numbered++}`;
+        list.push({ deviceId: d.deviceId, label: lbl });
+      }
+      return list;
+    } catch {
+      return [{ deviceId: "", label: "Saída padrão do sistema" }];
+    }
+  }
+
+  async setOutputDeviceId(deviceId: string): Promise<boolean> {
+    const ctx = this.ensureContext() as SinkableAudioContext;
+    if (typeof ctx.setSinkId !== "function") {
+      return false;
+    }
+    try {
+      await ctx.setSinkId(deviceId);
+      this.outputDeviceId = deviceId;
+      try {
+        if (typeof localStorage !== "undefined") {
+          if (deviceId) localStorage.setItem(AUDIO_OUTPUT_STORAGE_KEY, deviceId);
+          else localStorage.removeItem(AUDIO_OUTPUT_STORAGE_KEY);
+        }
+      } catch {
+        // ignore
+      }
+      return true;
+    } catch {
+      this.handleOutputFallback("Dispositivo desconectado — voltando para a saída padrão");
+      return false;
+    }
   }
 
   private async initMeterWorklet(ctx: AudioContext): Promise<void> {
@@ -587,8 +829,7 @@ export class MultitrackAudioEngine {
     }
   }
 
-  private createPanMatrix(ctx: AudioContext, gainNode: GainNode): PanMatrixNodes {
-    // Force explicit 2-channel stereo upmix so 1-channel mono buffers center evenly in both ears
+  private createPanMatrix(ctx: AudioContext, gainNode: GainNode, trackId = ""): PanMatrixNodes {
     gainNode.channelCount = 2;
     gainNode.channelCountMode = "explicit";
     gainNode.channelInterpretation = "speakers";
@@ -609,7 +850,10 @@ export class MultitrackAudioEngine {
     gainRL.connect(merger, 0, 0);
     gainLR.connect(merger, 0, 1);
     gainRR.connect(merger, 0, 1);
-    merger.connect(this.masterGain!);
+    const targetBus = isGuideTrack(trackId)
+      ? (this.guideBusGain ?? this.masterGain!)
+      : (this.musicBusGain ?? this.masterGain!);
+    merger.connect(targetBus);
 
     return { splitter, gainLL, gainRL, gainLR, gainRR, merger };
   }
@@ -624,11 +868,39 @@ export class MultitrackAudioEngine {
   }
 
   setRegenciaClipBuffer(phraseKey: string, buffer: AudioBuffer): void {
+    this.regenciaClipBuffers.delete(phraseKey);
     this.regenciaClipBuffers.set(phraseKey, buffer);
+    while (this.regenciaClipBuffers.size > 256) {
+      let evicted = false;
+      for (const k of this.regenciaClipBuffers.keys()) {
+        if (!this.regenciaPinnedKeys.has(k)) {
+          this.regenciaClipBuffers.delete(k);
+          evicted = true;
+          break;
+        }
+      }
+      if (!evicted) break;
+    }
   }
 
   hasRegenciaClipBuffer(phraseKey: string): boolean {
-    return this.regenciaClipBuffers.has(phraseKey);
+    const hit = this.regenciaClipBuffers.get(phraseKey);
+    if (!hit) return false;
+    this.regenciaClipBuffers.delete(phraseKey);
+    this.regenciaClipBuffers.set(phraseKey, hit);
+    return true;
+  }
+
+  getRegenciaClipBuffer(phraseKey: string): AudioBuffer | undefined {
+    const hit = this.regenciaClipBuffers.get(phraseKey);
+    if (!hit) return undefined;
+    this.regenciaClipBuffers.delete(phraseKey);
+    this.regenciaClipBuffers.set(phraseKey, hit);
+    return hit;
+  }
+
+  pinRegenciaClipKeys(keys: string[]): void {
+    this.regenciaPinnedKeys = new Set(keys);
   }
 
   async decodeAudioBytes(wavBytes: ArrayBuffer): Promise<AudioBuffer> {
@@ -637,7 +909,13 @@ export class MultitrackAudioEngine {
   }
 
   setRegenciaOriginalBuffer(buf: AudioBuffer | null): void {
+    if (this.regenciaOriginalBuffer) {
+      this.activeBytes = Math.max(0, this.activeBytes - estimateBufferBytes(this.regenciaOriginalBuffer));
+    }
     this.regenciaOriginalBuffer = buf;
+    if (buf) {
+      this.activeBytes += estimateBufferBytes(buf);
+    }
     if (this.regenciaSourceMode === "original" && this.isPlaying) {
       this.applyActiveRegenciaSourceLive();
     }
@@ -766,6 +1044,7 @@ export class MultitrackAudioEngine {
   }
 
   private fadeOutActiveRegenciaClips(atTime: number): void {
+    this.scheduledClipKeys.clear();
     const prev = this.activeRegenciaClipNodes.splice(0, this.activeRegenciaClipNodes.length);
     for (const node of prev) {
       try {
@@ -795,20 +1074,31 @@ export class MultitrackAudioEngine {
   private scheduleSparseRegenciaFrom(
     ctx: AudioContext,
     scheduleAt: number,
-    offset: number
+    offset: number,
+    windowEndOffset?: number
   ): void {
     const regTrack = this.tracks.get("regencia");
     if (!regTrack) return;
+    const endLimit = windowEndOffset !== undefined ? windowEndOffset : Number.POSITIVE_INFINITY;
+    const loopCap = this.loopEnabled && !this.loopExiting && this.loopEndSec > this.loopStartSec
+      ? this.loopEndSec - 0.01
+      : Number.POSITIVE_INFINITY;
     for (const clip of this.regenciaSchedule) {
+      const dedupKey = `${clip.phrase_key}@${clip.start_sec.toFixed(4)}@${clip.cue_id ?? ""}`;
+      if (this.scheduledClipKeys.has(dedupKey)) continue;
+      if (clip.start_sec >= endLimit) continue;
+      if (clip.start_sec >= loopCap) continue;
       const buf = this.regenciaClipBuffers.get(clip.phrase_key);
       if (!buf) continue;
       const clipDur = Math.min(buf.duration, clip.max_duration_sec);
       if (clipDur <= 0.005) continue;
-      const clipEnd = clip.start_sec + clipDur;
+      const clipEnd = Math.min(clip.start_sec + clipDur, loopCap);
       if (clipEnd <= offset + 0.005) continue;
 
+      this.scheduledClipKeys.add(dedupKey);
       const gain = ctx.createGain();
-      gain.gain.value = Math.min(1.2, clip.gain * this.regenciaVolumeScale);
+      const targetGain = Math.min(1.2, clip.gain * this.regenciaVolumeScale);
+      const truncated = clip.max_duration_sec < buf.duration - 0.002;
       const src = ctx.createBufferSource();
       src.buffer = buf;
       src.connect(gain);
@@ -826,16 +1116,23 @@ export class MultitrackAudioEngine {
         }
       };
 
-      if (clip.start_sec < offset) {
-        src.start(scheduleAt, offset - clip.start_sec, clipEnd - offset);
-      } else {
-        src.start(scheduleAt + (clip.start_sec - offset), 0, clipDur);
+      const startWhen = clip.start_sec < offset ? scheduleAt : scheduleAt + (clip.start_sec - offset);
+      const playOffset = clip.start_sec < offset ? offset - clip.start_sec : 0;
+      const playDur = Math.max(0.001, clip.start_sec < offset ? clipEnd - offset : clipEnd - clip.start_sec);
+      gain.gain.setValueAtTime(targetGain, startWhen);
+      if (truncated && playDur > 0.004) {
+        const fadeSec = Math.min(0.010, playDur * 0.4);
+        const fadeStart = Math.max(startWhen, startWhen + playDur - fadeSec);
+        gain.gain.setValueAtTime(targetGain, fadeStart);
+        gain.gain.linearRampToValueAtTime(0.0, startWhen + playDur);
       }
+      src.start(startWhen, playOffset, playDur);
       this.activeRegenciaClipNodes.push(entry);
     }
   }
 
   private stopRegenciaClipNodesImmediate(): void {
+    this.scheduledClipKeys.clear();
     const prev = this.activeRegenciaClipNodes.splice(0, this.activeRegenciaClipNodes.length);
     for (const node of prev) {
       try {
@@ -878,6 +1175,113 @@ export class MultitrackAudioEngine {
     this.activeVersionKey = "";
   }
 
+  private retireSourceWithFade(
+    src: AudioBufferSourceNode,
+    fadeGain: GainNode | undefined,
+    atTime: number,
+    fadeSec = 0.010
+  ): void {
+    try {
+      src.onended = () => {
+        try {
+          src.disconnect();
+          fadeGain?.disconnect();
+        } catch {
+          // already disconnected
+        }
+      };
+      if (fadeGain) {
+        const curVal = Number.isFinite(fadeGain.gain.value) ? fadeGain.gain.value : 1.0;
+        fadeGain.gain.cancelScheduledValues(atTime);
+        fadeGain.gain.setValueAtTime(curVal, atTime);
+        fadeGain.gain.linearRampToValueAtTime(0.0, atTime + fadeSec);
+      }
+      src.stop(atTime + fadeSec + 0.002);
+    } catch {
+      try {
+        src.onended = null;
+        src.buffer = null;
+        src.disconnect();
+        fadeGain?.disconnect();
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  private resetPanicState(): void {
+    this.panicGen += 1;
+    if (this.panicTimer !== null) {
+      clearTimeout(this.panicTimer);
+      this.panicTimer = null;
+    }
+    this.panicActive = false;
+    this.onPanicStateChange?.(false);
+    const now = this.ctx?.currentTime ?? 0;
+    if (this.musicPanicGain) {
+      this.musicPanicGain.gain.cancelScheduledValues(now);
+      this.musicPanicGain.gain.setValueAtTime(1.0, now);
+    }
+    if (this.guidePanicGain) {
+      this.guidePanicGain.gain.cancelScheduledValues(now);
+      this.guidePanicGain.gain.setValueAtTime(1.0, now);
+    }
+  }
+
+  setPanicStateListener(cb?: (active: boolean) => void): void {
+    this.onPanicStateChange = cb;
+  }
+
+  isPanicActive(): boolean {
+    return this.panicActive;
+  }
+
+  triggerPanicFade(durationSec = 2.5, keepGuides = true): void {
+    if (!this.isPlaying || !this.ctx) return;
+    const now = this.ctx.currentTime;
+    if (this.panicActive) {
+      this.panicGen += 1;
+      if (this.panicTimer !== null) {
+        clearTimeout(this.panicTimer);
+        this.panicTimer = null;
+      }
+      for (const tr of this.tracks.values()) {
+        if (tr.source) this.retireSourceWithFade(tr.source, tr.fadeGain, now, 0.010);
+        tr.source = undefined;
+        tr.fadeGain = undefined;
+      }
+      this.stopRegenciaClipNodesImmediate();
+      this.isPlaying = false;
+      this.stopLoopTicker();
+      this.resetPanicState();
+      this.onTimeUpdate?.(this.currentTimeSec, false);
+      return;
+    }
+
+    const myPanicGen = ++this.panicGen;
+    this.panicActive = true;
+    this.onPanicStateChange?.(true);
+    const rampDur = Math.max(0.1, durationSec);
+
+    if (this.musicPanicGain) {
+      this.musicPanicGain.gain.cancelScheduledValues(now);
+      this.musicPanicGain.gain.setValueAtTime(this.musicPanicGain.gain.value, now);
+      this.musicPanicGain.gain.linearRampToValueAtTime(0.0, now + rampDur);
+    }
+    if (!keepGuides && this.guidePanicGain) {
+      this.guidePanicGain.gain.cancelScheduledValues(now);
+      this.guidePanicGain.gain.setValueAtTime(this.guidePanicGain.gain.value, now);
+      this.guidePanicGain.gain.linearRampToValueAtTime(0.0, now + rampDur);
+    }
+
+    this.panicTimer = setTimeout(() => {
+      if (this.panicGen !== myPanicGen) return;
+      this.panicTimer = null;
+      this.stop();
+      this.resetPanicState();
+    }, Math.round((rampDur + 0.04) * 1000));
+  }
+
   private installBuffers(
     projectId: string,
     versionKey: string,
@@ -886,15 +1290,20 @@ export class MultitrackAudioEngine {
     mixStates: Record<string, TrackMixState>
   ): void {
     const ctx = this.ensureContext();
+    this.resetPanicState();
     this.disposeActiveTracks();
+    this.meterStates.clear();
     this.mixStates = { ...mixStates };
     let totalBytes = 0;
     for (const [id, audioBuf] of buffers.entries()) {
       const gainNode = ctx.createGain();
-      const pan = this.createPanMatrix(ctx, gainNode);
+      const pan = this.createPanMatrix(ctx, gainNode, id);
       const meterTap = this.createMeterTap(ctx, gainNode, false);
       this.tracks.set(id, { buffer: audioBuf, gainNode, pan, meterTap });
       totalBytes += estimateBufferBytes(audioBuf);
+    }
+    if (this.regenciaOriginalBuffer) {
+      totalBytes += estimateBufferBytes(this.regenciaOriginalBuffer);
     }
     this.activeProjectId = projectId;
     this.activeVersionKey = versionKey;
@@ -913,6 +1322,23 @@ export class MultitrackAudioEngine {
       this.preloadAbort = null;
       this.preloaded?.buffers.clear();
       this.preloaded = null;
+    }
+  }
+
+  clearProject(projectId?: string): void {
+    this.invalidateCache(projectId);
+    if (!projectId || this.activeProjectId === projectId) {
+      this.stop();
+      this.loadGen += 1;
+      this.loadAbort?.abort();
+      this.loadAbort = null;
+      this.disposeActiveTracks();
+      this.regenciaOriginalBuffer = null;
+      this.regenciaSchedule = [];
+      this.durationSec = 0;
+      this.currentTimeSec = 0;
+      this.startOffsetSec = 0;
+      this.onTimeUpdate?.(0, false);
     }
   }
 
@@ -941,7 +1367,7 @@ export class MultitrackAudioEngine {
     projectId: string,
     trackInfos: StemTrackInfo[],
     versionKey: string,
-    cacheBust: number
+    cacheBust: string | number
   ): Promise<void> {
     if (
       this.preloaded &&
@@ -954,7 +1380,6 @@ export class MultitrackAudioEngine {
       return;
     }
 
-    // Cancel any previous preload and free memory before decoding new song
     this.invalidateCache();
     const myGen = ++this.preloadGen;
     const abort = new AbortController();
@@ -966,8 +1391,8 @@ export class MultitrackAudioEngine {
     let totalBytes = 0;
 
     try {
-      // Sequential decode (1 track at a time) avoids CPU spikes & dropouts during live playback
       for (const info of trackInfos) {
+        if (info.id === "regencia" && this.regenciaSparseEnabled) continue;
         if (myGen !== this.preloadGen || abort.signal.aborted) {
           buffers.clear();
           return;
@@ -984,7 +1409,10 @@ export class MultitrackAudioEngine {
           buffers.clear();
           return;
         }
-        const audioBuf = await ctx.decodeAudioData(arrBuf);
+        let audioBuf = await ctx.decodeAudioData(arrBuf);
+        if (info.id === "click" && audioBuf.numberOfChannels > 1) {
+          audioBuf = downmixToMonoBuffer(ctx, audioBuf);
+        }
         totalBytes += estimateBufferBytes(audioBuf);
         if (this.activeBytes + totalBytes > MAX_PRELOAD_TOTAL_BYTES) {
           buffers.clear();
@@ -992,7 +1420,6 @@ export class MultitrackAudioEngine {
         }
         buffers.set(info.id, audioBuf);
         maxDur = Math.max(maxDur, audioBuf.duration);
-        // Yield briefly to keep UI & audio callbacks smooth
         await new Promise((r) => window.setTimeout(r, 12));
       }
       if (myGen !== this.preloadGen || abort.signal.aborted) {
@@ -1013,7 +1440,7 @@ export class MultitrackAudioEngine {
     projectId: string,
     trackInfos: StemTrackInfo[],
     mixStates: Record<string, TrackMixState>,
-    cacheBust: number,
+    cacheBust: string | number,
     onProgress?: (loaded: number, total: number) => void,
     versionKey = ""
   ): Promise<void> {
@@ -1029,31 +1456,55 @@ export class MultitrackAudioEngine {
     let loadedCount = 0;
     let maxDur = 0;
 
-    // Fetch & decode tracks sequentially to keep transient memory low
-    for (const info of trackInfos) {
-      if (myGen !== this.loadGen || abort.signal.aborted) return;
-      try {
-        const res = await fetch(trackWavUrl(projectId, info.id, cacheBust), {
-          signal: abort.signal,
-        });
-        if (!res.ok) {
-          failed.push(info.name || info.id);
+    try {
+      for (const info of trackInfos) {
+        if (info.id === "regencia" && this.regenciaSparseEnabled) {
+          loadedCount += 1;
+          onProgress?.(loadedCount, trackInfos.length);
           continue;
         }
-        const arrBuf = await res.arrayBuffer();
-        if (myGen !== this.loadGen || abort.signal.aborted) return;
-        const audioBuf = await ctx.decodeAudioData(arrBuf);
-        buffers.set(info.id, audioBuf);
-        maxDur = Math.max(maxDur, audioBuf.duration);
-        loadedCount += 1;
-        onProgress?.(loadedCount, trackInfos.length);
-      } catch (err) {
-        if (abort.signal.aborted || myGen !== this.loadGen) return;
-        failed.push(info.name || info.id);
+        if (myGen !== this.loadGen || abort.signal.aborted) {
+          buffers.clear();
+          return;
+        }
+        try {
+          const res = await fetch(trackWavUrl(projectId, info.id, cacheBust), {
+            signal: abort.signal,
+          });
+          if (!res.ok) {
+            failed.push(info.name || info.id);
+            continue;
+          }
+          const arrBuf = await res.arrayBuffer();
+          if (myGen !== this.loadGen || abort.signal.aborted) {
+            buffers.clear();
+            return;
+          }
+          let audioBuf = await ctx.decodeAudioData(arrBuf);
+          if (info.id === "click" && audioBuf.numberOfChannels > 1) {
+            audioBuf = downmixToMonoBuffer(ctx, audioBuf);
+          }
+          buffers.set(info.id, audioBuf);
+          maxDur = Math.max(maxDur, audioBuf.duration);
+          loadedCount += 1;
+          onProgress?.(loadedCount, trackInfos.length);
+        } catch {
+          if (abort.signal.aborted || myGen !== this.loadGen) {
+            buffers.clear();
+            return;
+          }
+          failed.push(info.name || info.id);
+        }
       }
+    } catch (err) {
+      buffers.clear();
+      throw err;
     }
 
-    if (myGen !== this.loadGen || abort.signal.aborted) return;
+    if (myGen !== this.loadGen || abort.signal.aborted) {
+      buffers.clear();
+      return;
+    }
     if (buffers.size === 0) {
       throw new Error("Não foi possível carregar os áudios desta música.");
     }
@@ -1066,7 +1517,7 @@ export class MultitrackAudioEngine {
   async hotSwapTrack(
     projectId: string,
     trackId: string,
-    cacheBust: number,
+    cacheBust: string | number,
     versionKey?: string
   ): Promise<void> {
     this.hotSwapAborts.get(trackId)?.abort();
@@ -1118,7 +1569,7 @@ export class MultitrackAudioEngine {
       existing.buffer = audioBuf;
     } else {
       const gainNode = ctx.createGain();
-      const pan = this.createPanMatrix(ctx, gainNode);
+      const pan = this.createPanMatrix(ctx, gainNode, trackId);
       const meterTap = this.createMeterTap(ctx, gainNode, false);
       existing = { buffer: audioBuf, gainNode, pan, meterTap };
       this.tracks.set(trackId, existing);
@@ -1147,29 +1598,7 @@ export class MultitrackAudioEngine {
     const oldSrc = existing.source;
     const oldFade = existing.fadeGain;
     if (oldSrc) {
-      try {
-        oldSrc.onended = () => {
-          try {
-            oldSrc.disconnect();
-            oldFade?.disconnect();
-          } catch {
-            // already disconnected
-          }
-        };
-        if (oldFade) {
-          oldFade.gain.cancelScheduledValues(swapAt);
-          oldFade.gain.setValueAtTime(1.0, swapAt);
-          oldFade.gain.linearRampToValueAtTime(0.0, swapAt + 0.005);
-        }
-        oldSrc.stop(swapAt + 0.006);
-      } catch {
-        try {
-          oldSrc.disconnect();
-          oldFade?.disconnect();
-        } catch {
-          // ignore
-        }
-      }
+      this.retireSourceWithFade(oldSrc, oldFade, swapAt, 0.005);
       existing.source = undefined;
       existing.fadeGain = undefined;
     }
@@ -1191,20 +1620,145 @@ export class MultitrackAudioEngine {
   async reloadSingleTrack(
     projectId: string,
     trackId: string,
-    cacheBust: number,
+    cacheBust: string | number,
     versionKey?: string
   ): Promise<void> {
     await this.hotSwapTrack(projectId, trackId, cacheBust, versionKey);
   }
 
+  /**
+   * Atomically swap all musical stem buffers (e.g. after key transposition completes).
+   * Guides (click/regencia/regencia_original) remain untouched. Refuses swap during playback.
+   */
+  swapMusicalStemsBatch(
+    buffers: Map<string, AudioBuffer>,
+    versionKey: string,
+    semitones: number
+  ): boolean {
+    if (this.isPlaying) {
+      return false;
+    }
+    const ctx = this.ensureContext();
+    let swapped = 0;
+    for (const [id, buf] of buffers.entries()) {
+      if (isGuideTrack(id)) continue;
+      let existing = this.tracks.get(id);
+      if (existing) {
+        existing.buffer = buf;
+      } else {
+        const gainNode = ctx.createGain();
+        const pan = this.createPanMatrix(ctx, gainNode, id);
+        const meterTap = this.createMeterTap(ctx, gainNode, false);
+        existing = { buffer: buf, gainNode, pan, meterTap };
+        this.tracks.set(id, existing);
+      }
+      swapped += 1;
+    }
+    if (swapped === 0) return false;
+    let maxDur = 0;
+    let totalBytes = 0;
+    for (const tr of this.tracks.values()) {
+      maxDur = Math.max(maxDur, tr.buffer.duration);
+      totalBytes += estimateBufferBytes(tr.buffer);
+    }
+    if (this.regenciaOriginalBuffer) {
+      totalBytes += estimateBufferBytes(this.regenciaOriginalBuffer);
+    }
+    this.durationSec = maxDur;
+    this.activeBytes = totalBytes;
+    this.activeVersionKey = versionKey;
+    this.activeTransposeSemitones = semitones;
+    this.invalidateCache(this.activeProjectId ?? undefined);
+    this.applyAllMixStates();
+    return true;
+  }
+
+  getActiveTransposeSemitones(): number {
+    return this.activeTransposeSemitones;
+  }
+
+  stopPreviews(): void {
+    const prev = this.activePreviewNodes.splice(0, this.activePreviewNodes.length);
+    for (const node of prev) {
+      try {
+        node.src.onended = null;
+        node.src.stop();
+        node.src.disconnect();
+        node.gain.disconnect();
+      } catch {
+        // ignore
+      }
+    }
+  }
+
   async playVoicePreview(wavBytes: ArrayBuffer): Promise<void> {
+    this.stopPreviews();
     const ctx = this.ensureContext();
     if (ctx.state === "suspended") await ctx.resume();
     const buf = await ctx.decodeAudioData(wavBytes.slice(0));
+    const gain = ctx.createGain();
+    gain.gain.setValueAtTime(Math.min(1.2, this.regenciaVolumeScale), ctx.currentTime);
     const src = ctx.createBufferSource();
     src.buffer = buf;
-    src.connect(this.masterGain!);
+    src.connect(gain);
+    gain.connect(this.guideBusGain ?? this.masterGain!);
+    const entry = { src, gain };
+    src.onended = () => {
+      const idx = this.activePreviewNodes.indexOf(entry);
+      if (idx >= 0) this.activePreviewNodes.splice(idx, 1);
+      try {
+        src.disconnect();
+        gain.disconnect();
+      } catch {
+        // ignore
+      }
+    };
+    this.activePreviewNodes.push(entry);
     src.start();
+  }
+
+  async playCountInSequencePreview(
+    steps: Array<{ phraseKey: string; offsetSec: number; maxDurSec: number }>
+  ): Promise<number> {
+    this.stopPreviews();
+    const ctx = this.ensureContext();
+    if (ctx.state === "suspended") await ctx.resume();
+    const now = ctx.currentTime + 0.02;
+    let scheduled = 0;
+    for (const step of steps) {
+      const buf = this.getRegenciaClipBuffer(step.phraseKey);
+      if (!buf) continue;
+      const playDur = Math.min(buf.duration, step.maxDurSec);
+      if (playDur <= 0.005) continue;
+      const gain = ctx.createGain();
+      const targetGain = Math.min(1.2, 0.95 * this.regenciaVolumeScale);
+      const startAt = now + Math.max(0, step.offsetSec);
+      gain.gain.setValueAtTime(targetGain, startAt);
+      if (step.maxDurSec < buf.duration - 0.002) {
+        const fadeSec = Math.min(0.010, playDur * 0.4);
+        gain.gain.setValueAtTime(targetGain, Math.max(startAt, startAt + playDur - fadeSec));
+        gain.gain.linearRampToValueAtTime(0.0, startAt + playDur);
+      }
+      const src = ctx.createBufferSource();
+      src.buffer = buf;
+      src.connect(gain);
+      gain.connect(this.guideBusGain ?? this.masterGain!);
+      const entry = { src, gain };
+      src.onended = () => {
+        const idx = this.activePreviewNodes.indexOf(entry);
+        if (idx >= 0) this.activePreviewNodes.splice(idx, 1);
+        try {
+          src.disconnect();
+          gain.disconnect();
+        } catch {
+          // ignore
+        }
+      };
+      this.activePreviewNodes.push(entry);
+      src.start(startAt, 0, playDur);
+      scheduled += 1;
+    }
+    return scheduled;
   }
 
   setMixStates(mixStates: Record<string, TrackMixState>): void {
@@ -1234,6 +1788,178 @@ export class MultitrackAudioEngine {
     this.loopEnabled = enabled;
     this.loopStartSec = Math.max(0, startSec);
     this.loopEndSec = Math.max(this.loopStartSec + 0.5, endSec);
+    if (!enabled) {
+      this.loopExiting = false;
+      this.loopExitBoundaries = [];
+    }
+  }
+
+  setSectionLoop(
+    enabled: boolean,
+    startSec: number,
+    endSec: number,
+    _barBoundaries?: number[]
+  ): void {
+    this.setLoop(enabled, startSec, endSec);
+    this.loopExiting = false;
+    this.loopExitBoundaries = [];
+  }
+
+  exitSectionLoopAtBoundary(barBoundaries?: number[]): void {
+    if (!this.loopEnabled) return;
+    this.loopExiting = true;
+    this.loopExitBoundaries = barBoundaries ? [...barBoundaries].sort((a, b) => a - b) : [];
+  }
+
+  isSectionLoopExiting(): boolean {
+    return this.loopExiting;
+  }
+
+  setQueuedJumpListener(cb?: (targetSec: number | null) => void): void {
+    this.queuedJumpListener = cb;
+  }
+
+  getQueuedJumpTarget(): number | null {
+    return this.queuedJump?.targetSec ?? null;
+  }
+
+  clearQueuedJump(): void {
+    this.queuedJump = null;
+    this.queuedJumpListener?.(null);
+  }
+
+  queueSectionJump(
+    targetSec: number,
+    mode: "bar" | "immediate" = "bar",
+    barBoundaries?: number[]
+  ): number {
+    const clampedTarget = Math.max(0, Math.min(this.durationSec, targetSec));
+    if (!this.isPlaying || !this.ctx) {
+      this.seek(clampedTarget);
+      return clampedTarget;
+    }
+    const nowSongSec = this.getCurrentTime();
+    let boundarySec = nowSongSec + 0.025;
+    if (mode === "bar" && barBoundaries && barBoundaries.length > 0) {
+      const candidates = barBoundaries.filter((b) => b > nowSongSec + LATE_ARM_CUTOFF_SEC);
+      if (candidates.length > 0) {
+        boundarySec = candidates[0];
+        const boundaryCtx = this.startCtxTime + (boundarySec - this.startOffsetSec);
+        if (boundaryCtx - this.ctx.currentTime < LATE_ARM_CUTOFF_SEC && candidates.length > 1) {
+          boundarySec = candidates[1];
+        }
+      }
+    }
+    this.queuedJump = { targetSec: clampedTarget, boundarySec };
+    this.queuedJumpListener?.(clampedTarget);
+    return boundarySec;
+  }
+
+  private performQuantizedSplice(boundaryCtxTime: number, targetOffsetSec: number): void {
+    const ctx = this.ctx;
+    if (!ctx || !this.isPlaying) return;
+    const spliceAt = Math.max(ctx.currentTime + 0.002, boundaryCtxTime);
+    const fadeDur = CROSSFADE_SEC;
+    const myPlayGen = ++this.playbackGen;
+
+    // Retire outgoing sources with equal-power fade and null oldSrc.onended so natural-end never fires
+    for (const tr of this.tracks.values()) {
+      const oldSrc = tr.source;
+      const oldFade = tr.fadeGain;
+      if (oldSrc) {
+        oldSrc.onended = null;
+        this.outgoingSources.add(oldSrc);
+        try {
+          if (oldFade) {
+            const curVal = Number.isFinite(oldFade.gain.value) ? oldFade.gain.value : 1.0;
+            oldFade.gain.cancelScheduledValues(spliceAt);
+            oldFade.gain.setValueAtTime(curVal, spliceAt);
+            oldFade.gain.linearRampToValueAtTime(0.0, spliceAt + fadeDur);
+          }
+          oldSrc.onended = () => {
+            this.outgoingSources.delete(oldSrc);
+            try {
+              oldSrc.disconnect();
+              oldFade?.disconnect();
+            } catch {
+              // ignore
+            }
+          };
+          oldSrc.stop(spliceAt + fadeDur + 0.002);
+        } catch {
+          this.outgoingSources.delete(oldSrc);
+        }
+        tr.source = undefined;
+        tr.fadeGain = undefined;
+      }
+    }
+    this.fadeOutActiveRegenciaClips(spliceAt);
+
+    // Choose authoritative end-of-song track
+    let authKey: string | null = null;
+    let authDur = -1;
+    let hasNonReg = false;
+    for (const id of this.tracks.keys()) {
+      if (id !== "regencia") {
+        hasNonReg = true;
+        break;
+      }
+    }
+    for (const [id, tr] of this.tracks.entries()) {
+      if (hasNonReg && id === "regencia") continue;
+      if (tr.buffer.duration > authDur) {
+        authDur = tr.buffer.duration;
+        authKey = id;
+      }
+    }
+
+    for (const [id, tr] of this.tracks.entries()) {
+      if (id === "regencia") {
+        if (this.regenciaSourceMode === "original" && this.regenciaOriginalBuffer) {
+          if (targetOffsetSec < this.regenciaOriginalBuffer.duration) {
+            const src = ctx.createBufferSource();
+            src.buffer = this.regenciaOriginalBuffer;
+            const fg = ctx.createGain();
+            fg.gain.setValueAtTime(0.0, spliceAt);
+            fg.gain.linearRampToValueAtTime(1.0, spliceAt + fadeDur);
+            src.connect(fg);
+            fg.connect(tr.gainNode);
+            src.start(spliceAt, targetOffsetSec);
+            tr.source = src;
+            tr.fadeGain = fg;
+          }
+          continue;
+        }
+        if (this.regenciaSparseEnabled) {
+          this.scheduleSparseRegenciaFrom(ctx, spliceAt, targetOffsetSec, targetOffsetSec + LOOKAHEAD_SEC);
+          continue;
+        }
+      }
+      if (targetOffsetSec < tr.buffer.duration) {
+        const src = ctx.createBufferSource();
+        src.buffer = tr.buffer;
+        const fg = ctx.createGain();
+        fg.gain.setValueAtTime(0.0, spliceAt);
+        fg.gain.linearRampToValueAtTime(1.0, spliceAt + fadeDur);
+        src.connect(fg);
+        fg.connect(tr.gainNode);
+        if (id === authKey) {
+          src.onended = () => {
+            if (myPlayGen !== this.playbackGen || !this.isPlaying || this.loopEnabled) return;
+            this.stop();
+            this.onPlaybackEnded?.();
+          };
+        }
+        src.start(spliceAt, targetOffsetSec);
+        tr.source = src;
+        tr.fadeGain = fg;
+      }
+    }
+
+    this.startCtxTime = spliceAt;
+    this.startOffsetSec = targetOffsetSec;
+    this.currentTimeSec = targetOffsetSec;
+    this.lastSpliceKey = "";
   }
 
   setPreviewTrimWindow(
@@ -1249,6 +1975,36 @@ export class MultitrackAudioEngine {
     }
   }
 
+  setGuideVolume(vol: number): void {
+    const clamped = Math.max(0, Math.min(1.5, Number.isFinite(vol) ? vol : DEFAULT_GUIDE_VOLUME));
+    this.guideVolume = clamped;
+    try {
+      if (typeof localStorage !== "undefined") {
+        localStorage.setItem(GUIDE_VOLUME_STORAGE_KEY, String(clamped));
+      }
+    } catch {
+      // ignore storage errors
+    }
+    if (this.guideBusGain && this.ctx) {
+      setParamSmooth(this.guideBusGain.gain, clamped, this.ctx, 0.015);
+    }
+  }
+
+  getGuideVolume(): number {
+    return this.guideVolume;
+  }
+
+  setSongLoudnessTrimDb(db: number): void {
+    const clamped = Math.max(-18, Math.min(12, Number.isFinite(db) ? db : 0));
+    this.songLoudnessTrimDb = clamped;
+    this.songLoudnessTrimLinear = clamped === 0 ? 1.0 : Math.pow(10, clamped / 20);
+    this.applyAllMixStates();
+  }
+
+  getSongLoudnessTrimDb(): number {
+    return this.songLoudnessTrimDb;
+  }
+
   private applyAllMixStates(): void {
     const ctx = this.ctx;
     if (!ctx) return;
@@ -1257,7 +2013,8 @@ export class MultitrackAudioEngine {
     for (const [id, tr] of this.tracks.entries()) {
       const st = this.mixStates[id] ?? { volume: 1.0, pan: 0, muted: false, solo: false };
       const audible = !st.muted && (!anySolo || st.solo);
-      setParamSmooth(tr.gainNode.gain, audible ? st.volume * this.globalTrackTrimLinear : 0.0, ctx, 0.012);
+      const busTrim = isGuideTrack(id) ? 1.0 : this.globalTrackTrimLinear * this.songLoudnessTrimLinear;
+      setParamSmooth(tr.gainNode.gain, audible ? st.volume * busTrim : 0.0, ctx, 0.012);
       const m = computePanMatrix(st.pan);
       setParamSmooth(tr.pan.gainLL.gain, m.ll, ctx, 0.012);
       setParamSmooth(tr.pan.gainRL.gain, m.rl, ctx, 0.012);
@@ -1272,6 +2029,8 @@ export class MultitrackAudioEngine {
     if (ctx.state === "suspended") {
       await ctx.resume();
     }
+    this.resetPanicState();
+    this.stopPreviews();
     this.applyAllMixStates();
     this.stopSourcesOnly();
     const myPlayGen = ++this.playbackGen;
@@ -1318,7 +2077,7 @@ export class MultitrackAudioEngine {
           continue;
         }
         if (this.regenciaSparseEnabled) {
-          this.scheduleSparseRegenciaFrom(ctx, scheduleAt, offset);
+          this.scheduleSparseRegenciaFrom(ctx, scheduleAt, offset, offset + LOOKAHEAD_SEC);
           continue;
         }
       }
@@ -1355,7 +2114,16 @@ export class MultitrackAudioEngine {
     if (!this.isPlaying) return;
     this.playbackGen += 1;
     this.currentTimeSec = this.getCurrentTime();
-    this.stopSourcesOnly();
+    this.resetPanicState();
+    const now = this.ctx?.currentTime ?? 0;
+    for (const tr of this.tracks.values()) {
+      if (tr.source) {
+        this.retireSourceWithFade(tr.source, tr.fadeGain, now, 0.010);
+        tr.source = undefined;
+        tr.fadeGain = undefined;
+      }
+    }
+    this.stopRegenciaClipNodesImmediate();
     this.isPlaying = false;
     this.stopLoopTicker();
     this.onTimeUpdate?.(this.currentTimeSec, false);
@@ -1363,7 +2131,21 @@ export class MultitrackAudioEngine {
 
   stop(): void {
     this.playbackGen += 1;
-    this.stopSourcesOnly();
+    const wasPlaying = this.isPlaying;
+    this.resetPanicState();
+    const now = this.ctx?.currentTime ?? 0;
+    if (wasPlaying && this.ctx) {
+      for (const tr of this.tracks.values()) {
+        if (tr.source) {
+          this.retireSourceWithFade(tr.source, tr.fadeGain, now, 0.010);
+          tr.source = undefined;
+          tr.fadeGain = undefined;
+        }
+      }
+      this.stopRegenciaClipNodesImmediate();
+    } else {
+      this.stopSourcesOnly();
+    }
     this.isPlaying = false;
     this.currentTimeSec = 0;
     this.startOffsetSec = 0;
@@ -1396,11 +2178,24 @@ export class MultitrackAudioEngine {
 
   private stopSourcesOnly(): void {
     this.stopRegenciaClipNodesImmediate();
+    for (const oldSrc of this.outgoingSources) {
+      try {
+        oldSrc.onended = null;
+        oldSrc.stop();
+        oldSrc.buffer = null;
+        oldSrc.disconnect();
+      } catch {
+        // ignore
+      }
+    }
+    this.outgoingSources.clear();
+    this.lastSpliceKey = "";
     for (const tr of this.tracks.values()) {
       if (tr.source) {
         try {
           tr.source.onended = null;
           tr.source.stop();
+          tr.source.buffer = null;
           tr.source.disconnect();
         } catch {
           // already stopped
@@ -1420,9 +2215,10 @@ export class MultitrackAudioEngine {
 
   private startLoopTicker(): void {
     this.stopLoopTicker();
-    const tick = () => {
-      if (!this.isPlaying) return;
+    this.loopTimerId = setInterval(() => {
+      if (!this.isPlaying || !this.ctx) return;
       const t = this.getCurrentTime();
+
       if (this.previewEndSec !== null) {
         if (t >= this.previewEndSec) {
           if (this.loopEnabled) {
@@ -1433,7 +2229,7 @@ export class MultitrackAudioEngine {
           this.onPlaybackEnded?.();
           return;
         }
-        if (this.previewFadeGain && this.ctx) {
+        if (this.previewFadeGain) {
           const fadeStart = this.previewEndSec - this.previewTailFadeSec;
           if (this.previewTailFadeSec > 0.01 && t >= fadeStart) {
             const frac = Math.max(0, Math.min(1, (this.previewEndSec - t) / this.previewTailFadeSec));
@@ -1443,10 +2239,58 @@ export class MultitrackAudioEngine {
           }
         }
       }
-      if (this.loopEnabled && this.loopEndSec > this.loopStartSec && t >= this.loopEndSec) {
-        void this.play(this.loopStartSec);
-        return;
+
+      // 1) Lookahead quantized Section Jump
+      if (this.queuedJump) {
+        const { targetSec, boundarySec } = this.queuedJump;
+        const remaining = boundarySec - t;
+        const boundaryCtx = this.startCtxTime + (boundarySec - this.startOffsetSec);
+        if (remaining <= LOOKAHEAD_SEC) {
+          const spliceKey = `jump:${boundarySec.toFixed(4)}:${targetSec.toFixed(4)}`;
+          if (this.lastSpliceKey !== spliceKey) {
+            this.lastSpliceKey = spliceKey;
+            this.queuedJump = null;
+            this.queuedJumpListener?.(null);
+            if (boundaryCtx - this.ctx.currentTime < LATE_ARM_CUTOFF_SEC && t > boundarySec + 0.05) {
+              this.performQuantizedSplice(this.ctx.currentTime + 0.005, targetSec);
+            } else {
+              this.performQuantizedSplice(boundaryCtx, targetSec);
+            }
+            this.onTimeUpdate?.(targetSec, true);
+            return;
+          }
+        }
       }
+
+      // 2) Lookahead Section Loop / Vamp exit check
+      if (this.loopEnabled && this.loopEndSec > this.loopStartSec) {
+        if (this.loopExiting) {
+          const exitTarget = this.loopExitBoundaries.find((b) => b >= t - 0.005) ?? this.loopEndSec;
+          if (t >= exitTarget - 0.01) {
+            this.loopEnabled = false;
+            this.loopExiting = false;
+            this.loopExitBoundaries = [];
+          }
+        } else {
+          const remainingToLoopEnd = this.loopEndSec - t;
+          if (remainingToLoopEnd <= LOOKAHEAD_SEC && remainingToLoopEnd >= -0.05) {
+            const spliceKey = `loop:${this.loopEndSec.toFixed(4)}:${this.loopStartSec.toFixed(4)}`;
+            if (this.lastSpliceKey !== spliceKey) {
+              this.lastSpliceKey = spliceKey;
+              const boundaryCtx = this.startCtxTime + (this.loopEndSec - this.startOffsetSec);
+              this.performQuantizedSplice(Math.max(this.ctx.currentTime + 0.002, boundaryCtx), this.loopStartSec);
+              this.onTimeUpdate?.(this.loopStartSec, true);
+              return;
+            }
+          }
+        }
+      }
+
+      // 3) Lookahead sparse Regência scheduling inside [t, t + LOOKAHEAD_SEC]
+      if (this.regenciaSparseEnabled && this.regenciaSourceMode !== "original") {
+        this.scheduleSparseRegenciaFrom(this.ctx, this.startCtxTime, this.startOffsetSec, t + LOOKAHEAD_SEC);
+      }
+
       if (t >= this.durationSec - 0.02 && !this.loopEnabled) {
         this.stop();
         this.onPlaybackEnded?.();
@@ -1454,42 +2298,54 @@ export class MultitrackAudioEngine {
       }
       this.currentTimeSec = t;
       this.onTimeUpdate?.(t, true);
-      this.rafId = requestAnimationFrame(tick);
-    };
-    this.rafId = requestAnimationFrame(tick);
+    }, SCHEDULER_INTERVAL_MS);
   }
 
   private stopLoopTicker(): void {
-    if (this.rafId !== null) {
-      cancelAnimationFrame(this.rafId);
-      this.rafId = null;
+    if (this.loopTimerId !== null) {
+      clearInterval(this.loopTimerId);
+      this.loopTimerId = null;
     }
   }
 
   dispose(): void {
     this.invalidateCache();
     this.loadAbort?.abort();
+    this.resetPanicState();
+    this.stopPreviews();
     this.stop();
     this.stopMeterLoop();
     this.disposeActiveTracks();
     this.disposeMeterTap(this.masterMeterTap);
     this.masterMeterTap = null;
-    if (this.masterSafetyLimiter) {
-      try {
-        this.masterSafetyLimiter.disconnect();
-      } catch {
-        // ignore
+    for (const node of [
+      this.musicBusGain,
+      this.musicPanicGain,
+      this.masterGain,
+      this.previewFadeGain,
+      this.masterSafetyLimiter,
+      this.guideBusGain,
+      this.guidePanicGain,
+      this.guideSafetyLimiter,
+      this.silentSinkGain,
+    ]) {
+      if (node) {
+        try {
+          node.disconnect();
+        } catch {
+          // ignore
+        }
       }
-      this.masterSafetyLimiter = null;
     }
-    if (this.silentSinkGain) {
-      try {
-        this.silentSinkGain.disconnect();
-      } catch {
-        // ignore
-      }
-      this.silentSinkGain = null;
-    }
+    this.musicBusGain = null;
+    this.musicPanicGain = null;
+    this.masterGain = null;
+    this.previewFadeGain = null;
+    this.masterSafetyLimiter = null;
+    this.guideBusGain = null;
+    this.guidePanicGain = null;
+    this.guideSafetyLimiter = null;
+    this.silentSinkGain = null;
     if (this.meterWorkletBlobUrl) {
       try {
         URL.revokeObjectURL(this.meterWorkletBlobUrl);
@@ -1501,7 +2357,22 @@ export class MultitrackAudioEngine {
     this.meterWorkletReady = false;
     this.meterSubscribers.clear();
     this.meterStates.clear();
+    if (
+      this.deviceChangeHandler &&
+      typeof navigator !== "undefined" &&
+      navigator.mediaDevices &&
+      typeof navigator.mediaDevices.removeEventListener === "function"
+    ) {
+      navigator.mediaDevices.removeEventListener("devicechange", this.deviceChangeHandler);
+      this.deviceChangeHandler = null;
+    }
     if (this.ctx) {
+      const sinkCtx = this.ctx as SinkableAudioContext;
+      if (this.sinkChangeHandler && typeof sinkCtx.removeEventListener === "function") {
+        sinkCtx.removeEventListener("sinkchange", this.sinkChangeHandler);
+        this.sinkChangeHandler = null;
+      }
+      this.ctx.onstatechange = null;
       void this.ctx.close();
       this.ctx = null;
     }

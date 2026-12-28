@@ -98,10 +98,12 @@ describe("showMix", () => {
     expect(findNextPlayableSongIndex(items, 0, available)).toEqual({
       index: 4,
       crossedDividerLabel: "Bloco 2",
+      crossedBreak: true,
     });
     expect(findNextPlayableSongIndex(items, 4, available)).toEqual({
       index: -1,
       crossedDividerLabel: null,
+      crossedBreak: false,
     });
     expect(findPrevPlayableSongIndex(items, 4, available)).toBe(0);
     expect(findPrevPlayableSongIndex(items, 0, available)).toBe(-1);

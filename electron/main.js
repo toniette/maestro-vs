@@ -1,4 +1,4 @@
-const { app, BrowserWindow, dialog, ipcMain, shell } = require("electron");
+const { app, BrowserWindow, dialog, ipcMain, session, shell } = require("electron");
 const { spawn } = require("child_process");
 const path = require("path");
 const fs = require("fs");
@@ -76,6 +76,34 @@ async function ensurePythonEngine() {
   }
 }
 
+function isAllowedAppOrigin(rawUrl) {
+  if (!rawUrl) return false;
+  try {
+    const u = new URL(rawUrl);
+    const engineOrigin = new URL(ENGINE_URL).origin;
+    if (u.origin === engineOrigin) return true;
+    if (DEV_URL) {
+      const devOrigin = new URL(DEV_URL).origin;
+      if (u.origin === devOrigin) return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+function isPermissionAllowed(permission, requestingOrigin, details) {
+  if (!isAllowedAppOrigin(requestingOrigin)) return false;
+  if (permission === "midi") return true;
+  if (permission === "midiSysex") return false;
+  if (permission === "media" || permission === "audioCapture") {
+    const mediaTypes = details && Array.isArray(details.mediaTypes) ? details.mediaTypes : [];
+    if (mediaTypes.includes("video")) return false;
+    return true;
+  }
+  return false;
+}
+
 function createWindow() {
   mainWindow = new BrowserWindow({
     width: 1480,
@@ -89,6 +117,7 @@ function createWindow() {
       preload: path.join(__dirname, "preload.js"),
       contextIsolation: true,
       nodeIntegration: false,
+      backgroundThrottling: false,
     },
   });
 
@@ -254,9 +283,45 @@ ipcMain.handle("maestro:openFolder", async (_evt, folderPath) => {
   return false;
 });
 
+ipcMain.handle("maestro:saveBackupZip", async (_evt, defaultName) => {
+  const safeName = typeof defaultName === "string" && defaultName.trim()
+    ? defaultName.trim()
+    : "show.maestroshow.zip";
+  const result = await dialog.showSaveDialog(mainWindow, {
+    title: "Exportar pacote do show",
+    defaultPath: safeName,
+    filters: [{ name: "Pacote do show MaestroVS", extensions: ["zip"] }],
+  });
+  if (result.canceled || !result.filePath) {
+    return null;
+  }
+  return result.filePath;
+});
+
+ipcMain.handle("maestro:pickBackupZip", async () => {
+  const result = await dialog.showOpenDialog(mainWindow, {
+    title: "Importar pacote do show",
+    properties: ["openFile"],
+    filters: [{ name: "Pacote do show MaestroVS", extensions: ["zip"] }],
+  });
+  if (result.canceled || !result.filePaths.length) {
+    return null;
+  }
+  return result.filePaths[0];
+});
+
 ipcMain.handle("maestro:getEngineUrl", () => ENGINE_URL);
 
 app.whenReady().then(async () => {
+  if (session && session.defaultSession) {
+    session.defaultSession.setPermissionCheckHandler((_wc, permission, requestingOrigin, details) => {
+      return isPermissionAllowed(permission, requestingOrigin, details);
+    });
+    session.defaultSession.setPermissionRequestHandler((wc, permission, callback, details) => {
+      const origin = (details && details.requestingUrl) || (wc && wc.getURL ? wc.getURL() : "");
+      callback(isPermissionAllowed(permission, origin, details));
+    });
+  }
   await ensurePythonEngine();
   createWindow();
 
@@ -277,7 +342,26 @@ app.on("window-all-closed", () => {
   }
 });
 
-app.on("before-quit", () => {
+let flushCompleted = false;
+app.on("before-quit", (e) => {
+  if (!flushCompleted && mainWindow && !mainWindow.isDestroyed()) {
+    e.preventDefault();
+    flushCompleted = true;
+    const done = () => {
+      if (engineProc) {
+        engineProc.kill();
+        engineProc = null;
+      }
+      app.quit();
+    };
+    const timer = setTimeout(done, 500);
+    ipcMain.once("maestro:flushStateDone", () => {
+      clearTimeout(timer);
+      done();
+    });
+    mainWindow.webContents.send("maestro:flushState");
+    return;
+  }
   if (engineProc) {
     engineProc.kill();
     engineProc = null;

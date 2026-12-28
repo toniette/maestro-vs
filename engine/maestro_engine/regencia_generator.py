@@ -4,19 +4,29 @@ import asyncio
 import hashlib
 import importlib.util
 import shutil
+import socket
 import subprocess
 import tempfile
 import threading
+import time
 from collections import OrderedDict
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 from scipy.signal import butter, sosfiltfilt
 
 from .audio_io import load_audio_stereo, save_audio_wav, to_mono
+from .count_in_patterns import (
+    extract_required_count_in_tokens,
+    rate_to_espeak_wpm,
+)
 from .models import CueEvent, RegenciaSettings, TempoRegion
-from .regencia_scheduler import build_regencia_schedule, normalize_phrase_key
+from .regencia_scheduler import (
+    RegenciaScheduleResult,
+    build_regencia_schedule_with_result,
+    normalize_phrase_key,
+)
 
 if TYPE_CHECKING:
     from .lead_in_planner import LeadInPlan
@@ -50,10 +60,54 @@ def get_available_voices() -> List[Dict[str, object]]:
     return voices
 
 DEFAULT_CACHE_DIR = Path(__file__).resolve().parent.parent / ".tts_cache"
+_ESPEAK_CACHE_VOICE_ID = "offline-espeak-pt-br-v2"
+_EDGE_TTS_ATTEMPT_TIMEOUT_SEC = 5.0
+_EDGE_TTS_COOLDOWN_SEC = 60.0
+_EDGE_TTS_BREAKER_LOCK = threading.Lock()
+_edge_tts_unavailable_until: float = 0.0
+_THREAD_LOCAL = threading.local()
+
 _POLISHED_CLIP_CACHE_MAX = 256
 _CLIP_CACHE_LOCK = threading.Lock()
 _POLISHED_CLIP_CACHE: "OrderedDict[Tuple[str, str, int, str], Tuple[np.ndarray, str, float]]" = OrderedDict()
 _CLIP_KEY_TO_AUDIO: "OrderedDict[str, Tuple[np.ndarray, int]]" = OrderedDict()
+
+
+def is_edge_tts_circuit_open() -> bool:
+    with _EDGE_TTS_BREAKER_LOCK:
+        return time.monotonic() < _edge_tts_unavailable_until
+
+
+def trip_edge_tts_circuit(cooldown_sec: float = _EDGE_TTS_COOLDOWN_SEC) -> None:
+    global _edge_tts_unavailable_until
+    with _EDGE_TTS_BREAKER_LOCK:
+        _edge_tts_unavailable_until = max(_edge_tts_unavailable_until, time.monotonic() + float(cooldown_sec))
+
+
+def reset_edge_tts_circuit() -> None:
+    global _edge_tts_unavailable_until
+    with _EDGE_TTS_BREAKER_LOCK:
+        _edge_tts_unavailable_until = 0.0
+
+
+def _is_network_error(exc: BaseException) -> bool:
+    if isinstance(exc, (socket.gaierror, ConnectionError, TimeoutError, OSError)):
+        return True
+    msg = str(exc).lower()
+    return any(
+        token in msg
+        for token in (
+            "getaddrinfo",
+            "name resolution",
+            "cannot connect",
+            "network is unreachable",
+            "nodename nor servname",
+            "clientconnectorerror",
+            "timeout",
+            "timed out",
+            "dns",
+        )
+    )
 
 
 def compute_clip_key(voice: str, rate: str, sr: int, text: str) -> str:
@@ -143,75 +197,71 @@ def _polish_cue_voice(mono: np.ndarray, sr: int) -> np.ndarray:
     return mono.astype(np.float32)
 
 
-def _synth_edge_tts_to_wav(text: str, voice: str, rate: str, out_wav: Path, sr: int) -> bool:
-    """Synthesize Portuguese neural voice via edge-tts, converting MP3 to WAV via ffmpeg."""
-    import time
-
+def _synth_edge_tts_to_wav(text: str, voice: str, rate: str, out_wav: Path, sr: int) -> Tuple[bool, bool]:
+    """
+    Synthesize Portuguese neural voice via edge-tts, converting MP3 to WAV via ffmpeg.
+    Returns (ok, is_network_failure).
+    """
     try:
         import edge_tts
     except Exception:
-        return False
+        return False, True
 
     async def _run(mp3_path: Path) -> None:
         comm = edge_tts.Communicate(text=text, voice=voice, rate=rate)
-        await comm.save(str(mp3_path))
+        await asyncio.wait_for(comm.save(str(mp3_path)), timeout=_EDGE_TTS_ATTEMPT_TIMEOUT_SEC)
 
-    for attempt in range(2):
-        mp3_path: Optional[Path] = None
+    mp3_path: Optional[Path] = None
+    try:
+        with tempfile.NamedTemporaryFile(suffix=".mp3", delete=False) as tmp_mp3:
+            mp3_path = Path(tmp_mp3.name)
         try:
-            with tempfile.NamedTemporaryFile(suffix=".mp3", delete=False) as tmp_mp3:
-                mp3_path = Path(tmp_mp3.name)
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+
+        if loop and loop.is_running():
+            import concurrent.futures
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                pool.submit(lambda: asyncio.run(_run(mp3_path))).result(
+                    timeout=_EDGE_TTS_ATTEMPT_TIMEOUT_SEC + 1.0
+                )
+        else:
+            asyncio.run(_run(mp3_path))
+
+        if not mp3_path.exists() or mp3_path.stat().st_size < 100:
+            return False, False
+
+        cmd = [
+            "ffmpeg", "-y", "-v", "error",
+            "-i", str(mp3_path),
+            "-ac", "1", "-ar", str(sr),
+            "-c:a", "pcm_f32le",
+            str(out_wav),
+        ]
+        proc = subprocess.run(cmd, capture_output=True, text=True)
+        if proc.returncode == 0 and out_wav.exists() and out_wav.stat().st_size > 200:
+            return True, False
+        return False, False
+    except Exception as exc:
+        return False, _is_network_error(exc)
+    finally:
+        if mp3_path is not None and mp3_path.exists():
             try:
-                loop = asyncio.get_running_loop()
-            except RuntimeError:
-                loop = None
-
-            if loop and loop.is_running():
-                # Run in a fresh event loop inside a helper thread when invoked from FastAPI worker
-                import concurrent.futures
-                with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-                    pool.submit(lambda: asyncio.run(_run(mp3_path))).result(timeout=12)
-            else:
-                asyncio.run(_run(mp3_path))
-
-            if not mp3_path.exists() or mp3_path.stat().st_size < 100:
-                if attempt == 0:
-                    time.sleep(0.4)
-                    continue
-                return False
-
-            cmd = [
-                "ffmpeg", "-y", "-v", "error",
-                "-i", str(mp3_path),
-                "-ac", "1", "-ar", str(sr),
-                "-c:a", "pcm_f32le",
-                str(out_wav),
-            ]
-            proc = subprocess.run(cmd, capture_output=True, text=True)
-            if proc.returncode == 0 and out_wav.exists() and out_wav.stat().st_size > 200:
-                return True
-            if attempt == 0:
-                time.sleep(0.4)
-        except Exception:
-            if attempt == 0:
-                time.sleep(0.4)
-        finally:
-            if mp3_path is not None and mp3_path.exists():
-                try:
-                    mp3_path.unlink()
-                except Exception:
-                    pass
-    return False
+                mp3_path.unlink()
+            except Exception:
+                pass
 
 
-def _synth_espeak_to_wav(text: str, out_wav: Path, sr: int) -> bool:
-    """Offline fallback synthesizer using espeak-ng PT-BR."""
+def _synth_espeak_to_wav(text: str, out_wav: Path, sr: int, rate: str = "+0%") -> bool:
+    """Offline fallback synthesizer using espeak-ng PT-BR with proportional WPM scaling."""
     espeak = shutil.which("espeak-ng") or shutil.which("espeak")
     if not espeak:
         return False
+    wpm = rate_to_espeak_wpm(rate)
     try:
         with tempfile.NamedTemporaryFile(suffix=".wav", delete=True) as raw_wav:
-            cmd = [espeak, "-v", "pt-br", "-s", "172", "-p", "46", "-w", raw_wav.name, text]
+            cmd = [espeak, "-v", "pt-br", "-s", str(wpm), "-p", "46", "-w", raw_wav.name, text]
             proc = subprocess.run(cmd, capture_output=True, text=True)
             if proc.returncode != 0:
                 return False
@@ -245,17 +295,17 @@ def _resolve_neural_candidates(voice: str) -> List[str]:
     return candidates
 
 
-def synthesize_cue_phrase_with_meta(
+def _synthesize_cue_phrase_internal(
     text: str,
     voice: str,
     rate: str,
     sr: int,
     cache_dir: Path = DEFAULT_CACHE_DIR,
-) -> Tuple[np.ndarray, str, float]:
+    skip_edge_tts: bool = False,
+) -> Tuple[np.ndarray, str, float, str]:
     """
     Synthesize (or load from disk cache) a Portuguese regência cue clip and return
-    (mono_float32_audio, engine_used, duration_sec) where engine_used is one of
-    'edge-tts', 'espeak-ng', or 'beep_fallback'.
+    (mono_float32_audio, engine_used, duration_sec, eff_voice).
     """
     cache_dir.mkdir(parents=True, exist_ok=True)
     normalized_text = text.strip().lower()
@@ -267,45 +317,87 @@ def synthesize_cue_phrase_with_meta(
 
     neural_candidates = _resolve_neural_candidates(voice)
     if neural_candidates:
+        consecutive_errors = 0
         for cand in neural_candidates:
             mem_key = (cand, rate, sr, normalized_text)
             mem_hit = _clip_cache_get(mem_key)
             if mem_hit is not None:
-                return mem_hit
+                arr, eng, dur = mem_hit
+                _THREAD_LOCAL.last_eff_voice = cand
+                return arr, eng, dur, cand
             cached_wav = _cache_path(cand)
             if cached_wav.exists() and cached_wav.stat().st_size > 200:
                 audio, _ = load_audio_stereo(cached_wav, sr=sr)
                 polished = _polish_cue_voice(to_mono(audio), sr)
                 dur = len(polished) / float(max(1, sr))
                 _clip_cache_put(mem_key, polished, "edge-tts", dur)
-                return polished, "edge-tts", dur
-            if _synth_edge_tts_to_wav(text, cand, rate, cached_wav, sr) and cached_wav.exists() and cached_wav.stat().st_size > 200:
-                audio, _ = load_audio_stereo(cached_wav, sr=sr)
-                polished = _polish_cue_voice(to_mono(audio), sr)
-                dur = len(polished) / float(max(1, sr))
-                _clip_cache_put(mem_key, polished, "edge-tts", dur)
-                return polished, "edge-tts", dur
+                _THREAD_LOCAL.last_eff_voice = cand
+                return polished, "edge-tts", dur, cand
+            if not skip_edge_tts and not is_edge_tts_circuit_open():
+                res = _synth_edge_tts_to_wav(text, cand, rate, cached_wav, sr)
+                ok, is_net_err = res if isinstance(res, tuple) else (bool(res), False)
+                if ok and cached_wav.exists() and cached_wav.stat().st_size > 200:
+                    audio, _ = load_audio_stereo(cached_wav, sr=sr)
+                    polished = _polish_cue_voice(to_mono(audio), sr)
+                    dur = len(polished) / float(max(1, sr))
+                    _clip_cache_put(mem_key, polished, "edge-tts", dur)
+                    _THREAD_LOCAL.last_eff_voice = cand
+                    return polished, "edge-tts", dur, cand
+                consecutive_errors += 1
+                if is_net_err or consecutive_errors >= 2:
+                    trip_edge_tts_circuit()
+                    # Continue checking disk/memory cache for remaining fallback candidates
+                    skip_edge_tts = True
 
-    espeak_key = ("offline-espeak-pt-br", rate, sr, normalized_text)
+    espeak_key = (_ESPEAK_CACHE_VOICE_ID, rate, sr, normalized_text)
     espeak_hit = _clip_cache_get(espeak_key)
     if espeak_hit is not None:
-        return espeak_hit
-    espeak_wav = _cache_path("offline-espeak-pt-br")
+        arr, eng, dur = espeak_hit
+        _THREAD_LOCAL.last_eff_voice = _ESPEAK_CACHE_VOICE_ID
+        return arr, eng, dur, _ESPEAK_CACHE_VOICE_ID
+    espeak_wav = _cache_path(_ESPEAK_CACHE_VOICE_ID)
     if espeak_wav.exists() and espeak_wav.stat().st_size > 200:
         audio, _ = load_audio_stereo(espeak_wav, sr=sr)
         polished = _polish_cue_voice(to_mono(audio), sr)
         dur = len(polished) / float(max(1, sr))
         _clip_cache_put(espeak_key, polished, "espeak-ng", dur)
-        return polished, "espeak-ng", dur
-    if _synth_espeak_to_wav(text, espeak_wav, sr) and espeak_wav.exists() and espeak_wav.stat().st_size > 200:
+        _THREAD_LOCAL.last_eff_voice = _ESPEAK_CACHE_VOICE_ID
+        return polished, "espeak-ng", dur, _ESPEAK_CACHE_VOICE_ID
+    if _synth_espeak_to_wav(text, espeak_wav, sr, rate=rate) and espeak_wav.exists() and espeak_wav.stat().st_size > 200:
         audio, _ = load_audio_stereo(espeak_wav, sr=sr)
         polished = _polish_cue_voice(to_mono(audio), sr)
         dur = len(polished) / float(max(1, sr))
         _clip_cache_put(espeak_key, polished, "espeak-ng", dur)
-        return polished, "espeak-ng", dur
+        _THREAD_LOCAL.last_eff_voice = _ESPEAK_CACHE_VOICE_ID
+        return polished, "espeak-ng", dur, _ESPEAK_CACHE_VOICE_ID
 
     beep = _synth_beep_fallback(sr)
-    return beep, "beep_fallback", len(beep) / float(max(1, sr))
+    _THREAD_LOCAL.last_eff_voice = voice
+    return beep, "beep_fallback", len(beep) / float(max(1, sr)), voice
+
+
+def synthesize_cue_phrase_with_meta(
+    text: str,
+    voice: str,
+    rate: str,
+    sr: int,
+    cache_dir: Path = DEFAULT_CACHE_DIR,
+    skip_edge_tts: bool = False,
+) -> Tuple[np.ndarray, str, float]:
+    """
+    Synthesize (or load from disk cache) a Portuguese regência cue clip and return
+    (mono_float32_audio, engine_used, duration_sec) where engine_used is one of
+    'edge-tts', 'espeak-ng', or 'beep_fallback'.
+    """
+    audio, eng, dur, _ = _synthesize_cue_phrase_internal(
+        text,
+        voice,
+        rate,
+        sr,
+        cache_dir=cache_dir,
+        skip_edge_tts=bool(skip_edge_tts or getattr(_THREAD_LOCAL, "skip_edge_tts", False)),
+    )
+    return audio, eng, dur
 
 
 def prewarm_regencia_phrases(
@@ -313,14 +405,18 @@ def prewarm_regencia_phrases(
     regencia_settings: RegenciaSettings,
     sr: int,
     cache_dir: Path = DEFAULT_CACHE_DIR,
+    regions: Optional[Sequence[TempoRegion]] = None,
 ) -> None:
     """
     Pre-synthesize and cache all unique spoken phrases needed for a regência render
     so callers can perform network TTS I/O outside per-project filesystem locks.
     """
     seen: set[Tuple[str, str]] = set()
+    skip_edge = is_edge_tts_circuit_open()
+    consecutive_non_neural = 0
 
     def _warm(phrase: str, rate: str) -> None:
+        nonlocal skip_edge, consecutive_non_neural
         cleaned = (phrase or "").strip()
         if not cleaned:
             return
@@ -329,23 +425,34 @@ def prewarm_regencia_phrases(
             return
         seen.add(k)
         try:
-            synthesize_cue_phrase_with_meta(
+            _THREAD_LOCAL.skip_edge_tts = skip_edge
+            _, eng, _ = synthesize_cue_phrase_with_meta(
                 cleaned,
                 regencia_settings.voice,
                 rate,
                 sr,
                 cache_dir=cache_dir,
             )
+            if eng != "edge-tts" and regencia_settings.voice != "offline-espeak-pt-br":
+                consecutive_non_neural += 1
+                if is_edge_tts_circuit_open() or consecutive_non_neural >= 2:
+                    skip_edge = True
+            else:
+                consecutive_non_neural = 0
         except Exception:
-            pass
+            consecutive_non_neural += 1
+            if consecutive_non_neural >= 2:
+                skip_edge = True
+        finally:
+            _THREAD_LOCAL.skip_edge_tts = False
 
     if regencia_settings.announce_track_name and (regencia_settings.track_name_text or "").strip():
         _warm(regencia_settings.track_name_text or "", regencia_settings.speech_rate)
-    if regencia_settings.include_count_in:
-        for w in ("Um", "Dois", "Três", "Quatro"):
-            _warm(w, "+18%")
+    if regions:
+        for rate, word in extract_required_count_in_tokens(cues, regions):
+            _warm(word, rate)
     for cue in cues:
-        if cue.enabled and cue.text.strip():
+        if cue.enabled and getattr(cue, "cue_kind", "spoken") != "count_in" and cue.text.strip():
             _warm(cue.text, regencia_settings.speech_rate)
 
 
@@ -383,26 +490,30 @@ def get_phrase_clip_meta(
     rate: str,
     sr: int,
     cache_dir: Path = DEFAULT_CACHE_DIR,
+    skip_edge_tts: bool = False,
 ) -> Dict[str, Any]:
     """Synthesize or retrieve cached clip and return lightweight manifest metadata + 30Hz mini_peaks."""
     cleaned = (text or "").strip()
-    audio, eng, dur = synthesize_cue_phrase_with_meta(cleaned, voice, rate, sr, cache_dir=cache_dir)
-    # Match the exact effective voice key stored in _CLIP_KEY_TO_AUDIO
-    eff_voice = "offline-espeak-pt-br" if eng == "espeak-ng" else (
-        _resolve_neural_candidates(voice)[0] if (eng == "edge-tts" and _resolve_neural_candidates(voice)) else voice
+    _THREAD_LOCAL.last_eff_voice = None
+    _THREAD_LOCAL.skip_edge_tts = bool(skip_edge_tts)
+    try:
+        audio, eng, dur = synthesize_cue_phrase_with_meta(
+            cleaned, voice, rate, sr, cache_dir=cache_dir
+        )
+    finally:
+        _THREAD_LOCAL.skip_edge_tts = False
+    eff_voice = getattr(_THREAD_LOCAL, "last_eff_voice", None) or (
+        _ESPEAK_CACHE_VOICE_ID
+        if eng == "espeak-ng"
+        else (_resolve_neural_candidates(voice)[0] if (eng == "edge-tts" and _resolve_neural_candidates(voice)) else voice)
     )
     clip_key = compute_clip_key(eff_voice, rate, sr, cleaned)
     with _CLIP_CACHE_LOCK:
         if clip_key not in _CLIP_KEY_TO_AUDIO:
-            # Find matching key if neural fallback voice was selected
-            for k in reversed(_CLIP_KEY_TO_AUDIO.keys()):
-                if k == clip_key:
-                    break
-            else:
-                _CLIP_KEY_TO_AUDIO[clip_key] = (audio.copy(), int(sr))
-                _CLIP_KEY_TO_AUDIO.move_to_end(clip_key)
-                while len(_CLIP_KEY_TO_AUDIO) > _POLISHED_CLIP_CACHE_MAX:
-                    _CLIP_KEY_TO_AUDIO.popitem(last=False)
+            _CLIP_KEY_TO_AUDIO[clip_key] = (audio.copy(), int(sr))
+            _CLIP_KEY_TO_AUDIO.move_to_end(clip_key)
+            while len(_CLIP_KEY_TO_AUDIO) > _POLISHED_CLIP_CACHE_MAX:
+                _CLIP_KEY_TO_AUDIO.popitem(last=False)
     return {
         "key": clip_key,
         "phrase_key": normalize_phrase_key(rate, cleaned),
@@ -448,7 +559,19 @@ def get_clip_wav_bytes_by_key(
         return Path(tmp.name).read_bytes()
 
 
-def generate_regencia_track(
+def _apply_truncation_fade_copy(seg: np.ndarray, sr: int) -> np.ndarray:
+    """Apply clamped linear fade-out min(0.010, clip_dur * 0.4) to a copied segment."""
+    if len(seg) <= 2:
+        return seg
+    clip_dur = len(seg) / float(max(1, sr))
+    fade_sec = min(0.010, clip_dur * 0.4)
+    fade_n = min(len(seg), max(2, int(round(fade_sec * sr))))
+    if fade_n >= 2:
+        seg[-fade_n:] *= np.linspace(1.0, 0.0, fade_n, dtype=np.float32)
+    return seg
+
+
+def generate_regencia_track_with_result(
     cues: List[CueEvent],
     regions: List[TempoRegion],
     total_duration_sec: float,
@@ -458,10 +581,10 @@ def generate_regencia_track(
     cache_dir: Path = DEFAULT_CACHE_DIR,
     total_target_samples: Optional[int] = None,
     lead_in_plan: Optional["LeadInPlan"] = None,
-) -> np.ndarray:
+) -> Tuple[np.ndarray, RegenciaScheduleResult]:
     """
     Render the complete synchronized Portuguese Regência track using the shared deterministic
-    build_regencia_schedule() spec (1:1 parity with frontend sparse clip playback).
+    two-pass build_regencia_schedule_with_result() spec (1:1 parity with frontend sparse playback).
     """
     total_samples = (
         max(1, int(total_target_samples))
@@ -494,15 +617,28 @@ def generate_regencia_track(
     clip_audio_map: Dict[str, np.ndarray] = {}
     clip_durations: Dict[str, float] = {}
     announcement_is_beep = False
+    skip_edge = is_edge_tts_circuit_open()
+    consecutive_non_neural = 0
 
     def _load(phrase: str, rate: str) -> Tuple[str, str]:
+        nonlocal skip_edge, consecutive_non_neural
         cleaned = (phrase or "").strip()
         p_key = normalize_phrase_key(rate, cleaned)
         if p_key in clip_audio_map:
             return p_key, "cached"
-        audio, eng, dur = synthesize_cue_phrase_with_meta(
-            cleaned, settings.voice, rate, sr, cache_dir=cache_dir
-        )
+        _THREAD_LOCAL.skip_edge_tts = skip_edge
+        try:
+            audio, eng, dur = synthesize_cue_phrase_with_meta(
+                cleaned, settings.voice, rate, sr, cache_dir=cache_dir
+            )
+        finally:
+            _THREAD_LOCAL.skip_edge_tts = False
+        if eng != "edge-tts" and settings.voice != "offline-espeak-pt-br":
+            consecutive_non_neural += 1
+            if is_edge_tts_circuit_open() or consecutive_non_neural >= 2:
+                skip_edge = True
+        else:
+            consecutive_non_neural = 0
         clip_audio_map[p_key] = audio
         clip_durations[p_key] = dur
         return p_key, eng
@@ -511,16 +647,15 @@ def generate_regencia_track(
         _, ann_eng = _load(announcement_text, settings.speech_rate)
         announcement_is_beep = ann_eng == "beep_fallback"
 
-    if settings.include_count_in and effective_lead_in_beats >= n_beats_first and regions:
-        n_beats = regions[0].time_signature_num
-        for word in ["Um", "Dois", "Três", "Quatro", "Cinco", "Seis"][:n_beats]:
-            _load(word, "+18%")
+    if regions:
+        for rate, word in extract_required_count_in_tokens(cues, regions):
+            _load(word, rate)
 
     for cue in cues:
-        if cue.enabled and (cue.text or "").strip() and cue.time_quant < total_sec_limit:
+        if cue.enabled and getattr(cue, "cue_kind", "spoken") != "count_in" and (cue.text or "").strip():
             _load(cue.text, settings.speech_rate)
 
-    schedule = build_regencia_schedule(
+    result = build_regencia_schedule_with_result(
         cues=cues,
         regions=regions,
         settings=settings,
@@ -535,7 +670,7 @@ def generate_regencia_track(
         total_lead_in_beats=effective_lead_in_beats,
     )
 
-    for item in schedule:
+    for item in result.clips:
         clip = clip_audio_map.get(item.phrase_key)
         if clip is None:
             continue
@@ -545,7 +680,37 @@ def generate_regencia_track(
         max_end_sample = min(total_samples, s0 + max(0, int(round(item.max_duration_sec * sr))))
         end = min(max_end_sample, s0 + len(clip))
         if end > s0:
-            mono[s0:end] += clip[: end - s0] * item.gain
+            truncated = (end - s0) < len(clip)
+            seg = clip[: end - s0].copy()
+            if truncated:
+                seg = _apply_truncation_fade_copy(seg, sr)
+            mono[s0:end] += seg * item.gain
 
     mono = np.clip(mono * settings.volume, -0.96, 0.96).astype(np.float32)
-    return np.stack([mono, mono], axis=0)
+    return np.stack([mono, mono], axis=0), result
+
+
+def generate_regencia_track(
+    cues: List[CueEvent],
+    regions: List[TempoRegion],
+    total_duration_sec: float,
+    count_in_bars: int,
+    sr: int,
+    settings: RegenciaSettings,
+    cache_dir: Path = DEFAULT_CACHE_DIR,
+    total_target_samples: Optional[int] = None,
+    lead_in_plan: Optional["LeadInPlan"] = None,
+) -> np.ndarray:
+    """Compatibility wrapper returning rendered stereo float32 regência track."""
+    audio, _ = generate_regencia_track_with_result(
+        cues=cues,
+        regions=regions,
+        total_duration_sec=total_duration_sec,
+        count_in_bars=count_in_bars,
+        sr=sr,
+        settings=settings,
+        cache_dir=cache_dir,
+        total_target_samples=total_target_samples,
+        lead_in_plan=lead_in_plan,
+    )
+    return audio

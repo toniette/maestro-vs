@@ -29,9 +29,18 @@ from .audio_trimmer import (
     resolve_extra_head_beats,
 )
 from .click_generator import generate_click_track
+from .count_in_patterns import (
+    DEFAULT_COUNT_IN_PATTERN,
+    extract_required_count_in_tokens,
+    format_count_in_canonical_text,
+    format_count_in_display_label,
+)
 from .lead_in_planner import LeadInPlan, plan_lead_in
+from .loudness import measure_project_vs_loudness
+from .pitch_transposer import clear_project_transpositions
 from .models import (
     ClickSettings,
+    CueCategory,
     CueEvent,
     ProcessingConfig,
     ProcessingTelemetry,
@@ -48,11 +57,14 @@ from .regencia_generator import (
     UNSUPPORTED_EDGE_VOICES,
     compute_clip_mini_peaks,
     generate_regencia_track,
+    generate_regencia_track_with_result,
+    is_edge_tts_circuit_open,
     measure_cue_phrase_duration,
     synthesize_cue_phrase_with_meta,
 )
 from .regencia_scheduler import (
-    build_regencia_schedule,
+    RegenciaScheduleResult,
+    build_regencia_schedule_with_result,
     compose_regencia_peaks_from_schedule,
     normalize_phrase_key,
 )
@@ -74,6 +86,7 @@ from .stems_catalog import (
     STEM_ORDER,
     get_musical_track_metadata,
 )
+from .show_plans import SAFE_ID_RE
 from .structure_analyzer import analyze_structure_and_cues, recompute_all_cue_times
 from .tempo_quantizer import (
     TempoAnalysisResult,
@@ -97,8 +110,35 @@ MIN_FREE_DISK_BYTES = int(1.5 * 1024 * 1024 * 1024)  # 1.5 GiB safety margin for
 ProgressCb = Callable[[float, str, str], None]
 
 
+def validate_project_id(project_id: str, base_dir: Optional[Path] = None) -> str:
+    """Validate project_id against SAFE_ID_RE and prevent path traversal outside base_dir."""
+    if not project_id or not SAFE_ID_RE.match(project_id):
+        raise ValueError(f"Identificador de projeto inválido: '{project_id}'.")
+    if base_dir is not None:
+        base_resolved = base_dir.resolve()
+        candidate = (base_resolved / project_id).resolve()
+        if not candidate.is_relative_to(base_resolved):
+            raise ValueError(f"Identificador de projeto inválido: '{project_id}'.")
+    return project_id
+
+
 def get_project_dir(project_id: str, base_dir: Path = WORKSPACE_PROJECTS_DIR) -> Path:
-    return base_dir / project_id
+    safe_id = validate_project_id(project_id, base_dir=base_dir)
+    return base_dir.resolve() / safe_id
+
+
+def analyze_project_loudness(
+    project_id: str,
+    base_dir: Path = WORKSPACE_PROJECTS_DIR,
+) -> ProjectMap:
+    """Measure integrated LUFS and True Peak (dBTP) across VS musical stems and persist."""
+    project = load_project_map(project_id, base_dir=base_dir)
+    pdir = get_project_dir(project_id, base_dir)
+    lufs, peak = measure_project_vs_loudness(pdir, project)
+    project.loudness_lufs = lufs
+    project.true_peak_db = peak
+    save_project_map(project, base_dir=base_dir)
+    return project
 
 
 def _find_source_file(project_dir: Path, project: Optional[ProjectMap] = None) -> Path:
@@ -265,25 +305,120 @@ def _compute_total_target_samples(
     return max(1, int(lead_in_samples) + max(min_surv, tail_quant - int(active_bar_quant_start_samples)))
 
 
+def _make_default_count_in_cue(
+    first_reg: Optional[TempoRegion],
+    count_in_start_sec: float = 0.0,
+) -> CueEvent:
+    n_beats = max(1, int(first_reg.time_signature_num)) if first_reg is not None else 4
+    den = max(1, int(first_reg.time_signature_den)) if first_reg is not None else 4
+    return CueEvent(
+        id=f"cue_ci_{uuid.uuid4().hex[:8]}",
+        text=format_count_in_canonical_text(DEFAULT_COUNT_IN_PATTERN),
+        display_label=format_count_in_display_label(DEFAULT_COUNT_IN_PATTERN, n_beats, den),
+        category=CueCategory.COUNT_IN,
+        cue_kind="count_in",
+        count_in_pattern=DEFAULT_COUNT_IN_PATTERN,
+        event_bar=-1,
+        event_beat=1.0,
+        lead_beats=0.0,
+        time_quant=round(max(0.0, float(count_in_start_sec)), 4),
+        speak_time_quant=round(max(0.0, float(count_in_start_sec)), 4),
+        enabled=True,
+        auto_detected=True,
+        confidence=1.0,
+        instrument=None,
+    )
+
+
+def _format_schedule_warnings(result: RegenciaScheduleResult) -> List[str]:
+    warnings: List[str] = []
+    if result.out_of_window_ids:
+        n = len(result.out_of_window_ids)
+        warnings.append(
+            f"{n} aviso(s) fora do trecho ativo."
+            if n > 1
+            else "1 aviso fora do trecho ativo."
+        )
+    if result.suppressed_cue_ids:
+        n = len(result.suppressed_cue_ids)
+        warnings.append(
+            f"{n} aviso(s) ocultado(s) por sobreposição com contagem."
+            if n > 1
+            else "1 aviso ocultado por sobreposição com contagem."
+        )
+    if result.skipped_overlap_slots:
+        n = len(result.skipped_overlap_slots)
+        warnings.append(
+            f"{n} tempo(s) de contagem sobreposto(s) ignorado(s)."
+            if n > 1
+            else "1 tempo de contagem sobreposto ignorado."
+        )
+    if result.announcement_suppressed:
+        warnings.append("Anúncio do nome da faixa ocultado por falta de espaço antes da contagem.")
+    return warnings
+
+
 def _build_active_cues_for_trim(
     cues: List[CueEvent],
     trimmed_leading_bars: int,
     active_bar_quant_start_sec: float,
     lead_in_sec: float,
+    active_regions: Optional[List[TempoRegion]] = None,
 ) -> List[CueEvent]:
-    if trimmed_leading_bars <= 0:
-        return cues
-    first_active_bar = 1 + int(trimmed_leading_bars)
+    """
+    Dual-frame zero-less cue projection into the active trimmed timeline:
+    - event_bar < 0: anchored backward from active Bar 1 (lead_in_sec), invariant to trimmed_leading_bars,
+      resolved against active_regions[0].
+    - event_bar >= 1: anchored to unshifted musical score bars (shifted by -trimmed_leading_bars).
+    """
+    first_active_bar = 1 + max(0, int(trimmed_leading_bars))
     out: List[CueEvent] = []
     for c in cues:
+        if c.event_bar < 0:
+            if active_regions:
+                t_ev = bar_beat_to_quant_time(
+                    c.event_bar, c.event_beat, active_regions, lead_in_sec, clamp_zero=False
+                )
+                bpm = float(active_regions[0].target_bpm)
+                lead_sec = 0.0 if c.cue_kind == "count_in" else float(c.lead_beats) * (60.0 / max(30.0, bpm))
+                out.append(
+                    c.model_copy(
+                        update={
+                            "time_quant": round(t_ev, 4),
+                            "speak_time_quant": round(t_ev - lead_sec, 4),
+                        }
+                    )
+                )
+            else:
+                out.append(c)
+            continue
+
+        if trimmed_leading_bars <= 0:
+            out.append(c)
+            continue
         if c.event_bar < first_active_bar:
             continue
+        new_bar = max(1, c.event_bar - trimmed_leading_bars)
+        if active_regions:
+            t_ev = bar_beat_to_quant_time(
+                new_bar, c.event_beat, active_regions, lead_in_sec, clamp_zero=False
+            )
+            reg = active_regions[0]
+            for r in active_regions:
+                if r.start_bar <= new_bar < r.end_bar:
+                    reg = r
+                    break
+            lead_sec = 0.0 if c.cue_kind == "count_in" else float(c.lead_beats) * (60.0 / max(30.0, reg.target_bpm))
+            t_speak = t_ev - lead_sec
+        else:
+            t_ev = c.time_quant - active_bar_quant_start_sec
+            t_speak = c.speak_time_quant - active_bar_quant_start_sec
         out.append(
             c.model_copy(
                 update={
-                    "event_bar": max(1, c.event_bar - trimmed_leading_bars),
-                    "time_quant": round(max(lead_in_sec, c.time_quant - active_bar_quant_start_sec), 4),
-                    "speak_time_quant": round(max(0.0, c.speak_time_quant - active_bar_quant_start_sec), 4),
+                    "event_bar": new_bar,
+                    "time_quant": round(t_ev, 4),
+                    "speak_time_quant": round(t_speak, 4),
                 }
             )
         )
@@ -464,7 +599,7 @@ def _render_tracks_to_dir(
         tempo_res.regions, trimmed_leading_bars, active_bar_q_start_sec, lead_in_sec
     )
     active_cues = _build_active_cues_for_trim(
-        cues, trimmed_leading_bars, active_bar_q_start_sec, lead_in_sec
+        cues, trimmed_leading_bars, active_bar_q_start_sec, lead_in_sec, active_regions=active_regions
     )
 
     eff_source_samples = int(source_num_samples) if source_num_samples is not None else max(
@@ -637,7 +772,7 @@ def run_full_pipeline(
       4. Detect beat grid, tempo regions (preserving native fractional BPM on steady tracks)
       5. Quantize (or identity-bypass) all 6 stems + synthesize Click & PT-BR Regência
       6. Apply single linked gain factor G on final 24-bit PCM stems
-      7. Persist ProjectMap (schema_version=3) atomically with ProcessingTelemetry
+      7. Persist ProjectMap (schema_version=5) atomically with ProcessingTelemetry
     """
     t_total = time.monotonic()
     pid = project_id or f"vs_{uuid.uuid4().hex[:10]}"
@@ -845,6 +980,16 @@ def run_full_pipeline(
             regencia_settings=config.regencia,
         )
 
+        # Seed initial explicit count-in block when requested for a new project
+        first_reg_seed = tempo_res.regions[0] if tempo_res.regions else None
+        first_n_seed = int(first_reg_seed.time_signature_num) if first_reg_seed is not None else 4
+        if (
+            config.regencia.include_count_in
+            and lead_in_plan.total_lead_in_beats >= first_n_seed
+            and not any(c.cue_kind == "count_in" for c in cues)
+        ):
+            cues.insert(0, _make_default_count_in_cue(first_reg_seed, lead_in_plan.count_in_start_sec))
+
         # Step 7: Unified track rendering with strict 0-sample parity & linked gain G
         check_cancel()
         emit(90.0, "Gerando Click e Regência", "Preparando metrônomo e guia falada em Português...")
@@ -916,7 +1061,7 @@ def run_full_pipeline(
         )
 
         project = ProjectMap(
-            schema_version=4,
+            schema_version=5,
             project_id=pid,
             title=title,
             source_filename=source_audio_path.name,
@@ -961,6 +1106,9 @@ def run_full_pipeline(
             has_original_regencia=False,
             active_regencia_source="generated",
         )
+        lufs_val, peak_val = measure_project_vs_loudness(pdir, project)
+        project.loudness_lufs = lufs_val
+        project.true_peak_db = peak_val
         save_project_map(project, base_dir=base_dir)
         committed = True
         logger.info(
@@ -1137,6 +1285,19 @@ def run_multitrack_pipeline(
             regencia_settings=config.regencia,
         )
 
+        if (
+            config.regencia.include_count_in
+            and lead_in_plan.total_lead_in_beats >= first_n_beats
+            and not any(c.cue_kind == "count_in" for c in cues)
+        ):
+            cues.insert(
+                0,
+                _make_default_count_in_cue(
+                    tempo_res.regions[0] if tempo_res.regions else None,
+                    lead_in_plan.count_in_start_sec,
+                ),
+            )
+
         emit(90.0, "Gerando Click e Regência", "Preparando metrônomo e guia falada...")
         rendered = _render_tracks_to_dir(
             tracks_dir=tracks_dir,
@@ -1195,7 +1356,7 @@ def run_multitrack_pipeline(
         )
 
         project = ProjectMap(
-            schema_version=4,
+            schema_version=5,
             project_id=pid,
             title=title,
             source_filename=title,
@@ -1240,6 +1401,9 @@ def run_multitrack_pipeline(
             active_regencia_source="original" if has_orig_reg else "generated",
             original_regencia_peaks=list(rendered.get("original_regencia_peaks", [])),
         )
+        lufs_mt, peak_mt = measure_project_vs_loudness(pdir, project)
+        project.loudness_lufs = lufs_mt
+        project.true_peak_db = peak_mt
         save_project_map(project, base_dir=base_dir)
         committed = True
         emit(100.0, "Concluído", "VS Multipista pronto no estúdio!")
@@ -1293,6 +1457,7 @@ def _apply_render_metadata(
     eff_trim_start: int,
     eff_trim_end: int,
     sr: int,
+    update_beat_times_orig: bool = False,
 ) -> None:
     lead_in_plan: LeadInPlan = rendered["lead_in_plan"]
     total_samples = int(rendered["total_target_samples"])
@@ -1338,7 +1503,7 @@ def _apply_render_metadata(
             tel.warnings.append(w)
     project.processing_telemetry = tel
 
-    project.schema_version = 4
+    project.schema_version = 5
     project.tracks = rendered["track_infos"]
     if "has_original_regencia" in rendered:
         project.has_original_regencia = bool(rendered["has_original_regencia"])
@@ -1347,6 +1512,8 @@ def _apply_render_metadata(
     project.regions = tempo_res.regions
     project.cues = updated_cues
     project.bpm_curve = tempo_res.bpm_curve
+    if (update_beat_times_orig or not project.beat_times_orig) and tempo_res.beat_times_orig:
+        project.beat_times_orig = [round(float(t), 4) for t in tempo_res.beat_times_orig]
     project.count_in_bars = lead_in_plan.total_lead_in_bars
     project.count_in_duration_sec = round(lead_in_plan.lead_in_samples / float(sr), 4)
     project.announcement_bars = lead_in_plan.announcement_bars
@@ -1444,14 +1611,15 @@ def rerender_regions_and_quantization(
             cur_bars = max(1, int(r.end_bar) - int(r.start_bar))
             new_bars = cur_bars
             if r.end_time_orig > r.start_time_orig + 0.1:
+                bpm_expected = (r.end_time_orig - r.start_time_orig) * max(30.0, float(r.original_bpm)) / 60.0
                 cand_beats = [
                     bt for bt in beats_orig_ref
                     if (r.start_time_orig - 0.08) <= bt < (r.end_time_orig - 0.04)
                 ]
-                if len(cand_beats) >= 4:
+                if len(cand_beats) >= 4 and abs(len(cand_beats) - bpm_expected) / max(1.0, bpm_expected) <= 0.15:
                     expected_beats = float(len(cand_beats))
                 else:
-                    expected_beats = (r.end_time_orig - r.start_time_orig) * max(30.0, float(r.original_bpm)) / 60.0
+                    expected_beats = bpm_expected
                 cur_beats = cur_bars * ts_num
                 if abs(cur_beats - expected_beats) / max(1.0, expected_beats) > 0.12:
                     new_bars = max(1, int(round(expected_beats / float(ts_num))))
@@ -1518,6 +1686,10 @@ def rerender_regions_and_quantization(
     )
 
     _apply_render_metadata(project, tempo_res, updated_cues, rendered, eff_trim_start, eff_trim_end, sr)
+    clear_project_transpositions(pdir, project)
+    lufs_r, peak_r = measure_project_vs_loudness(pdir, project)
+    project.loudness_lufs = lufs_r
+    project.true_peak_db = peak_r
     save_project_map(project, base_dir=base_dir)
     logger.info(
         "Re-rendered project=%s trim=[%.2fs..%.2fs] lead_in=%db samples=%d click_stop=%s quant=%s",
@@ -1696,6 +1868,10 @@ def reseparate_project(
                 warnings=[],
             )
             _apply_render_metadata(project, tempo_res, updated_cues, rendered, eff_trim_start, eff_trim_end, sr)
+            clear_project_transpositions(pdir, project)
+            lufs_rs, peak_rs = measure_project_vs_loudness(pdir, project)
+            project.loudness_lufs = lufs_rs
+            project.true_peak_db = peak_rs
             save_project_map(project, base_dir=base_dir)
 
         if project_lock is not None:
@@ -1851,6 +2027,10 @@ def reanalyze_project_from_raw_stems(
     project.source_num_samples = source_num_samples
     project.beat_times_orig = tempo_res.beat_times_orig
     _apply_render_metadata(project, tempo_res, cues, rendered, eff_trim_start, eff_trim_end, sr)
+    clear_project_transpositions(pdir, project)
+    lufs_ra, peak_ra = measure_project_vs_loudness(pdir, project)
+    project.loudness_lufs = lufs_ra
+    project.true_peak_db = peak_ra
 
     save_project_map(project, base_dir=base_dir)
     emit(100.0, "Concluído", "Projeto reanalisado com sucesso!")
@@ -1877,7 +2057,7 @@ def _active_view_for_project(
         project.regions, trimmed_leading, active_bar_q_start_sec, lead_in_sec
     )
     active_cues = _build_active_cues_for_trim(
-        project.cues, trimmed_leading, active_bar_q_start_sec, lead_in_sec
+        project.cues, trimmed_leading, active_bar_q_start_sec, lead_in_sec, active_regions=active_regs
     )
     return active_regs, active_cues
 
@@ -2006,8 +2186,14 @@ def rerender_guides_only(
 
     project.config.click = eff_click
     project.config.regencia = eff_reg
+    lead_in_sec_g = new_plan.lead_in_samples / float(sr)
+    # Compute active_regs_g before recomputing cue timestamps so dual-frame negative cues resolve against active regions[0]
     if cues is not None:
-        project.cues = recompute_all_cue_times(cues, project.regions, new_plan.lead_in_samples / float(sr))
+        project.cues = list(cues)
+    active_regs_g, active_cues_g = _active_view_for_project(project, lead_in_sec_g)
+    if cues is not None:
+        project.cues = recompute_all_cue_times(project.cues, project.regions, lead_in_sec_g)
+        _, active_cues_g = _active_view_for_project(project, lead_in_sec_g)
 
     total_target_samples = (
         int(project.total_num_samples)
@@ -2019,8 +2205,6 @@ def rerender_guides_only(
     click_audio: Optional[np.ndarray] = None
     regencia_audio: Optional[np.ndarray] = None
     parity_map: Dict[str, np.ndarray] = {}
-
-    active_regs_g, active_cues_g = _active_view_for_project(project, new_plan.lead_in_samples / float(sr))
 
     if click_stop_changed:
         lead_in_samples_g = int(new_plan.lead_in_samples)
@@ -2076,8 +2260,11 @@ def rerender_guides_only(
         mini_peaks_by_key: Dict[str, List[float]] = {}
         ann_is_beep = False
         ann_text = new_plan.announcement_text if new_plan.announcement_active else ""
+        skip_edge = is_edge_tts_circuit_open()
+        consecutive_non_neural = 0
 
         def _meta(phrase: str, rate: str) -> str:
+            nonlocal skip_edge, consecutive_non_neural
             cleaned = (phrase or "").strip()
             p_key = normalize_phrase_key(rate, cleaned)
             if p_key in clip_durations:
@@ -2085,26 +2272,27 @@ def rerender_guides_only(
             audio, eng, dur = synthesize_cue_phrase_with_meta(
                 cleaned, project.config.regencia.voice, rate, sr
             )
+            if eng != "edge-tts" and project.config.regencia.voice != "offline-espeak-pt-br":
+                consecutive_non_neural += 1
+                if is_edge_tts_circuit_open() or consecutive_non_neural >= 2:
+                    skip_edge = True
+            else:
+                consecutive_non_neural = 0
             clip_durations[p_key] = dur
             mini_peaks_by_key[p_key] = compute_clip_mini_peaks(audio, sr, bins_per_sec=30)
             return eng
 
         if new_plan.announcement_active and ann_text.strip():
             ann_is_beep = _meta(ann_text, project.config.regencia.speech_rate) == "beep_fallback"
-        n_beats_first = project.regions[0].time_signature_num if project.regions else 4
-        if (
-            project.config.regencia.include_count_in
-            and new_plan.total_lead_in_beats >= n_beats_first
-            and project.regions
-        ):
-            for word in ("Um", "Dois", "Três", "Quatro", "Cinco", "Seis")[:n_beats_first]:
-                _meta(word, "+18%")
+        if active_regs_g:
+            for rate, word in extract_required_count_in_tokens(active_cues_g, active_regs_g):
+                _meta(word, rate)
         total_sec_limit = total_target_samples / float(max(1, sr))
         for c in active_cues_g:
-            if c.enabled and (c.text or "").strip() and c.time_quant < total_sec_limit:
+            if c.enabled and getattr(c, "cue_kind", "spoken") != "count_in" and (c.text or "").strip():
                 _meta(c.text, project.config.regencia.speech_rate)
 
-        schedule = build_regencia_schedule(
+        sched_res = build_regencia_schedule_with_result(
             cues=active_cues_g,
             regions=active_regs_g,
             settings=project.config.regencia,
@@ -2119,7 +2307,7 @@ def rerender_guides_only(
             total_lead_in_beats=new_plan.total_lead_in_beats,
         )
         fast_peaks = compose_regencia_peaks_from_schedule(
-            schedule=schedule,
+            schedule=sched_res.clips,
             mini_peaks_by_key=mini_peaks_by_key,
             total_duration_sec=total_sec_limit,
             volume=project.config.regencia.volume,
@@ -2139,7 +2327,7 @@ def rerender_guides_only(
             project.processing_telemetry.announcement_engine = new_plan.announcement_engine
             project.processing_telemetry.announcement_duration_sec = new_plan.announcement_sec
             project.processing_telemetry.announcement_bars = new_plan.announcement_bars
-            for w in new_plan.warnings:
+            for w in list(new_plan.warnings) + _format_schedule_warnings(sched_res):
                 if w not in project.processing_telemetry.warnings:
                     project.processing_telemetry.warnings.append(w)
 
@@ -2148,7 +2336,7 @@ def rerender_guides_only(
         return project
 
     if update_regencia:
-        regencia_audio = generate_regencia_track(
+        regencia_audio, sched_res = generate_regencia_track_with_result(
             cues=active_cues_g,
             regions=active_regs_g,
             total_duration_sec=total_target_samples / float(sr),
@@ -2161,6 +2349,10 @@ def rerender_guides_only(
         regencia_audio = pad_or_trim(regencia_audio, total_target_samples)
         parity_map["regencia"] = regencia_audio
         project.regencia_wav_dirty = False
+        if project.processing_telemetry is not None:
+            for w in _format_schedule_warnings(sched_res):
+                if w not in project.processing_telemetry.warnings:
+                    project.processing_telemetry.warnings.append(w)
 
     if parity_map:
         _assert_sample_parity(parity_map, total_target_samples)
@@ -2301,32 +2493,43 @@ def reset_cues_from_current_regions(
         or abs(new_plan.lead_in_samples - prev_lead_in_samples) > lead_in_tol_samples
     )
 
-    # Deep copy regions so analyze_structure_and_cues never mutates user-renamed region labels
+    # Deep copy regions so analyze_structure_and_cues never mutates user-renamed region labels.
+    # Q2: Preserve all existing count_in blocks untouched; regenerate only regular spoken cues.
+    existing_count_ins = [c.model_copy(deep=True) for c in project.cues if c.cue_kind == "count_in"]
     regions_copy = [r.model_copy(deep=True) for r in project.regions]
-    new_cues = analyze_structure_and_cues(
-        quantized_stems=quantized_stems,
-        regions=regions_copy,
-        bar_start_times_quant=project.bar_start_times_quant,
-        count_in_duration_sec=new_plan.lead_in_samples / float(sr),
-        total_duration_quant=total_target_samples / float(sr),
-        sr=sr,
-        regencia_settings=eff_reg,
-    )
+    detected_spoken = [
+        c
+        for c in analyze_structure_and_cues(
+            quantized_stems=quantized_stems,
+            regions=regions_copy,
+            bar_start_times_quant=project.bar_start_times_quant,
+            count_in_duration_sec=new_plan.lead_in_samples / float(sr),
+            total_duration_quant=total_target_samples / float(sr),
+            sr=sr,
+            regencia_settings=eff_reg,
+        )
+        if c.cue_kind != "count_in"
+    ]
+    if not existing_count_ins and new_plan.total_lead_in_beats >= first_n_beats and project.regions:
+        existing_count_ins = [_make_default_count_in_cue(project.regions[0], new_plan.count_in_start_sec)]
+    merged_cues = existing_count_ins + detected_spoken
 
     if geometry_changed:
         return rerender_guides_only(
             project_id=project_id,
-            cues=new_cues,
+            cues=merged_cues,
             regencia_settings=eff_reg,
             base_dir=base_dir,
         )
 
     project.config.regencia = eff_reg
-    project.cues = recompute_all_cue_times(new_cues, project.regions, new_plan.lead_in_samples / float(sr))
+    lead_in_sec_r = new_plan.lead_in_samples / float(sr)
+    project.cues = recompute_all_cue_times(merged_cues, project.regions, lead_in_sec_r)
+    active_regs_r, active_cues_r = _active_view_for_project(project, lead_in_sec_r)
 
-    regencia_audio = generate_regencia_track(
-        cues=project.cues,
-        regions=project.regions,
+    regencia_audio, sched_res_r = generate_regencia_track_with_result(
+        cues=active_cues_r,
+        regions=active_regs_r,
         total_duration_sec=total_target_samples / float(sr),
         count_in_bars=new_plan.total_lead_in_bars,
         sr=sr,
@@ -2334,6 +2537,10 @@ def reset_cues_from_current_regions(
         total_target_samples=total_target_samples,
         lead_in_plan=new_plan,
     )
+    if project.processing_telemetry is not None:
+        for w in _format_schedule_warnings(sched_res_r):
+            if w not in project.processing_telemetry.warnings:
+                project.processing_telemetry.warnings.append(w)
     regencia_audio = pad_or_trim(regencia_audio, total_target_samples)
     _assert_sample_parity({"regencia": regencia_audio}, total_target_samples)
 

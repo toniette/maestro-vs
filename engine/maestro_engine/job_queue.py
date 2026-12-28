@@ -23,7 +23,7 @@ from .separation_backends import (
 
 logger = logging.getLogger(__name__)
 
-JobKind = Literal["import", "demo", "reseparate"]
+JobKind = Literal["import", "demo", "reseparate", "transpose"]
 JobLane = Literal["heavy", "fast"]
 TERMINAL_STATUSES = ("completed", "failed", "cancelled")
 MAX_TERMINAL_HISTORY = 30
@@ -49,6 +49,8 @@ def infer_sub_stage(stage: str, detail: str) -> str:
         return "quantizing"
     if "separando" in txt or "re-separando" in txt or "estágio" in txt:
         return "separating"
+    if "ajustando tom" in txt or "transpos" in txt or "novo tom" in txt:
+        return "transposing"
     if "regência" in txt or "click" in txt:
         return "rendering_guides"
     return "processing"
@@ -97,6 +99,14 @@ class PlaybackGuardController:
             return None
         # Return first active reason for logging
         return next(iter(self._leases.values()))[1]
+
+    def has_active_show_lease(self) -> bool:
+        now = time.monotonic()
+        with self._lock:
+            expired = [cid for cid, (exp, _) in self._leases.items() if now >= exp]
+            for cid in expired:
+                self._leases.pop(cid, None)
+            return any(reason == "playing" for _, reason in self._leases.values())
 
     def update_lease(self, client_id: str, active: bool, reason: str = "idle") -> bool:
         now = time.monotonic()
@@ -356,11 +366,11 @@ class JobQueueManager:
         project_id: str,
         title: str,
         kind: JobKind,
-        separation_engine: SeparationEngine,
-        runner: Callable[[threading.Event, Callable[[float, str, str], None], Callable[[Optional[subprocess.Popen[str]]], None]], None],
+        separation_engine: SeparationEngine = SeparationEngine.NONE,
+        runner: Callable[[threading.Event, Callable[[float, str, str], None], Callable[[Optional[subprocess.Popen[str]]], None]], None] = lambda *_: None,
         cleanup_cb: Optional[Callable[[], None]] = None,
     ) -> JobProgress:
-        lane: JobLane = "heavy" if is_neural_engine(separation_engine) else "fast"
+        lane: JobLane = "heavy" if (kind == "transpose" or is_neural_engine(separation_engine)) else "fast"
         now = _now_iso()
         with self._lock:
             active_total = len(self._project_active_jobs)

@@ -74,17 +74,30 @@ def _compute_cue_times(
     regions: List[TempoRegion],
     count_in_duration_sec: float,
 ) -> CueEvent:
-    """Populate time_quant and speak_time_quant from event_bar, event_beat, and lead_beats."""
-    t_event = bar_beat_to_quant_time(cue.event_bar, cue.event_beat, regions, count_in_duration_sec)
-    # Find active region BPM at event bar to convert lead_beats to seconds
-    bpm = regions[0].target_bpm
-    for reg in regions:
-        if reg.start_bar <= cue.event_bar < reg.end_bar:
-            bpm = reg.target_bpm
+    """Populate time_quant and speak_time_quant from event_bar, event_beat, and lead_beats (zero-less, unclamped)."""
+    if not regions:
+        return cue
+    t_event = bar_beat_to_quant_time(
+        cue.event_bar,
+        cue.event_beat,
+        regions,
+        count_in_duration_sec,
+        clamp_zero=False,
+    )
+    # Find active region BPM at event bar (extrapolating regions[0] for negative bars, regions[-1] after end)
+    reg = regions[0] if cue.event_bar < regions[0].start_bar else regions[-1]
+    for r in regions:
+        if r.start_bar <= cue.event_bar < r.end_bar:
+            reg = r
             break
-    lead_sec = cue.lead_beats * (60.0 / max(30.0, bpm))
-    cue.time_quant = round(t_event, 4)
-    cue.speak_time_quant = round(max(0.0, t_event - lead_sec), 4)
+    bpm = reg.target_bpm
+    if getattr(cue, "cue_kind", "spoken") == "count_in":
+        cue.time_quant = round(t_event, 4)
+        cue.speak_time_quant = round(t_event, 4)
+    else:
+        lead_sec = cue.lead_beats * (60.0 / max(30.0, bpm))
+        cue.time_quant = round(t_event, 4)
+        cue.speak_time_quant = round(t_event - lead_sec, 4)
     return cue
 
 

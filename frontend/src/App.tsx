@@ -2,7 +2,9 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { Download, Layers, Mic, PanelLeft, PanelRight, RefreshCw, VolumeX } from "lucide-react";
 import {
   createDemoProject,
+  deleteProject,
   exportMultitrack,
+  exportShowBackup,
   fetchActiveJobs,
   fetchHealth,
   fetchProject,
@@ -10,24 +12,34 @@ import {
   fetchVoiceClipManifest,
   importMultitrackFiles,
   importMultitrackLocal,
+  importShowBackupFile,
   initApiBase,
   previewVoiceCue,
   reseparateProject,
   sendPlaybackGuard,
   setRegenciaSource,
   trackWavUrl,
+  transposeProject,
   updateClick,
+  updateProjectKey,
   updateRegions,
   updateTrim,
   uploadSongProject,
   voiceClipUrl,
   type VoiceClipMeta,
 } from "./api";
-import { MultitrackAudioEngine } from "./audio/MultitrackAudioEngine";
+import { MultitrackAudioEngine, type AudioOutputDevice } from "./audio/MultitrackAudioEngine";
+import { MidiController, type MidiActionId, type MidiMapping } from "./audio/midiController";
 import {
-  buildRegenciaSchedule,
+  advanceClickBeats,
+  bpmToCountInRate,
+  extractRequiredCountInTokens,
+  getCountInSpanBeats,
+} from "./audio/countInPatterns";
+import {
+  buildRegenciaScheduleWithResult,
   composeRegenciaPeaks,
-  COUNT_WORDS_PT,
+  normalizePhraseKey,
 } from "./audio/regenciaScheduler";
 import {
   beatsBeforeBar1ToBarBeat,
@@ -39,12 +51,15 @@ import { resolveCommittedStartSample } from "./utils/trimHandleMath";
 import { buildFallbackAnchors, origSampleToQuantSec } from "./utils/trimCoords";
 import { BootScreen, EmptyWaitingWorkspace } from "./components/BootScreen";
 import { CueInspector, type CueEditMeta } from "./components/CueInspector";
+import { StageHud } from "./components/StageHud";
+import { computeShowTrimDb } from "./utils/loudness";
 import { ExportInspector } from "./components/ExportInspector";
 import { ImportModal } from "./components/ImportModal";
 import { JobsPopover } from "./components/JobsPopover";
 import { RegionInspector } from "./components/RegionInspector";
 import { ShowSetlistPanel } from "./components/ShowSetlistPanel";
 import { ShortcutsModal } from "./components/ShortcutsModal";
+import { StageSettingsModal } from "./components/StageSettingsModal";
 import { TimelineWorkspace } from "./components/TimelineWorkspace";
 import { TopTransportBar } from "./components/TopTransportBar";
 import { useBackgroundJobs } from "./hooks/useBackgroundJobs";
@@ -168,8 +183,57 @@ export const App: React.FC = () => {
   const [resepEngine, setResepEngine] = useState<SeparationEngine>("bs_roformer_cascade");
   const [isStartingResep, setIsStartingResep] = useState(false);
   const [showResetCuesConfirmModal, setShowResetCuesConfirmModal] = useState(false);
+  const [showDeleteProjectModal, setShowDeleteProjectModal] = useState(false);
+  const [isDeletingProject, setIsDeletingProject] = useState(false);
+  const [stageLocked, setStageLocked] = useState(false);
+  const [panicActive, setPanicActive] = useState(false);
+  const [showHudOpen, setShowHudOpen] = useState(true);
+  const [queuedRegionId, setQueuedRegionId] = useState<string | null>(null);
+  const [loopExiting, setLoopExiting] = useState(false);
+  const [stageSettingsOpen, setStageSettingsOpen] = useState(false);
+  const [audioOutputs, setAudioOutputs] = useState<AudioOutputDevice[]>([
+    { deviceId: "", label: "Saída padrão do sistema" },
+  ]);
+  const [selectedOutputId, setSelectedOutputId] = useState("");
+  const [guideVolume, setGuideVolume] = useState(0.501);
+  const [audioFallbackNotice, setAudioFallbackNotice] = useState<string | null>(null);
+  const [midiMappings, setMidiMappings] = useState<MidiMapping[]>([]);
+  const [midiDevices, setMidiDevices] = useState<Array<{ id: string; name: string }>>([]);
+  const [midiLearningAction, setMidiLearningAction] = useState<MidiActionId | null>(null);
+  const midiControllerRef = useRef<MidiController | null>(null);
+  const backupFileInputRef = useRef<HTMLInputElement | null>(null);
+  const [isExportingBackup, setIsExportingBackup] = useState(false);
+  const [isImportingBackup, setIsImportingBackup] = useState(false);
+  const [transposeUnavailableReason, setTransposeUnavailableReason] = useState<string | null>(null);
+  const [pendingTransposeSwap, setPendingTransposeSwap] = useState<{
+    projectId: string;
+    semitones: number;
+    transposeDrums: boolean;
+  } | null>(null);
+  const [autoAdvanceCountdown, setAutoAdvanceCountdown] = useState<{
+    secondsLeft: number;
+    nextIndex: number;
+    nextItem: ShowSongItem;
+    nextTitle: string;
+    crossedDividerLabel: string | null;
+    preparing: boolean;
+  } | null>(null);
+  const autoAdvanceTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const autoAdvanceMicroTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const cancelAutoAdvance = useCallback(() => {
+    if (autoAdvanceTimerRef.current !== null) {
+      clearInterval(autoAdvanceTimerRef.current);
+      autoAdvanceTimerRef.current = null;
+    }
+    if (autoAdvanceMicroTimerRef.current !== null) {
+      clearTimeout(autoAdvanceMicroTimerRef.current);
+      autoAdvanceMicroTimerRef.current = null;
+    }
+    setAutoAdvanceCountdown(null);
+  }, []);
   const [showShortcutsModal, setShowShortcutsModal] = useState(false);
   const resetCancelBtnRef = useRef<HTMLButtonElement | null>(null);
+  const deleteCancelBtnRef = useRef<HTMLButtonElement | null>(null);
 
   // Persisted UI layout & global per-track gain trim (-6 dB default, applied per track, not master)
   const [globalTrackTrimDb, setGlobalTrackTrimDb] = useState<number>(() => {
@@ -359,20 +423,56 @@ export const App: React.FC = () => {
             setPendingUpdatedProjectId(finished.project_id);
           }
         }
+        if (finished.kind === "transpose") {
+          bumpProjectVersion(finished.project_id);
+        }
         void fetchProjects()
-          .then((all) => {
+          .then(async (all) => {
             all.forEach((p) => {
               if (!projectCacheRef.current.has(p.project_id) || p.project_id === finished.project_id) {
                 projectCacheRef.current.set(p.project_id, p);
               }
             });
             setProjects(all);
+            if (finished.kind === "transpose") {
+              const updated = all.find((p) => p.project_id === finished.project_id);
+              if (updated && activeProjectRef.current?.project_id === updated.project_id) {
+                setActiveProject(updated);
+                const st = updated.transpose_semitones ?? 0;
+                const td = Boolean(updated.transpose_drums);
+                const engine = engineRef.current;
+                if (engine && !engine.getPlaying()) {
+                  try {
+                    const musicalTracks = updated.tracks.filter(
+                      (t) => t.id !== "click" && t.id !== "regencia" && t.id !== "regencia_original"
+                    );
+                    const batch = new Map<string, AudioBuffer>();
+                    for (const tr of musicalTracks) {
+                      const res = await fetch(
+                        trackWavUrl(updated.project_id, tr.id, getVersionKey(updated.project_id), st, td)
+                      );
+                      if (res.ok) {
+                        const buf = await engine.decodeAudioBytes(await res.arrayBuffer());
+                        batch.set(tr.id, buf);
+                      }
+                    }
+                    engine.swapMusicalStemsBatch(batch, getVersionKey(updated.project_id), st);
+                    showToast(`Novo tom aplicado (${st === 0 ? "Original" : st > 0 ? `+${st} st` : `${st} st`}).`);
+                  } catch {
+                    showToast("Novo tom salvo. Recarregue a música para ouvir.", true);
+                  }
+                } else {
+                  setPendingTransposeSwap({ projectId: updated.project_id, semitones: st, transposeDrums: td });
+                  showToast("Novo tom pronto — será aplicado ao parar a reprodução.");
+                }
+              }
+            }
           })
           .catch(() => {
             // ignore silent refresh failure
           });
 
-        if (appModeRef.current !== "show") {
+        if (appModeRef.current !== "show" && finished.kind !== "transpose") {
           const label = finished.title || "Música";
           showToast(
             finished.kind === "reseparate"
@@ -385,7 +485,7 @@ export const App: React.FC = () => {
         showToast(`Não foi possível concluir "${label}". Veja os detalhes no menu superior.`, true);
       }
     },
-    [bumpProjectVersion, showToast]
+    [bumpProjectVersion, getVersionKey, showToast]
   );
 
   const backgroundJobs = useBackgroundJobs(handleJobTerminal, showToast);
@@ -508,6 +608,7 @@ export const App: React.FC = () => {
     isSavingClick ||
     isSavingTrim ||
     isSavingGuardAll ||
+    isDeletingProject ||
     isExporting ||
     isLoadingAudio;
   const isActiveProjectLocked = Boolean(
@@ -522,6 +623,12 @@ export const App: React.FC = () => {
       window.setTimeout(() => resetCancelBtnRef.current?.focus(), 0);
     }
   }, [showResetCuesConfirmModal]);
+
+  useEffect(() => {
+    if (showDeleteProjectModal) {
+      window.setTimeout(() => deleteCancelBtnRef.current?.focus(), 0);
+    }
+  }, [showDeleteProjectModal]);
 
   const openProjectIntoStudio = useCallback(
     async (
@@ -696,7 +803,51 @@ export const App: React.FC = () => {
 
     const next = sm.findNextPlayable(sm.activeItemIndex);
     if (next.item && next.index >= 0) {
-      void cueShowSongAtStart(next.item, next.index, next.crossedDividerLabel);
+      const nextProj = projectsRef.current.find((p) => p.project_id === next.item!.project_id);
+      const nextTitle = nextProj?.title ?? next.item.cached_title;
+      if (show.auto_advance && !next.crossedBreak) {
+        cancelAutoAdvance();
+        const countdownSec = Math.max(0, Math.min(30, show.auto_advance_countdown_sec ?? 4));
+        if (countdownSec === 0) {
+          setAutoAdvanceCountdown({
+            secondsLeft: 0,
+            nextIndex: next.index,
+            nextItem: next.item,
+            nextTitle,
+            crossedDividerLabel: next.crossedDividerLabel,
+            preparing: true,
+          });
+          autoAdvanceMicroTimerRef.current = setTimeout(() => {
+            autoAdvanceMicroTimerRef.current = null;
+            void cueShowSongAtStart(next.item!, next.index, next.crossedDividerLabel).then(() => {
+              setAutoAdvanceCountdown(null);
+              void engineRef.current?.play(0);
+            });
+          }, 250);
+        } else {
+          setAutoAdvanceCountdown({
+            secondsLeft: countdownSec,
+            nextIndex: next.index,
+            nextItem: next.item,
+            nextTitle,
+            crossedDividerLabel: next.crossedDividerLabel,
+            preparing: false,
+          });
+          void cueShowSongAtStart(next.item, next.index, next.crossedDividerLabel);
+          let left = countdownSec;
+          autoAdvanceTimerRef.current = setInterval(() => {
+            left -= 1;
+            if (left <= 0) {
+              cancelAutoAdvance();
+              void engineRef.current?.play(0);
+            } else {
+              setAutoAdvanceCountdown((prev) => (prev ? { ...prev, secondsLeft: left } : null));
+            }
+          }, 1000);
+        }
+      } else {
+        void cueShowSongAtStart(next.item, next.index, next.crossedDividerLabel);
+      }
     } else {
       sm.setQueuedNextItemId(null);
       sm.setCrossedDividerBanner(next.crossedDividerLabel);
@@ -719,8 +870,17 @@ export const App: React.FC = () => {
       }
     );
     engineRef.current = audioEngine;
+    audioEngine.setPanicStateListener(setPanicActive);
     setAudioEngine(audioEngine);
+    const offFlush = window.maestroDesktop?.onFlushState?.(() => {
+      void showModeRef.current.flushSave().finally(() => {
+        window.maestroDesktop?.notifyFlushStateDone?.();
+      });
+    });
     return () => {
+      offFlush?.();
+      cancelAutoAdvance();
+      audioEngine.setPanicStateListener(undefined);
       setAudioEngine(null);
       audioEngine.dispose();
     };
@@ -924,6 +1084,64 @@ export const App: React.FC = () => {
     },
     [activeProject, appMode, hasDirtyDrafts, openProjectIntoStudio, showToast]
   );
+
+  const handleConfirmDeleteProject = useCallback(async () => {
+    const target = activeProjectRef.current;
+    if (!target || isDeletingProject) return;
+    if (backgroundJobsRef.current.isProjectBusy(target.project_id)) {
+      showToast("Aguarde o processamento desta música terminar para excluí-la.", true);
+      setShowDeleteProjectModal(false);
+      return;
+    }
+
+    setIsDeletingProject(true);
+    try {
+      engineRef.current?.stop();
+      regenciaAutoSaveRef.current.cancelPending(target.project_id);
+      await deleteProject(target.project_id);
+
+      engineRef.current?.clearProject(target.project_id);
+      studioHistoryRef.current.clearScope(target.project_id);
+      projectCacheRef.current.delete(target.project_id);
+      delete studioMixByProjectRef.current[target.project_id];
+      setPendingUpdatedProjectId((cur) => (cur === target.project_id ? null : cur));
+
+      const remaining = projectsRef.current.filter((p) => p.project_id !== target.project_id);
+      setProjects(remaining);
+      setShowDeleteProjectModal(false);
+
+      if (remaining.length > 0) {
+        let nextProj = remaining[0];
+        try {
+          nextProj = await fetchProject(remaining[0].project_id);
+        } catch {
+          // fallback to cached project metadata in list
+        }
+        await openProjectIntoStudio(nextProj, Date.now());
+      } else {
+        setActiveProject(null);
+        setDraftRegions([]);
+        setRegionsDirty(false);
+        setDraftCues([]);
+        setDraftRegencia(null);
+        setDraftClick(null);
+        setClickDirty(false);
+        setDraftTrim(DEFAULT_TRIM_OFF);
+        setTrimDirty(false);
+        setSelectedRegionId(null);
+        setSelectedCueId(null);
+        setLastExport(null);
+        setMixStates({});
+        mixStatesRef.current = {};
+      }
+
+      showToast(`Música "${target.title}" excluída.`);
+    } catch (err) {
+      showToast(getFriendlyErrorMessage(err), true);
+    } finally {
+      setIsDeletingProject(false);
+    }
+  }, [isDeletingProject, openProjectIntoStudio, showToast]);
 
   const launchReseparationNow = useCallback(
     async (projectId: string, engine: SeparationEngine) => {
@@ -1218,27 +1436,274 @@ export const App: React.FC = () => {
     );
   }, [activeProject, currentTime, isPlaying, selectedRegionId, appMode]);
 
-  const upcomingCue = useMemo(() => {
-    if (!activeProject) return null;
-    const enabled = draftCues.filter((c) => c.enabled);
-    const hit = enabled.find(
-      (c) => currentTime >= c.speak_time_quant - 0.15 && currentTime <= c.time_quant + 0.8
-    );
-    if (hit) return hit;
-    return enabled.find((c) => c.speak_time_quant > currentTime && c.speak_time_quant - currentTime < 3.5) ?? null;
-  }, [activeProject, draftCues, currentTime]);
+  const refreshAudioOutputs = useCallback(async () => {
+    const engine = engineRef.current;
+    if (!engine) return;
+    const list = await engine.enumerateAudioOutputs();
+    setAudioOutputs(list);
+    setSelectedOutputId(engine.getOutputDeviceId());
+  }, []);
 
-  // Sync loop region to Web Audio Engine (always off in Show Mode)
+  const handleOpenStageSettings = useCallback(() => {
+    setStageSettingsOpen(true);
+    setGuideVolume(engineRef.current?.getGuideVolume() ?? 0.501);
+    void refreshAudioOutputs();
+  }, [refreshAudioOutputs]);
+
+  const handleChangeMusicalKey = useCallback(
+    async (key: string | null) => {
+      const proj = activeProjectRef.current;
+      if (!proj) return;
+      try {
+        const updated = await updateProjectKey(proj.project_id, key);
+        projectCacheRef.current.set(updated.project_id, updated);
+        setActiveProject(updated);
+        setProjects((prev) => prev.map((p) => (p.project_id === updated.project_id ? updated : p)));
+      } catch (err) {
+        showToast(getFriendlyErrorMessage(err), true);
+      }
+    },
+    [showToast]
+  );
+
+  const handleChangeTranspose = useCallback(
+    async (semitones: number, transposeDrums: boolean) => {
+      const proj = activeProjectRef.current;
+      if (!proj) return;
+      setTransposeUnavailableReason(null);
+      try {
+        const res = await transposeProject(proj.project_id, semitones, transposeDrums);
+        if (res.status === 200 && res.project) {
+          const updated = res.project;
+          bumpProjectVersion(updated.project_id);
+          projectCacheRef.current.set(updated.project_id, updated);
+          setActiveProject(updated);
+          setProjects((prev) => prev.map((p) => (p.project_id === updated.project_id ? updated : p)));
+          const engine = engineRef.current;
+          if (engine && !engine.getPlaying()) {
+            const musicalTracks = updated.tracks.filter(
+              (t) => t.id !== "click" && t.id !== "regencia" && t.id !== "regencia_original"
+            );
+            const batch = new Map<string, AudioBuffer>();
+            for (const tr of musicalTracks) {
+              const r = await fetch(
+                trackWavUrl(updated.project_id, tr.id, getVersionKey(updated.project_id), semitones, transposeDrums)
+              );
+              if (r.ok) {
+                batch.set(tr.id, await engine.decodeAudioBytes(await r.arrayBuffer()));
+              }
+            }
+            engine.swapMusicalStemsBatch(batch, getVersionKey(updated.project_id), semitones);
+          }
+          showToast(
+            semitones === 0
+              ? "Tom restaurado para o original."
+              : `Tom ajustado para ${semitones > 0 ? `+${semitones}` : semitones} st.`
+          );
+        } else if (res.status === 202 && res.job) {
+          backgroundJobsRef.current.registerEnqueuedJob(res.job);
+          showToast("Preparando novo tom...");
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : getFriendlyErrorMessage(err);
+        if (msg.toLowerCase().includes("indisponível")) {
+          setTransposeUnavailableReason(msg);
+        }
+        showToast(msg, true);
+      }
+    },
+    [bumpProjectVersion, getVersionKey, showToast]
+  );
+
+  const handleExportShowBackup = useCallback(
+    async (mode: "metadata" | "full") => {
+      const show = showModeRef.current.activeShow;
+      if (!show) return;
+      setIsExportingBackup(true);
+      try {
+        let outputPath: string | null = null;
+        if (window.maestroDesktop?.saveBackupZip) {
+          const safe = show.name.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 40) || "show";
+          outputPath = await window.maestroDesktop.saveBackupZip(`${safe}.maestroshow.zip`);
+          if (!outputPath) {
+            setIsExportingBackup(false);
+            return;
+          }
+        }
+        const res = await exportShowBackup(show.show_id, {
+          mode,
+          include_raw_stems: false,
+          output_path: outputPath,
+        });
+        if (res.download_url) {
+          const a = document.createElement("a");
+          a.href = res.download_url;
+          a.download = res.filename;
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+        }
+        showToast(
+          mode === "metadata"
+            ? "Pacote do show (somente ajustes) exportado!"
+            : "Pacote completo do show exportado!"
+        );
+      } catch (err) {
+        showToast(getFriendlyErrorMessage(err), true);
+      } finally {
+        setIsExportingBackup(false);
+      }
+    },
+    [showToast]
+  );
+
+  const handleImportShowBackup = useCallback(
+    async (file: File) => {
+      setIsImportingBackup(true);
+      try {
+        const res = await importShowBackupFile(file, "create_new");
+        const all = await fetchProjects();
+        setProjects(all);
+        await showModeRef.current.loadShows();
+        showModeRef.current.selectShow(res.show.show_id);
+        showToast(`Show "${res.show.name}" importado com sucesso!`);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : getFriendlyErrorMessage(err), true);
+      } finally {
+        setIsImportingBackup(false);
+      }
+    },
+    [showToast]
+  );
+
+  // Sync deferred transposition swap as soon as playback stops
+  useEffect(() => {
+    if (isPlaying || !pendingTransposeSwap) return;
+    const { projectId, semitones, transposeDrums } = pendingTransposeSwap;
+    setPendingTransposeSwap(null);
+    const engine = engineRef.current;
+    const proj = activeProjectRef.current;
+    if (!engine || !proj || proj.project_id !== projectId) return;
+    void (async () => {
+      try {
+        const musicalTracks = proj.tracks.filter(
+          (t) => t.id !== "click" && t.id !== "regencia" && t.id !== "regencia_original"
+        );
+        const batch = new Map<string, AudioBuffer>();
+        for (const tr of musicalTracks) {
+          const r = await fetch(
+            trackWavUrl(projectId, tr.id, getVersionKey(projectId), semitones, transposeDrums)
+          );
+          if (r.ok) {
+            batch.set(tr.id, await engine.decodeAudioBytes(await r.arrayBuffer()));
+          }
+        }
+        engine.swapMusicalStemsBatch(batch, getVersionKey(projectId), semitones);
+        showToast("Novo tom aplicado!");
+      } catch {
+        // ignore
+      }
+    })();
+  }, [isPlaying, pendingTransposeSwap, getVersionKey, showToast]);
+
+  const handlePrevShowSongRef = useRef<() => void>(() => {});
+  const handleNextShowSongRef = useRef<() => void>(() => {});
+  useEffect(() => {
+    handlePrevShowSongRef.current = handlePrevShowSong;
+    handleNextShowSongRef.current = handleNextShowSong;
+  }, [handlePrevShowSong, handleNextShowSong]);
+
+  // Attach Wave 4 output-device fallback & Wave 3 queued-jump listener + Web MIDI
+  useEffect(() => {
+    const engine = engineRef.current;
+    if (engine) {
+      engine.setOutputDeviceFallbackListener((msg) => {
+        setSelectedOutputId("");
+        setAudioFallbackNotice(msg);
+        showToast(msg, true);
+      });
+      engine.setQueuedJumpListener((targetSec) => {
+        if (targetSec === null) {
+          setQueuedRegionId(null);
+          return;
+        }
+        const reg = activeProjectRef.current?.regions.find(
+          (r) => Math.abs(r.start_time_quant - targetSec) < 0.05
+        );
+        setQueuedRegionId(reg?.id ?? null);
+      });
+    }
+    const midi = new MidiController({
+      onAction: (action, edge) => {
+        const eng = engineRef.current;
+        if (!eng) return;
+        if (action === "play_pause" && edge === "rising") {
+          if (eng.getPlaying()) eng.pause();
+          else void eng.play();
+        } else if (action === "panic_fade" && edge === "rising") {
+          eng.triggerPanicFade(2.5, showModeRef.current.activeShow?.keep_guides_on_panic !== false);
+        } else if (action === "next_song" && edge === "rising") {
+          handleNextShowSongRef.current();
+        } else if (action === "prev_song" && edge === "rising") {
+          handlePrevShowSongRef.current();
+        } else if (action === "toggle_section_loop") {
+          if (edge === "falling") {
+            eng.exitSectionLoopAtBoundary(activeProjectRef.current?.bar_start_times_quant);
+            setLoopExiting(true);
+          } else {
+            setLoopRegion((v) => !v);
+          }
+        } else if (action === "jump_next_section" && edge === "rising") {
+          const proj = activeProjectRef.current;
+          if (!proj || proj.regions.length === 0) return;
+          const nowT = eng.getCurrentTime();
+          const nxt = proj.regions.find((r) => r.start_time_quant > nowT + 0.15) ?? proj.regions[0];
+          eng.queueSectionJump(nxt.start_time_quant, "bar", proj.bar_start_times_quant);
+        } else if (action === "jump_prev_section" && edge === "rising") {
+          const proj = activeProjectRef.current;
+          if (!proj || proj.regions.length === 0) return;
+          const nowT = eng.getCurrentTime();
+          const prevs = proj.regions.filter((r) => r.start_time_quant < nowT - 0.5);
+          const target = prevs.length > 0 ? prevs[prevs.length - 1] : proj.regions[0];
+          eng.queueSectionJump(target.start_time_quant, "bar", proj.bar_start_times_quant);
+        }
+      },
+      onLearnCaptured: (_mapping, replaced) => {
+        setMidiLearningAction(null);
+        setMidiMappings(midi.getMappings());
+        showToast(replaced ? "Botão reatribuído (substituiu o anterior)." : "Botão configurado!");
+      },
+      onDevicesChanged: (devs) => setMidiDevices(devs),
+    });
+    midiControllerRef.current = midi;
+    setMidiMappings(midi.getMappings());
+    void midi.init();
+    return () => {
+      midi.dispose();
+      midiControllerRef.current = null;
+      engineRef.current?.setOutputDeviceFallbackListener(undefined);
+      engineRef.current?.setQueuedJumpListener(undefined);
+    };
+  }, [showToast]);
+
+  // Keep loop region to Web Audio Engine
   useEffect(() => {
     if (!engineRef.current || !activeProject) return;
     const targetReg =
       activeProject.regions.find((r) => r.id === selectedRegionId) ?? activeProject.regions[0];
-    if (appMode === "studio" && loopRegion && targetReg) {
-      engineRef.current.setLoop(true, targetReg.start_time_quant, targetReg.end_time_quant);
+    if (loopRegion && targetReg) {
+      setLoopExiting(false);
+      engineRef.current.setSectionLoop(
+        true,
+        targetReg.start_time_quant,
+        targetReg.end_time_quant,
+        activeProject.bar_start_times_quant
+      );
     } else {
-      engineRef.current.setLoop(false, 0, 0);
+      setLoopExiting(false);
+      engineRef.current.setSectionLoop(false, 0, 0);
     }
-  }, [appMode, loopRegion, selectedRegionId, activeProject]);
+  }, [loopRegion, selectedRegionId, activeProject]);
 
   const applyRestoredStudioState = useCallback(
     (state: StudioHistoryState, actionVerb: "Desfeito" | "Refeito", label: string) => {
@@ -1446,6 +1911,11 @@ export const App: React.FC = () => {
           setShowResetCuesConfirmModal(false);
           return;
         }
+        if (showDeleteProjectModal && !isDeletingProject) {
+          e.preventDefault();
+          setShowDeleteProjectModal(false);
+          return;
+        }
         if (showReseparateModal) {
           e.preventDefault();
           setShowReseparateModal(false);
@@ -1463,8 +1933,16 @@ export const App: React.FC = () => {
         }
       }
 
-      // Ctrl/Cmd + O opens Import modal (unless blocked by guard/reset modals)
+      // Conflict-free Panic Fade-Out (Shift + Esc) works everywhere regardless of stage lock
+      if (e.shiftKey && !e.altKey && !mod && e.key === "Escape") {
+        e.preventDefault();
+        engineRef.current?.triggerPanicFade(2.5, showModeRef.current.activeShow?.keep_guides_on_panic !== false);
+        return;
+      }
+
+      // Ctrl/Cmd + O opens Import modal (unless blocked by stage lock / live Show / guard modals)
       if (mod && !e.altKey && !e.shiftKey && key === "o") {
+        if (stageLocked || (appMode === "show" && engineRef.current?.getPlaying())) return;
         e.preventDefault();
         setShowImportModal(true);
         return;
@@ -1476,16 +1954,17 @@ export const App: React.FC = () => {
         showShortcutsModal ||
         pendingGuardAction ||
         showReseparateModal ||
-        showResetCuesConfirmModal
+        showResetCuesConfirmModal ||
+        showDeleteProjectModal
       ) {
         return;
       }
 
       const ctx = shortcutCtxRef.current;
 
-      // Undo / Redo
+      // Undo / Redo (guarded while stage locked or playing in Show Mode)
       if (mod && !e.altKey && (key === "z" || (key === "y" && e.ctrlKey && !e.metaKey && !e.shiftKey))) {
-        if (isTextEditable) return;
+        if (isTextEditable || stageLocked || (appMode === "show" && engineRef.current?.getPlaying())) return;
         e.preventDefault();
         if (key === "y" || e.shiftKey) ctx?.redo();
         else ctx?.undo();
@@ -1502,7 +1981,8 @@ export const App: React.FC = () => {
       if (mod || e.altKey) return;
 
       if (e.code === "Space") {
-        if (isTextEditable || isFormSelect || tag === "BUTTON") return;
+        if (isTextEditable || isFormSelect) return;
+        if (tag === "BUTTON" && !(appMode === "show" || stageLocked)) return;
         e.preventDefault();
         const now = performance.now();
         if (now - lastSpaceAtRef.current < 150) return;
@@ -1515,6 +1995,7 @@ export const App: React.FC = () => {
       if (isTextEditable || isFormSelect) return;
 
       if (e.key === "Home" || (e.key === "Enter" && tag !== "BUTTON")) {
+        if (stageLocked || (appMode === "show" && engineRef.current?.getPlaying())) return;
         e.preventDefault();
         engineRef.current?.stop();
         return;
@@ -1541,22 +2022,25 @@ export const App: React.FC = () => {
         }
       }
 
-      // Single-letter & symbol shortcuts
+      // Single-letter & symbol shortcuts (stage-locked & live-Show guarded)
+      const stageMutateBlocked = stageLocked || (appMode === "show" && Boolean(engineRef.current?.getPlaying()));
       if (key === "c") {
-        ctx?.toggleMute("click");
+        if (!stageMutateBlocked) ctx?.toggleMute("click");
       } else if (key === "r") {
-        ctx?.toggleMute("regencia");
+        if (!stageMutateBlocked) ctx?.toggleMute("regencia");
       } else if (key === "v") {
-        ctx?.toggleMute("vocals");
+        if (!stageMutateBlocked) ctx?.toggleMute("vocals");
       } else if (key === "p") {
-        if (e.shiftKey) ctx?.panCenter();
-        else ctx?.stageSplit();
+        if (!stageMutateBlocked) {
+          if (e.shiftKey) ctx?.panCenter();
+          else ctx?.stageSplit();
+        }
       } else if (key === "m") {
-        if (!engineRef.current?.getPlaying()) ctx?.toggleMode();
+        if (!engineRef.current?.getPlaying() && !stageLocked) ctx?.toggleMode();
+      } else if (key === "l") {
+        setLoopRegion((v) => !v);
       } else if (appMode === "studio") {
-        if (key === "l") {
-          setLoopRegion((v) => !v);
-        } else if (key === "n") {
+        if (key === "n") {
           ctx?.addFreeCue();
         } else if (e.key === "Delete") {
           ctx?.removeSelectedCue();
@@ -1586,6 +2070,8 @@ export const App: React.FC = () => {
     isSavingGuardAll,
     showReseparateModal,
     showResetCuesConfirmModal,
+    showDeleteProjectModal,
+    isDeletingProject,
   ]);
 
   const overrideTrackIds = useMemo(() => {
@@ -1803,27 +2289,50 @@ export const App: React.FC = () => {
       if (!activeProject || isActiveProjectLocked || regionsTimingDirtyRef.current || !draftRegenciaRef.current) return;
       const beforeCues = draftCuesRef.current;
       const regSettings = draftRegenciaRef.current;
+      const origCue = beforeCues.find((c) => c.id === cueId);
+      const isCountIn = origCue?.cue_kind === "count_in";
+      const leadBeats = isCountIn ? 0 : origCue?.lead_beats ?? 2;
       const trimmedBars = Math.max(0, activeProject.trimmed_leading_bars ?? 0);
-      let unshiftedPatch = patch;
-      if (trimmedBars > 0) {
+      let storedPatch = patch;
+      if (patch.event_bar < 0) {
+        // Negative-bar cues are invariant to trimmed_leading_bars (anchored backward from active Bar 1)
+        const activeView = projectActiveViewForTrim(
+          draftRegionsRef.current,
+          [],
+          trimmedBars,
+          activeProject.count_in_duration_sec,
+          activeProject.total_duration_sec
+        );
+        const times = computeCueTimes(
+          patch.event_bar,
+          patch.event_beat,
+          leadBeats,
+          activeView.regions
+        );
+        storedPatch = {
+          event_bar: patch.event_bar,
+          event_beat: patch.event_beat,
+          time_quant: times.time_quant,
+          speak_time_quant: times.speak_time_quant,
+        };
+      } else if (trimmedBars > 0) {
         const origBar = patch.event_bar + trimmedBars;
-        const origCue = beforeCues.find((c) => c.id === cueId);
         const times = computeCueTimes(
           origBar,
           patch.event_beat,
-          origCue?.lead_beats ?? 2,
+          leadBeats,
           draftRegionsRef.current
         );
-        unshiftedPatch = {
+        storedPatch = {
           event_bar: origBar,
           event_beat: patch.event_beat,
           time_quant: times.time_quant,
           speak_time_quant: times.speak_time_quant,
         };
       }
-      const nextCues = beforeCues.map((c) => (c.id === cueId ? { ...c, ...unshiftedPatch } : c));
+      const nextCues = beforeCues.map((c) => (c.id === cueId ? { ...c, ...storedPatch } : c));
       studioHistoryRef.current.pushRegencia(
-        "Mover aviso",
+        isCountIn ? "Mover contagem" : "Mover aviso",
         { cues: beforeCues, regencia: regSettings },
         { cues: nextCues, regencia: regSettings }
       );
@@ -2403,18 +2912,24 @@ export const App: React.FC = () => {
     if (draftRegencia.announce_track_name && (draftRegencia.track_name_text || "").trim()) {
       addNeed(draftRegencia.track_name_text || "", rate);
     }
-    const leadInBars = activeProject.lead_in_bars ?? activeProject.count_in_bars;
-    if (draftRegencia.include_count_in && leadInBars >= 1 && activeProject.regions.length > 0) {
-      const nBeats = activeProject.regions[0].time_signature_num;
-      for (const word of COUNT_WORDS_PT.slice(0, nBeats)) {
-        addNeed(word, "+18%");
-      }
+    const activeViewForPreload = projectActiveViewForTrim(
+      activeProject.regions,
+      draftCues,
+      activeProject.trimmed_leading_bars ?? 0,
+      activeProject.count_in_duration_sec,
+      activeProject.total_duration_sec
+    );
+    for (const tok of extractRequiredCountInTokens(activeViewForPreload.cues, activeViewForPreload.regions)) {
+      addNeed(tok.text, tok.rate);
     }
     for (const c of draftCues) {
-      if (c.enabled && c.text.trim()) {
+      if (c.enabled && c.cue_kind !== "count_in" && c.text.trim()) {
         addNeed(c.text, rate);
       }
     }
+
+    const activePhraseKeys = needed.map((n) => normalizePhraseKey(n.rate, n.text));
+    engine.pinRegenciaClipKeys(activePhraseKeys);
 
     const missing = needed.filter((item) => {
       const fullKey = `${voice}|${sr}|${item.rate}|${item.text.toLowerCase()}`;
@@ -2438,7 +2953,14 @@ export const App: React.FC = () => {
           if (!engine.hasRegenciaClipBuffer(meta.phrase_key)) {
             const res = await fetch(voiceClipUrl(meta.key));
             if (!res.ok || cancelled) {
-              if (!cancelled) setRegenciaSparseReady(false);
+              if (!cancelled) {
+                console.warn(
+                  "[regencia] sparse playback fallback: clip fetch failed",
+                  meta.phrase_key,
+                  res.status
+                );
+                setRegenciaSparseReady(false);
+              }
               return;
             }
             const wavBytes = await res.arrayBuffer();
@@ -2452,9 +2974,13 @@ export const App: React.FC = () => {
           setClipMetaVersion((v) => v + 1);
           setRegenciaSparseReady(true);
         }
-      } catch {
+      } catch (err) {
         if (!cancelled) {
-          // Graceful fallback to monolithic hotSwapTrack (e.g. older backend still running)
+          console.warn(
+            "[regencia] sparse playback fallback: manifest fetch failed",
+            missing.map((m) => `${m.rate}|${m.text}`),
+            err
+          );
           setRegenciaSparseReady(false);
         }
       }
@@ -2471,9 +2997,9 @@ export const App: React.FC = () => {
     activeProject?.lead_in_beats,
     activeProject?.count_in_duration_sec,
     activeProject?.count_in_bars,
+    activeProject?.trimmed_leading_bars,
     draftRegencia?.voice,
     draftRegencia?.speech_rate,
-    draftRegencia?.include_count_in,
     draftRegencia?.announce_track_name,
     draftRegencia?.track_name_text,
     draftCues,
@@ -2494,9 +3020,9 @@ export const App: React.FC = () => {
     return { durations, miniPeaks };
   }, [activeProject, draftRegencia, clipMetaVersion]);
 
-  const buildScheduleForCues = useCallback(
+  const buildScheduleResultForCues = useCallback(
     (cuesList: CueEvent[]) => {
-      if (!activeProject || !draftRegencia) return [];
+      if (!activeProject || !draftRegencia) return null;
       const leadInBars = activeProject.lead_in_bars ?? activeProject.count_in_bars;
       const announceBars = activeProject.announcement_bars ?? 0;
       const countInCfg = activeProject.config.click.count_in_bars;
@@ -2518,7 +3044,7 @@ export const App: React.FC = () => {
         activeProject.count_in_duration_sec,
         activeProject.total_duration_sec
       );
-      return buildRegenciaSchedule({
+      return buildRegenciaScheduleWithResult({
         cues: activeView.cues,
         regions: activeView.regions,
         settings: draftRegencia,
@@ -2539,9 +3065,31 @@ export const App: React.FC = () => {
     [activeProject, draftRegencia, clipLookupMaps.durations]
   );
 
+  const committedScheduleResult = useMemo(
+    () => buildScheduleResultForCues(draftCues),
+    [buildScheduleResultForCues, draftCues]
+  );
+
+  const upcomingCue = useMemo(() => {
+    if (!activeProject) return null;
+    const outSet = new Set(committedScheduleResult?.out_of_window_ids ?? []);
+    const spans = committedScheduleResult?.block_spans_by_cue_id ?? {};
+    const enabled = draftCues.filter((c) => c.enabled && !outSet.has(c.id));
+    const hit = enabled.find((c) => {
+      if (c.cue_kind === "count_in") {
+        const sp = spans[c.id];
+        const end = sp ? sp.end_sec : c.time_quant + getCountInSpanBeats(c.count_in_pattern, activeProject.regions[0]?.time_signature_num ?? 4) * 0.5;
+        return currentTime >= (sp ? sp.start_sec : c.time_quant) - 0.15 && currentTime <= end + 0.2;
+      }
+      return currentTime >= c.speak_time_quant - 0.15 && currentTime <= c.time_quant + 0.8;
+    });
+    if (hit) return hit;
+    return enabled.find((c) => c.speak_time_quant > currentTime && c.speak_time_quant - currentTime < 3.5) ?? null;
+  }, [activeProject, draftCues, currentTime, committedScheduleResult]);
+
   const committedRegenciaSchedule = useMemo(
-    () => (regenciaSparseReady ? buildScheduleForCues(draftCues) : []),
-    [regenciaSparseReady, buildScheduleForCues, draftCues]
+    () => (regenciaSparseReady && committedScheduleResult ? committedScheduleResult.clips : []),
+    [regenciaSparseReady, committedScheduleResult]
   );
 
   useEffect(() => {
@@ -2568,7 +3116,9 @@ export const App: React.FC = () => {
             : c
         )
       : draftCues;
-    const sched = dragCuePreview ? buildScheduleForCues(effectiveCues) : committedRegenciaSchedule;
+    const sched = dragCuePreview
+      ? (buildScheduleResultForCues(effectiveCues)?.clips ?? [])
+      : committedRegenciaSchedule;
     return composeRegenciaPeaks(
       sched,
       clipLookupMaps.miniPeaks,
@@ -2582,10 +3132,57 @@ export const App: React.FC = () => {
     draftRegencia,
     draftCues,
     dragCuePreview,
-    buildScheduleForCues,
+    buildScheduleResultForCues,
     committedRegenciaSchedule,
     clipLookupMaps.miniPeaks,
   ]);
+
+  const handlePreviewCountIn = useCallback(
+    async (
+      steps: Array<{ word: string; rate: string; beatOffset: number }>,
+      bpm: number
+    ) => {
+      const engine = engineRef.current;
+      if (!activeProject || !draftRegencia || !engine) return;
+      const voice = draftRegencia.voice;
+      const sr = activeProject.sample_rate || 44100;
+      const beatDur = 60 / Math.max(30, bpm);
+      const rate = bpmToCountInRate(bpm);
+      const missing = steps
+        .filter((s) => !engine.hasRegenciaClipBuffer(normalizePhraseKey(s.rate || rate, s.word)))
+        .map((s) => ({ text: s.word, rate: s.rate || rate }));
+      if (missing.length > 0) {
+        try {
+          const metas = await fetchVoiceClipManifest(voice, rate, sr, missing);
+          for (const meta of metas) {
+            const fullKey = `${voice}|${sr}|${meta.rate}|${meta.text.toLowerCase()}`;
+            regenciaClipMetaRef.current.set(fullKey, meta);
+            if (!engine.hasRegenciaClipBuffer(meta.phrase_key)) {
+              const res = await fetch(voiceClipUrl(meta.key));
+              if (!res.ok) throw new Error(`HTTP ${res.status}`);
+              const buf = await engine.decodeAudioBytes(await res.arrayBuffer());
+              engine.setRegenciaClipBuffer(meta.phrase_key, buf);
+            }
+          }
+          setClipMetaVersion((v) => v + 1);
+        } catch {
+          showToast("Não foi possível carregar os clipes de voz para a prévia.");
+          return;
+        }
+      }
+      const seq = steps.map((s, idx) => {
+        const nextOffset = idx + 1 < steps.length ? steps[idx + 1].beatOffset : s.beatOffset + 1;
+        const slotGap = Math.max(0.05, (nextOffset - s.beatOffset) * beatDur);
+        return {
+          phraseKey: normalizePhraseKey(s.rate || rate, s.word),
+          offsetSec: s.beatOffset * beatDur,
+          maxDurSec: Math.min(Math.max(0.05, slotGap - 0.02), beatDur * 0.85),
+        };
+      });
+      await engine.playCountInSequencePreview(seq);
+    },
+    [activeProject, draftRegencia, showToast]
+  );
 
   const projectWithDrafts = useMemo(() => {
     if (!activeProject) return null;
@@ -2616,6 +3213,39 @@ export const App: React.FC = () => {
       cues: activeView.cues,
     };
   }, [activeProject, draftRegions, draftCues, liveRegenciaPeaks]);
+
+  // Keep song loudness normalization trim synced (active only in Show Mode)
+  useEffect(() => {
+    const engine = engineRef.current;
+    if (!engine) return;
+    if (appMode === "show" && activeProject && showMode.activeShow) {
+      const trimDb = computeShowTrimDb(
+        activeProject.loudness_lufs,
+        activeProject.true_peak_db,
+        showMode.activeShow.target_lufs ?? null,
+        showMode.activeItem?.manual_trim_db ?? 0
+      );
+      engine.setSongLoudnessTrimDb(trimDb);
+    } else {
+      engine.setSongLoudnessTrimDb(0);
+    }
+  }, [
+    appMode,
+    activeProject,
+    showMode.activeShow?.target_lufs,
+    showMode.activeItem?.manual_trim_db,
+  ]);
+
+  // Clear stageLock when leaving Show Mode and invalidate preload cache on Show->Studio
+  useEffect(() => {
+    if (appMode === "studio") {
+      setStageLocked(false);
+      cancelAutoAdvance();
+      engineRef.current?.invalidateCache();
+    } else {
+      setShowHudOpen(true);
+    }
+  }, [appMode, cancelAutoAdvance]);
 
   if (bootStatus !== "ready") {
     return (
@@ -2658,7 +3288,16 @@ export const App: React.FC = () => {
     },
     addFreeCue: () => {
       if (!activeProject || isActiveProjectLocked || regionsTimingDirtyRef.current) return;
-      const bar = Math.max(1, Math.min(activeProject.total_bars, currentBarBeat.bar));
+      const firstReg = activeProject.regions[0];
+      const nBeats = firstReg?.time_signature_num ?? 4;
+      const leadInBeats =
+        activeProject.lead_in_beats && activeProject.lead_in_beats > 0
+          ? activeProject.lead_in_beats
+          : (activeProject.lead_in_bars ?? activeProject.count_in_bars) * nBeats;
+      const bar =
+        currentBarBeat.bar < 0 && leadInBeats > 0
+          ? currentBarBeat.bar
+          : Math.max(1, Math.min(activeProject.total_bars, currentBarBeat.bar));
       const beat = Math.max(1, currentBarBeat.beat);
       const times = computeCueTimes(bar, beat, 2, draftRegionsRef.current);
       const newCue: CueEvent = {
@@ -2666,6 +3305,8 @@ export const App: React.FC = () => {
         text: "Atenção",
         display_label: "Novo Aviso",
         category: "personalizado",
+        cue_kind: "spoken",
+        count_in_pattern: null,
         event_bar: bar,
         event_beat: beat,
         lead_beats: 2,
@@ -2721,11 +3362,13 @@ export const App: React.FC = () => {
     <div className="studio-app">
       <TopTransportBar
         mode={appMode}
-        modeSwitchDisabled={isTransitionBusy}
+        modeSwitchDisabled={isTransitionBusy || stageLocked || (appMode === "show" && isPlaying)}
         onChangeMode={(m) => void handleRequestModeChange(m)}
         projects={projects}
         activeProject={activeProject}
         onSelectProject={(id) => void handleSelectProject(id)}
+        onRequestDeleteProject={() => setShowDeleteProjectModal(true)}
+        isDeletingProject={isDeletingProject}
         onOpenImport={() => setShowImportModal(true)}
         onOpenReseparate={() => setShowReseparateModal(true)}
         onOpenExportTab={() => setInspectorTab("export")}
@@ -2739,15 +3382,27 @@ export const App: React.FC = () => {
         currentBarBeat={currentBarBeat}
         activeRegion={activeRegion}
         upcomingCue={upcomingCue}
-        loopRegion={appMode === "studio" && loopRegion}
+        loopRegion={loopRegion}
+        stageLocked={stageLocked}
+        panicActive={panicActive}
         onTogglePlay={() => {
+          cancelAutoAdvance();
           if (isPlaying) engineRef.current?.pause();
           else void engineRef.current?.play();
         }}
-        onStop={() => engineRef.current?.stop()}
-        onToggleLoop={() => {
-          if (appMode === "studio") setLoopRegion((v) => !v);
+        onStop={() => {
+          cancelAutoAdvance();
+          engineRef.current?.stop();
         }}
+        onPanicFade={() => {
+          cancelAutoAdvance();
+          engineRef.current?.triggerPanicFade(
+            2.5,
+            showMode.activeShow?.keep_guides_on_panic !== false
+          );
+        }}
+        onToggleStageLock={() => setStageLocked((v) => !v)}
+        onToggleLoop={() => setLoopRegion((v) => !v)}
         masterVolume={masterVolume}
         engine={audioEngine}
         onMasterVolumeChange={handleMasterVolumeChange}
@@ -2790,7 +3445,92 @@ export const App: React.FC = () => {
             } as React.CSSProperties
           }
         >
-          <TimelineWorkspace
+          {appMode === "show" && (showHudOpen || stageLocked) ? (
+            <StageHud
+              project={projectWithDrafts}
+              activeSongItem={showMode.activeItem}
+              nextSongTitle={(() => {
+                const nxt = showMode.findNextPlayable(showMode.activeItemIndex);
+                if (!nxt.item) return null;
+                return projects.find((p) => p.project_id === nxt.item!.project_id)?.title ?? nxt.item.cached_title;
+              })()}
+              currentTime={currentTime}
+              isPlaying={isPlaying}
+              currentBar={currentBarBeat.bar}
+              currentBeat={currentBarBeat.beat}
+              timeSigNum={activeRegion?.time_signature_num ?? projectWithDrafts.regions[0]?.time_signature_num ?? 4}
+              timeSigDen={activeRegion?.time_signature_den ?? projectWithDrafts.regions[0]?.time_signature_den ?? 4}
+              currentBpm={activeRegion?.target_bpm ?? projectWithDrafts.average_bpm}
+              currentRegion={activeRegion}
+              nextRegion={(() => {
+                if (!activeRegion) return null;
+                const idx = projectWithDrafts.regions.findIndex((r) => r.id === activeRegion.id);
+                return idx >= 0 && idx + 1 < projectWithDrafts.regions.length
+                  ? projectWithDrafts.regions[idx + 1]
+                  : null;
+              })()}
+              upcomingCue={upcomingCue}
+              setlistRemainingSec={(() => {
+                const show = showMode.activeShow;
+                if (!show) return Math.max(0, projectWithDrafts.total_duration_sec - currentTime);
+                let total = Math.max(0, projectWithDrafts.total_duration_sec - currentTime);
+                for (let i = Math.max(0, showMode.activeItemIndex + 1); i < show.items.length; i++) {
+                  const it = show.items[i];
+                  if (it.type === "song") {
+                    total += projects.find((p) => p.project_id === it.project_id)?.total_duration_sec ?? 0;
+                  }
+                }
+                return total;
+              })()}
+              mixStates={mixStates}
+              stageLocked={stageLocked}
+              panicActive={panicActive}
+              suppressedCueCount={committedScheduleResult?.suppressed_cue_ids.length ?? 0}
+              loopRegionId={loopRegion ? (activeRegion?.id ?? null) : null}
+              loopExiting={loopExiting}
+              queuedRegionId={queuedRegionId}
+              onToggleTrackMute={(tid) => {
+                const st = mixStates[tid];
+                if (st) handleChangeMix(tid, { muted: !st.muted });
+              }}
+              onToggleVsMute={() => {
+                const vsIds = projectWithDrafts.tracks
+                  .filter((t) => t.id !== "click" && t.id !== "regencia" && t.id !== "regencia_original")
+                  .map((t) => t.id);
+                const allMuted = vsIds.length > 0 && vsIds.every((id) => Boolean(mixStates[id]?.muted));
+                vsIds.forEach((id) => handleChangeMix(id, { muted: !allMuted }));
+              }}
+              onToggleLoopRegion={() => {
+                if (loopRegion && isPlaying) {
+                  engineRef.current?.exitSectionLoopAtBoundary(projectWithDrafts.bar_start_times_quant);
+                  setLoopExiting(true);
+                  setLoopRegion(false);
+                } else {
+                  setLoopRegion((v) => !v);
+                }
+              }}
+              onJumpToRegion={(reg) => {
+                engineRef.current?.queueSectionJump(
+                  reg.start_time_quant,
+                  isPlaying ? "bar" : "immediate",
+                  projectWithDrafts.bar_start_times_quant
+                );
+                setSelectedRegionId(reg.id);
+              }}
+              autoAdvanceCountdown={autoAdvanceCountdown}
+              onCancelAutoAdvance={cancelAutoAdvance}
+              onStartNextNow={() => {
+                const pending = autoAdvanceCountdown;
+                cancelAutoAdvance();
+                if (!pending) return;
+                void cueShowSongAtStart(pending.nextItem, pending.nextIndex, pending.crossedDividerLabel).then(() => {
+                  void engineRef.current?.play(0);
+                });
+              }}
+              onOpenTimelineView={() => setShowHudOpen(false)}
+            />
+          ) : (
+            <TimelineWorkspace
             mode={appMode}
             project={projectWithDrafts}
             mixStates={mixStates}
@@ -2812,6 +3552,9 @@ export const App: React.FC = () => {
               setInspectorTab("regions");
             }}
             selectedCueId={selectedCueId}
+            outOfWindowCueIds={committedScheduleResult?.out_of_window_ids ?? []}
+            suppressedCueIds={committedScheduleResult?.suppressed_cue_ids ?? []}
+            blockSpansByCueId={committedScheduleResult?.block_spans_by_cue_id ?? {}}
             onSelectCue={(id) => {
               if (appMode === "show") return;
               setSelectedCueId(id);
@@ -2856,6 +3599,7 @@ export const App: React.FC = () => {
             }}
             isLoadingAudio={isLoadingAudio}
           />
+          )}
 
           <div
             className={`panel-resizer ${sidebarResizing ? "dragging" : ""}`}
@@ -2877,6 +3621,7 @@ export const App: React.FC = () => {
               activeProject={activeProject}
               busyProjectIds={backgroundJobs.busyProjectIds}
               isPlaying={isPlaying}
+              stageLocked={stageLocked}
               onSelectSongItem={handleSelectShowSong}
               onPrevSong={handlePrevShowSong}
               onNextSong={handleNextShowSong}
@@ -2884,8 +3629,39 @@ export const App: React.FC = () => {
               onPromoteMixToShow={handlePromoteMixToShow}
               onUndoShow={handleGlobalUndo}
               onRedoShow={handleGlobalRedo}
+              onOpenStageSettings={handleOpenStageSettings}
               sidebarSide={sidebarSide}
               onToggleSidebarSide={handleToggleSidebarSide}
+              backupActionsSlot={
+                <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    disabled={!showMode.activeShow || isExportingBackup || isPlaying}
+                    onClick={() => void handleExportShowBackup("metadata")}
+                    title="Exportar somente ajustes do show (tons extras são gerados sob demanda)"
+                  >
+                    Somente ajustes
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    disabled={!showMode.activeShow || isExportingBackup || isPlaying}
+                    onClick={() => void handleExportShowBackup("full")}
+                    title="Exportar pacote do show completo (com áudios)"
+                  >
+                    {isExportingBackup ? "Exportando..." : "Exportar pacote do show"}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    disabled={isImportingBackup || isPlaying}
+                    onClick={() => backupFileInputRef.current?.click()}
+                  >
+                    {isImportingBackup ? "Importando..." : "Importar pacote do show"}
+                  </button>
+                </div>
+              }
             />
           ) : (
             <aside className={`inspector-panel ${sidebarSide === "left" ? "side-left" : ""}`}>
@@ -2983,6 +3759,18 @@ export const App: React.FC = () => {
                     dirty={regionsDirty}
                     isSaving={isSavingRegions}
                     readOnly={isActiveProjectLocked}
+                    musicalKey={activeProject!.musical_key ?? null}
+                    transposeSemitones={activeProject!.transpose_semitones ?? 0}
+                    transposeDrums={Boolean(activeProject!.transpose_drums)}
+                    isTransposing={backgroundJobs.jobs.some(
+                      (j) =>
+                        j.project_id === activeProject!.project_id &&
+                        j.kind === "transpose" &&
+                        (j.status === "queued" || j.status === "running")
+                    )}
+                    transposeUnavailableReason={transposeUnavailableReason}
+                    onChangeMusicalKey={(k) => void handleChangeMusicalKey(k)}
+                    onChangeTranspose={(st, td) => void handleChangeTranspose(st, td)}
                     onSelectRegion={setSelectedRegionId}
                     onChangeRegions={(regs) => {
                       const before = draftRegionsRef.current;
@@ -3013,11 +3801,19 @@ export const App: React.FC = () => {
                     cues={draftCues}
                     regions={draftRegions}
                     selectedCueId={selectedCueId}
-                    currentBar={Math.max(1, currentBarBeat.bar)}
+                    currentBar={currentBarBeat.bar}
                     currentBeat={currentBarBeat.beat}
                     totalBars={activeProject!.total_bars}
                     countInBarsConfig={activeProject!.config.click.count_in_bars}
                     leadInBarsTotal={activeProject!.lead_in_bars ?? activeProject!.count_in_bars}
+                    leadInBeatsTotal={
+                      activeProject!.lead_in_beats && activeProject!.lead_in_beats > 0
+                        ? activeProject!.lead_in_beats
+                        : (activeProject!.lead_in_bars ?? activeProject!.count_in_bars) *
+                          (activeProject!.regions[0]?.time_signature_num ?? 4)
+                    }
+                    outOfWindowCueIds={committedScheduleResult?.out_of_window_ids ?? []}
+                    suppressedCueIds={committedScheduleResult?.suppressed_cue_ids ?? []}
                     reusedAnnouncementBars={activeProject!.reused_announcement_bars ?? 0}
                     extraAnnouncementBars={activeProject!.extra_announcement_bars ?? 0}
                     extraHeadBeats={activeProject!.extra_head_beats ?? 0}
@@ -3035,6 +3831,7 @@ export const App: React.FC = () => {
                     onChangeCues={handleChangeCues}
                     onChangeRegenciaSettings={handleChangeRegenciaSettings}
                     onPreviewVoice={(txt) => void handlePreviewVoice(txt)}
+                    onPreviewCountIn={(steps, bpm) => void handlePreviewCountIn(steps, bpm)}
                     onFlushAutoSave={() => void regenciaAutoSave.flush()}
                     onRetryAutoSave={() => regenciaAutoSave.retry()}
                     onRequestResetCues={() => setShowResetCuesConfirmModal(true)}
@@ -3058,6 +3855,16 @@ export const App: React.FC = () => {
                     readOnly={isActiveProjectLocked}
                     lastExport={lastExport}
                     globalTrackTrimDb={globalTrackTrimDb}
+                    showVsTrimDb={
+                      showMode.activeShow && activeProject
+                        ? computeShowTrimDb(
+                            activeProject.loudness_lufs,
+                            activeProject.true_peak_db,
+                            showMode.activeShow.target_lufs ?? null,
+                            showMode.activeItem?.manual_trim_db ?? 0
+                          )
+                        : 0
+                    }
                     onChangeGlobalTrackTrimDb={handleGlobalTrackTrimChange}
                     onChangeClickSettings={handleChangeClick}
                     onChangeTrimSettings={handleChangeTrim}
@@ -3210,12 +4017,108 @@ export const App: React.FC = () => {
         </div>
       )}
 
+      {showDeleteProjectModal && activeProject && (
+        <div className="modal-backdrop">
+          <div className="processing-card">
+            <h2 style={{ fontSize: 16, fontWeight: 700 }}>Excluir música</h2>
+            <p style={{ fontSize: 12.5, color: "var(--text-secondary)", lineHeight: 1.5 }}>
+              Tem certeza que deseja excluir <strong>{activeProject.title}</strong> da sua
+              biblioteca? Todos os arquivos e ajustes desta música serão removidos permanentemente.
+            </p>
+            {showMode.shows.some((s) =>
+              s.items.some((it) => it.type === "song" && it.project_id === activeProject.project_id)
+            ) && (
+              <p style={{ fontSize: 11.5, color: "#fbbf24", lineHeight: 1.45 }}>
+                Esta música também faz parte de um ou mais repertórios de show e ficará marcada como
+                indisponível neles.
+              </p>
+            )}
+            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+              <button
+                ref={deleteCancelBtnRef}
+                type="button"
+                className="btn btn-secondary"
+                onClick={() => setShowDeleteProjectModal(false)}
+                disabled={isDeletingProject}
+              >
+                Cancelar
+              </button>
+              <button
+                id="btn-confirm-delete-song"
+                type="button"
+                className="btn btn-danger"
+                onClick={() => void handleConfirmDeleteProject()}
+                disabled={isDeletingProject}
+              >
+                {isDeletingProject ? "Excluindo..." : "Excluir música"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {showShortcutsModal && (
         <ShortcutsModal onClose={() => setShowShortcutsModal(false)} />
       )}
 
+      <StageSettingsModal
+        open={stageSettingsOpen}
+        onClose={() => setStageSettingsOpen(false)}
+        audioSupported={Boolean(engineRef.current?.isOutputSelectionSupported())}
+        selectedOutputId={selectedOutputId}
+        outputs={audioOutputs}
+        guideVolume={guideVolume}
+        fallbackNotice={audioFallbackNotice}
+        onRefreshOutputs={() => void refreshAudioOutputs()}
+        onChangeOutputId={(id) => {
+          setAudioFallbackNotice(null);
+          void engineRef.current?.setOutputDeviceId(id).then((ok) => {
+            if (ok) setSelectedOutputId(id);
+          });
+        }}
+        onChangeGuideVolume={(v) => {
+          setGuideVolume(v);
+          engineRef.current?.setGuideVolume(v);
+        }}
+        midiSupported={Boolean(midiControllerRef.current?.isSupported())}
+        midiController={midiControllerRef.current}
+        midiMappings={midiMappings}
+        midiDevices={midiDevices}
+        learningAction={midiLearningAction}
+        onStartLearn={(act) => {
+          midiControllerRef.current?.startLearn(act);
+          setMidiLearningAction(act);
+        }}
+        onCancelLearn={() => {
+          midiControllerRef.current?.cancelLearn();
+          setMidiLearningAction(null);
+        }}
+        onClearMapping={(act) => {
+          if (midiControllerRef.current) {
+            setMidiMappings(midiControllerRef.current.clearMapping(act));
+          }
+        }}
+        onChangeTriggerMode={(act, mode) => {
+          if (midiControllerRef.current) {
+            setMidiMappings(midiControllerRef.current.updateMappingTriggerMode(act, mode));
+          }
+        }}
+      />
+
+      <input
+        ref={backupFileInputRef}
+        type="file"
+        accept=".zip"
+        style={{ display: "none" }}
+        onChange={(e) => {
+          const f = e.target.files?.[0];
+          e.target.value = "";
+          if (f) void handleImportShowBackup(f);
+        }}
+      />
+
       {toast && (
-        <div className={`toast-banner ${toast.error ? "error" : ""}`}>
+        <div className={`toast-banner ${toast.error ? "error" : ""}`} role="status" aria-live="polite">
           <span>{toast.msg}</span>
         </div>
       )}

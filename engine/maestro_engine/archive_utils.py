@@ -42,7 +42,7 @@ def is_ignored_archive_member(name: str) -> bool:
     return ext not in AUDIO_EXTENSIONS
 
 
-def _validate_member_safety(info: zipfile.ZipInfo) -> None:
+def validate_zip_member_safety(info: zipfile.ZipInfo, allow_nested_zip: bool = False) -> None:
     raw_name = info.filename
     norm = raw_name.replace("\\", "/")
 
@@ -70,12 +70,82 @@ def _validate_member_safety(info: zipfile.ZipInfo) -> None:
             f"O arquivo compactado contém itens protegidos por senha ({Path(raw_name).name}). Extraia antes de importar."
         )
 
-    # Reject nested zip archives (unless ignored OS junk like __MACOSX/._foo.zip)
-    if not any(p == "__MACOSX" for p in parts) and not Path(norm).name.startswith("._"):
+    # Reject nested zip archives (unless explicitly allowed or ignored OS junk)
+    if not allow_nested_zip and not any(p == "__MACOSX" for p in parts) and not Path(norm).name.startswith("._"):
         if Path(norm).suffix.lower() == ".zip":
             raise ValueError(
                 f"Arquivo compactado dentro de outro ZIP não é suportado ({Path(norm).name}). Extraia antes de importar."
             )
+
+
+def _validate_member_safety(info: zipfile.ZipInfo) -> None:
+    validate_zip_member_safety(info, allow_nested_zip=False)
+
+
+SHOW_BACKUP_ALLOWED_EXTS: Set[str] = {".json", ".wav", ".mp3", ".flac", ".m4a", ".ogg", ".aiff", ".aif"}
+
+
+@dataclass
+class ShowBackupInspectionResult:
+    members: List[zipfile.ZipInfo]
+    total_declared_bytes: int
+    audio_count: int
+
+
+def inspect_show_backup_archive(
+    zip_path: Path,
+    max_files: int = 2000,
+    max_uncompressed_bytes: int = 16 * 1024 * 1024 * 1024,
+    max_compression_ratio: float = 100.0,
+) -> ShowBackupInspectionResult:
+    """
+    Validate a .maestroshow.zip archive permitting .json + audio files and 0-audio metadata backups.
+    Enforces member safety, file count cap, uncompressed size cap, ratio bomb defense, and disk space.
+    """
+    if not zip_path.exists() or not zip_path.is_file():
+        raise ValueError(f"Arquivo de pacote não encontrado: {zip_path.name}")
+    if not zipfile.is_zipfile(str(zip_path)):
+        raise ValueError(f"O arquivo '{zip_path.name}' não é um pacote válido.")
+
+    members: List[zipfile.ZipInfo] = []
+    total_declared_bytes = 0
+    audio_count = 0
+
+    with zipfile.ZipFile(str(zip_path), "r") as zf:
+        for info in zf.infolist():
+            validate_zip_member_safety(info, allow_nested_zip=False)
+            if info.is_dir():
+                continue
+            norm = info.filename.replace("\\", "/")
+            if "__MACOSX/" in norm or Path(norm).name.startswith("._"):
+                continue
+            ext = Path(norm).suffix.lower()
+            if ext not in SHOW_BACKUP_ALLOWED_EXTS:
+                raise ValueError(f"Tipo de arquivo não permitido no pacote do show: {info.filename}")
+            file_sz = max(0, int(info.file_size))
+            comp_sz = max(1, int(info.compress_size))
+            if file_sz > 1024 * 1024 and (file_sz / comp_sz) > max_compression_ratio:
+                raise ValueError(
+                    f"Taxa de compressão suspeita detectada no pacote ({info.filename})."
+                )
+            total_declared_bytes += file_sz
+            if total_declared_bytes > max_uncompressed_bytes:
+                raise ValueError("O pacote descompactado excede o limite seguro de 16 GB.")
+            members.append(info)
+            if len(members) > max_files:
+                raise ValueError(f"O pacote excede o limite de {max_files} arquivos.")
+            if ext in AUDIO_EXTENSIONS:
+                audio_count += 1
+
+    free_bytes = shutil.disk_usage(zip_path.parent).free
+    if total_declared_bytes > 0 and free_bytes < int(total_declared_bytes * 1.05):
+        raise ValueError("Espaço livre insuficiente em disco para importar este pacote do show.")
+
+    return ShowBackupInspectionResult(
+        members=members,
+        total_declared_bytes=total_declared_bytes,
+        audio_count=audio_count,
+    )
 
 
 def inspect_zip_archive(zip_path: Path) -> ZipInspectionResult:

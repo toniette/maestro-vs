@@ -42,6 +42,8 @@ class ShowSongItem(BaseModel):
     project_id: str
     cached_title: str = ""
     key: Optional[str] = Field(default=None, max_length=16)
+    manual_trim_db: float = Field(default=0.0, ge=-18.0, le=12.0)
+    transpose_semitones: Optional[int] = Field(default=None, ge=-6, le=6)
     notes: str = Field(default="", max_length=500)
     mix_overrides: Dict[str, PartialTrackMixOverride] = Field(default_factory=dict)
 
@@ -64,6 +66,10 @@ class ShowPlan(BaseModel):
     created_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
     updated_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
     master_volume: float = Field(default=0.9, ge=0.0, le=1.2)
+    target_lufs: Optional[float] = Field(default=None, ge=-24.0, le=-6.0)
+    auto_advance: bool = False
+    auto_advance_countdown_sec: int = Field(default=4, ge=0, le=30)
+    keep_guides_on_panic: bool = True
     default_mix: Dict[str, ShowTrackMixDefaults] = Field(default_factory=dict)
     items: List[ShowItem] = Field(default_factory=list)
 
@@ -112,8 +118,16 @@ def migrate_show_plan(raw: Dict[str, Any]) -> Dict[str, Any]:
         data["schema_version"] = 1
     data.setdefault("schema_version", 1)
     data.setdefault("master_volume", 0.9)
+    data.setdefault("target_lufs", None)
+    data.setdefault("auto_advance", False)
+    data.setdefault("auto_advance_countdown_sec", 4)
+    data.setdefault("keep_guides_on_panic", True)
     data.setdefault("default_mix", {})
     data.setdefault("items", [])
+    for it in data["items"]:
+        if isinstance(it, dict) and it.get("type") == "song":
+            it.setdefault("manual_trim_db", 0.0)
+            it.setdefault("transpose_semitones", None)
     now = datetime.now(timezone.utc).isoformat()
     data.setdefault("created_at", now)
     data.setdefault("updated_at", now)
@@ -185,6 +199,10 @@ def duplicate_show_plan(show_id: str, base_dir: Path) -> ShowPlan:
         created_at=now,
         updated_at=now,
         master_volume=orig.master_volume,
+        target_lufs=orig.target_lufs,
+        auto_advance=orig.auto_advance,
+        auto_advance_countdown_sec=orig.auto_advance_countdown_sec,
+        keep_guides_on_panic=orig.keep_guides_on_panic,
         default_mix={k: v.model_copy(deep=True) for k, v in orig.default_mix.items()},
         items=new_items,
     )

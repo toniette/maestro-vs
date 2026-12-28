@@ -1,5 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { createShow, deleteShow, duplicateShow, fetchShows, updateShow } from "../api";
+import {
+  createShow,
+  deleteShow,
+  duplicateShow,
+  fetchShows,
+  updateShow,
+  updateShowKeepalive,
+} from "../api";
 import type {
   ProjectMap,
   ShowItem,
@@ -26,6 +33,37 @@ export interface ShowHistorySnapshot {
 
 function clonePlan(plan: ShowPlan): ShowPlan {
   return JSON.parse(JSON.stringify(plan)) as ShowPlan;
+}
+
+function clearShowOverrideKeys(
+  items: ShowItem[],
+  trackIds: string[],
+  keys: Array<"volume" | "pan" | "muted">
+): ShowItem[] {
+  if (!trackIds.length || !keys.length) return items;
+  const idSet = new Set(trackIds);
+  return items.map((it) => {
+    if (it.type !== "song") return it;
+    let changed = false;
+    const nextOverrides = { ...it.mix_overrides };
+    for (const tid of idSet) {
+      const ov = nextOverrides[tid];
+      if (!ov) continue;
+      const copy = { ...ov };
+      for (const k of keys) {
+        if (copy[k] !== undefined) {
+          delete copy[k];
+          changed = true;
+        }
+      }
+      if (Object.keys(copy).length === 0) {
+        delete nextOverrides[tid];
+      } else {
+        nextOverrides[tid] = copy;
+      }
+    }
+    return changed ? { ...it, mix_overrides: nextOverrides } : it;
+  });
 }
 
 export interface UseShowModeResult {
@@ -59,7 +97,16 @@ export interface UseShowModeResult {
   addDividerItem: (label: string, kind: "section" | "break") => void;
   removeItem: (itemId: string) => void;
   moveItem: (itemId: string, delta: -1 | 1) => void;
-  updateItemMeta: (itemId: string, patch: { key?: string; notes?: string; label?: string }) => void;
+  updateItemMeta: (
+    itemId: string,
+    patch: { key?: string; notes?: string; label?: string; manual_trim_db?: number }
+  ) => void;
+  updateShowSettings: (
+    patch: Partial<
+      Pick<ShowPlan, "target_lufs" | "auto_advance" | "auto_advance_countdown_sec" | "keep_guides_on_panic" | "master_volume">
+    >,
+    historyLabel?: string
+  ) => void;
   replaceOrphanSong: (itemId: string, project: ProjectMap) => void;
   applyShowMixChange: (
     trackId: string,
@@ -76,7 +123,9 @@ export interface UseShowModeResult {
   resetActiveSongOverrides: () => void;
   promoteSongMixToShowDefault: (currentProject: ProjectMap, currentMix: Record<string, TrackMixState>) => void;
   resolveMixForProject: (project: ProjectMap, item?: ShowSongItem | null) => Record<string, TrackMixState>;
-  findNextPlayable: (fromIdx?: number) => { index: number; item: ShowSongItem | null; crossedDividerLabel: string | null };
+  findNextPlayable: (
+    fromIdx?: number
+  ) => { index: number; item: ShowSongItem | null; crossedDividerLabel: string | null; crossedBreak: boolean };
   findPrevPlayable: (fromIdx?: number) => { index: number; item: ShowSongItem | null };
   flushSave: () => Promise<void>;
   markEndOfShow: (reached: boolean) => void;
@@ -264,16 +313,23 @@ export function useShowMode(
     }
   }, [drainSaveQueue]);
 
-  // Flush pending autosave on browser unload
+  // Clear pending debounce timer on unmount & flush pending autosave on unload (<= 60 KiB keepalive)
   useEffect(() => {
     const onBeforeUnload = () => {
-      if (pendingPlanRef.current || queuedSaveRef.current) {
-        void flushSave();
+      const pending = pendingPlanRef.current ?? queuedSaveRef.current;
+      if (pending) {
+        updateShowKeepalive(pending.plan.show_id, pending.plan);
       }
     };
     window.addEventListener("beforeunload", onBeforeUnload);
-    return () => window.removeEventListener("beforeunload", onBeforeUnload);
-  }, [flushSave]);
+    return () => {
+      window.removeEventListener("beforeunload", onBeforeUnload);
+      if (saveTimerRef.current !== null) {
+        window.clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+      }
+    };
+  }, []);
 
   const mutateActiveShow = useCallback(
     (
@@ -462,6 +518,7 @@ export function useShowMode(
     pendingPlanRef.current = null;
     queuedSaveRef.current = null;
     saveGenRef.current += 1;
+    notifyIdle();
     try {
       await deleteShow(cur.show_id);
       history.clearScope(cur.show_id);
@@ -564,15 +621,49 @@ export function useShowMode(
     [mutateActiveShow]
   );
 
+  const updateShowSettings = useCallback(
+    (
+      patch: Partial<
+        Pick<ShowPlan, "target_lufs" | "auto_advance" | "auto_advance_countdown_sec" | "keep_guides_on_panic" | "master_volume">
+      >,
+      historyLabel = "Alterar configurações do show"
+    ) => {
+      mutateActiveShow(
+        (plan) => ({
+          ...plan,
+          ...patch,
+        }),
+        {
+          historyLabel,
+          masterVolume: patch.master_volume,
+          delayMs: 250,
+        }
+      );
+    },
+    [mutateActiveShow]
+  );
+
   const updateItemMeta = useCallback(
-    (itemId: string, patch: { key?: string; notes?: string; label?: string }) => {
-      const field = patch.key !== undefined ? "key" : patch.label !== undefined ? "label" : "notes";
+    (
+      itemId: string,
+      patch: { key?: string; notes?: string; label?: string; manual_trim_db?: number }
+    ) => {
+      const field =
+        patch.key !== undefined
+          ? "key"
+          : patch.label !== undefined
+            ? "label"
+            : patch.manual_trim_db !== undefined
+              ? "trim"
+              : "notes";
       const label =
         field === "key"
           ? "Alterar tom da música"
           : field === "label"
             ? "Alterar nome do divisor"
-            : "Alterar anotação de palco";
+            : field === "trim"
+              ? "Ajustar volume da música"
+              : "Alterar anotação de palco";
       mutateActiveShow(
         (plan) => ({
           ...plan,
@@ -582,6 +673,10 @@ export function useShowMode(
               return {
                 ...it,
                 key: patch.key !== undefined ? patch.key.slice(0, 16) : it.key,
+                manual_trim_db:
+                  patch.manual_trim_db !== undefined
+                    ? Math.max(-18, Math.min(12, Math.round(patch.manual_trim_db * 10) / 10))
+                    : it.manual_trim_db,
                 notes: patch.notes !== undefined ? patch.notes.slice(0, 500) : it.notes,
               };
             }
@@ -680,6 +775,10 @@ export function useShowMode(
               : `Ajustar balanço (${tr?.name ?? trackId})`);
 
         if (mixScope === "show" || !curItem) {
+          const clearedKeys: Array<"volume" | "pan" | "muted"> = [];
+          if (patch.volume !== undefined) clearedKeys.push("volume");
+          if (patch.pan !== undefined) clearedKeys.push("pan");
+          if (patch.muted !== undefined) clearedKeys.push("muted");
           mutateActiveShow(
             (plan) => ({
               ...plan,
@@ -691,6 +790,7 @@ export function useShowMode(
                   muted: patch.muted ?? plan.default_mix[trackId]?.muted ?? baseDef.muted,
                 },
               },
+              items: clearShowOverrideKeys(plan.items, [trackId], clearedKeys),
             }),
             {
               historyLabel: label,
@@ -763,11 +863,19 @@ export function useShowMode(
         mutateActiveShow(
           (plan) => {
             const def = { ...plan.default_mix };
+            const touchedIds: string[] = [];
             for (const tr of currentProject.tracks) {
               const st = nextMix[tr.id];
-              if (st) def[tr.id] = { volume: st.volume, pan: st.pan, muted: st.muted };
+              if (st) {
+                def[tr.id] = { volume: st.volume, pan: st.pan, muted: st.muted };
+                touchedIds.push(tr.id);
+              }
             }
-            return { ...plan, default_mix: def };
+            return {
+              ...plan,
+              default_mix: def,
+              items: clearShowOverrideKeys(plan.items, touchedIds, ["volume", "pan", "muted"]),
+            };
           },
           { historyLabel: label, masterVolume, delayMs: 250 }
         );
@@ -850,14 +958,19 @@ export function useShowMode(
   const findNextPlayable = useCallback(
     (fromIdx?: number) => {
       const show = activeShow ?? getActiveShowLive();
-      if (!show) return { index: -1, item: null, crossedDividerLabel: null };
+      if (!show) return { index: -1, item: null, crossedDividerLabel: null, crossedBreak: false };
       const start = fromIdx !== undefined ? fromIdx : activeItemIndex;
       const res = findNextPlayableSongIndex(show.items, start, availableProjectIds);
       const item =
         res.index >= 0 && show.items[res.index]?.type === "song"
           ? (show.items[res.index] as ShowSongItem)
           : null;
-      return { index: res.index, item, crossedDividerLabel: res.crossedDividerLabel };
+      return {
+        index: res.index,
+        item,
+        crossedDividerLabel: res.crossedDividerLabel,
+        crossedBreak: res.crossedBreak,
+      };
     },
     [activeShow, getActiveShowLive, activeItemIndex, availableProjectIds]
   );
@@ -956,6 +1069,7 @@ export function useShowMode(
     removeItem,
     moveItem,
     updateItemMeta,
+    updateShowSettings,
     replaceOrphanSong,
     applyShowMixChange,
     applyShowPresetAllTracks,

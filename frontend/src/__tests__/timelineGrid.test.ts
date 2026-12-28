@@ -75,8 +75,9 @@ describe("timelineGrid", () => {
     // Region r2 is 90 BPM -> 1 beat = 0.6667s -> 2 beats = 1.3333s
     expect(c1.speak_time_quant).toBeCloseTo(8.6667, 3);
 
+    // Unclamped signed projection allows detecting out-of-window negative speak times
     const c0 = computeCueTimes(1, 1, 10, MULTI_REGIONS);
-    expect(c0.speak_time_quant).toBe(0);
+    expect(c0.speak_time_quant).toBe(-3);
   });
 
   it("snaps drag times to the nearest whole beat inside multi-meter regions", () => {

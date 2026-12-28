@@ -252,4 +252,96 @@ describe("trim and meter heavy simulation battery", () => {
     expect(view.cues[0].event_bar).toBe(3);
     expect(view.cues[0].time_quant).toBeCloseTo(4.6956, 2);
   });
+
+  it("allows manual head trim into the music body even when extra negative margin beats are committed", () => {
+    const sr = 44100;
+    const zoomPps = 28;
+    const cases = [
+      { tsNum: 2, bpm: 120, committedExtra: 2 },
+      { tsNum: 3, bpm: 115, committedExtra: 3 }, // Panda (vs_b816d41685)
+      { tsNum: 4, bpm: 120, committedExtra: 4 },
+      { tsNum: 5, bpm: 110, committedExtra: 5 },
+      { tsNum: 6, bpm: 150, committedExtra: 6 },
+    ];
+
+    for (const c of cases) {
+      const beatDur = 60 / c.bpm;
+      const countInDur = (c.tsNum + c.committedExtra) * beatDur;
+      const songDur = 120;
+      const sourceSamples = Math.round(songDur * sr);
+      const firstBeatSec = 0.06;
+      const firstBeatSample = Math.round(firstBeatSec * sr);
+      const anchors: Array<[number, number]> = [
+        [0, countInDur],
+        [sourceSamples, countInDur + songDur],
+      ];
+      const committedTrim: TrimSettings = {
+        enabled: true,
+        mode: "manual",
+        start_sample: 0,
+        end_sample: sourceSamples,
+        tail_fade_out_ms: 120,
+        extra_head_beats: c.committedExtra,
+      };
+      const baseInput = {
+        isShow: false,
+        zoomPps,
+        sr,
+        sourceSamples,
+        totalDurationSec: countInDur + songDur,
+        countInDurationSec: countInDur,
+        firstBeatSec,
+        firstBeatDur: beatDur,
+        timeSignatureNum: c.tsNum,
+        committedExtraBeats: c.committedExtra,
+        headOverhangSec: 0,
+        tailOverhangSec: 0,
+        trimmedLeadingBars: 0,
+        committedTrim,
+        autoStartSample: 0,
+        autoEndSample: sourceSamples,
+        anchors,
+      };
+
+      const baseGeom = computeTrimRunwayGeometry({ ...baseInput, draftTrim: committedTrim });
+
+      // 1) Dragging right past Bar 1 into the music body cuts music and tracks handle X accurately
+      const targetCanvasX = baseGeom.leftRunwayPx + (countInDur + 8.0) * zoomPps;
+      const cutDraft = resolveStartDragUpdate(targetCanvasX, baseGeom, {
+        zoomPps,
+        firstBeatDur: beatDur,
+        committedExtraBeats: c.committedExtra,
+        countInDurationSec: countInDur,
+        trimmedLeadingBars: 0,
+        anchors,
+        trimSettings: committedTrim,
+      });
+      expect(cutDraft.extra_head_beats).toBe(0);
+      expect(cutDraft.start_sample).toBeGreaterThan(firstBeatSample);
+
+      const cutGeom = computeTrimRunwayGeometry({ ...baseInput, draftTrim: cutDraft });
+      expect(cutGeom.isCuttingMusic).toBe(true);
+      expect(Math.abs(cutGeom.draftStartCanvasX - targetCanvasX)).toBeLessThanOrEqual(2);
+
+      // 2) Dragging partway inside committed extra margin only removes margin beats
+      const removedBeats = Math.max(1, Math.floor(c.committedExtra / 2));
+      const partialX = baseGeom.leftRunwayPx + removedBeats * beatDur * zoomPps;
+      const partialDraft = resolveStartDragUpdate(partialX, baseGeom, {
+        zoomPps,
+        firstBeatDur: beatDur,
+        committedExtraBeats: c.committedExtra,
+        countInDurationSec: countInDur,
+        trimmedLeadingBars: 0,
+        anchors,
+        trimSettings: committedTrim,
+      });
+      expect(partialDraft.extra_head_beats).toBe(c.committedExtra - removedBeats);
+      expect(partialDraft.start_sample).toBe(0);
+
+      const partialGeom = computeTrimRunwayGeometry({ ...baseInput, draftTrim: partialDraft });
+      expect(partialGeom.isRemovingNegBeats).toBe(true);
+      expect(partialGeom.isCuttingMusic).toBe(false);
+      expect(Math.abs(partialGeom.draftStartCanvasX - partialX)).toBeLessThanOrEqual(2);
+    }
+  });
 });

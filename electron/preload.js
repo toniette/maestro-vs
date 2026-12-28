@@ -8,5 +8,13 @@ contextBridge.exposeInMainWorld("maestroDesktop", {
   pickMultitrackFolder: () => ipcRenderer.invoke("maestro:pickMultitrackFolder"),
   inspectMultitrackPaths: (paths) => ipcRenderer.invoke("maestro:inspectMultitrackPaths", paths),
   openFolder: (folderPath) => ipcRenderer.invoke("maestro:openFolder", folderPath),
+  saveBackupZip: (defaultName) => ipcRenderer.invoke("maestro:saveBackupZip", defaultName),
+  pickBackupZip: () => ipcRenderer.invoke("maestro:pickBackupZip"),
   getEngineUrl: () => ipcRenderer.invoke("maestro:getEngineUrl"),
+  onFlushState: (cb) => {
+    const handler = () => cb();
+    ipcRenderer.on("maestro:flushState", handler);
+    return () => ipcRenderer.removeListener("maestro:flushState", handler);
+  },
+  notifyFlushStateDone: () => ipcRenderer.send("maestro:flushStateDone"),
 });

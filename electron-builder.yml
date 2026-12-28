@@ -25,6 +25,8 @@ nsis:
   createDesktopShortcut: true
 mac:
   category: public.app-category.music
+  extendInfo:
+    NSMicrophoneUsageDescription: "Permissão usada apenas para exibir os nomes das saídas de áudio. Nenhum áudio é gravado."
   target:
     - target: dmg
       arch:

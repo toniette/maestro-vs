@@ -67,11 +67,13 @@ export function computeTrackOverridePatch(
 export interface NextPlayableResult {
   index: number;
   crossedDividerLabel: string | null;
+  crossedBreak: boolean;
 }
 
 /**
  * Find the next playable song index strictly after `fromIdx`, skipping section/break dividers
- * and missing/deleted projects while capturing the last divider label crossed.
+ * and missing/deleted projects while capturing the last divider label crossed and whether
+ * any "break" divider was crossed (used by Auto-Advance to halt cleanly).
  */
 export function findNextPlayableSongIndex(
   items: ShowItem[],
@@ -79,17 +81,19 @@ export function findNextPlayableSongIndex(
   availableProjectIds: Set<string>
 ): NextPlayableResult {
   let crossedDividerLabel: string | null = null;
+  let crossedBreak = false;
   for (let i = Math.max(0, fromIdx + 1); i < items.length; i++) {
     const item = items[i];
     if (item.type === "divider") {
       crossedDividerLabel = item.label;
+      if (item.divider_kind === "break") crossedBreak = true;
       continue;
     }
     if (availableProjectIds.has(item.project_id)) {
-      return { index: i, crossedDividerLabel };
+      return { index: i, crossedDividerLabel, crossedBreak };
     }
   }
-  return { index: -1, crossedDividerLabel };
+  return { index: -1, crossedDividerLabel, crossedBreak };
 }
 
 export function findPrevPlayableSongIndex(

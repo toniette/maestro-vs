@@ -48,6 +48,7 @@ interface NumericInputProps {
   step?: number;
   integer?: boolean;
   decimals?: number;
+  skipZero?: boolean;
   placeholder?: string;
   title?: string;
   ariaLabel?: string;
@@ -69,6 +70,7 @@ export const NumericInput: React.FC<NumericInputProps> = ({
   step = 1,
   integer = false,
   decimals,
+  skipZero = false,
   placeholder,
   title,
   ariaLabel,
@@ -90,13 +92,16 @@ export const NumericInput: React.FC<NumericInputProps> = ({
   }, [value, integer, decimals]);
 
   const commitCurrent = (raw: string) => {
-    const next = parseAndClampNumber(raw, {
+    let next = parseAndClampNumber(raw, {
       min,
       max,
       integer,
       decimals,
       fallback: startValueRef.current,
     });
+    if (skipZero && next === 0) {
+      next = startValueRef.current < 0 ? -1 : 1;
+    }
     if (next !== value) {
       onChange(next);
     }
@@ -127,6 +132,7 @@ export const NumericInput: React.FC<NumericInputProps> = ({
         const parsed = Number(norm);
         if (!Number.isFinite(parsed)) return;
         if (integer && !Number.isInteger(parsed)) return;
+        if (skipZero && parsed === 0) return;
         if (min !== undefined && parsed < min) return;
         if (max !== undefined && parsed > max) return;
         const rounded =
@@ -170,7 +176,11 @@ export const NumericInput: React.FC<NumericInputProps> = ({
             fallback: value,
           });
           const delta = e.key === "ArrowUp" ? step : -step;
-          const next = parseAndClampNumber(String(base + delta), {
+          let candidate = base + delta;
+          if (skipZero && candidate === 0) {
+            candidate = delta > 0 ? 1 : -1;
+          }
+          const next = parseAndClampNumber(String(candidate), {
             min,
             max,
             integer,

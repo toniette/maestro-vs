@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   ArrowDown,
   ArrowUp,
@@ -10,6 +10,7 @@ import {
   Plus,
   Redo2,
   RotateCcw,
+  Settings2,
   SkipBack,
   SkipForward,
   Trash2,
@@ -17,6 +18,7 @@ import {
 } from "lucide-react";
 import type { ProjectMap, ShowItem, ShowSongItem } from "../types";
 import type { ShowMixScope, UseShowModeResult } from "../hooks/useShowMode";
+import { computeShowTrimDb, formatLufsBadge } from "../utils/loudness";
 
 interface ShowSetlistPanelProps {
   showMode: UseShowModeResult;
@@ -24,6 +26,7 @@ interface ShowSetlistPanelProps {
   activeProject: ProjectMap | null;
   busyProjectIds?: ReadonlySet<string>;
   isPlaying: boolean;
+  stageLocked?: boolean;
   onSelectSongItem: (index: number, item: ShowSongItem) => void;
   onPrevSong: () => void;
   onNextSong: () => void;
@@ -31,8 +34,15 @@ interface ShowSetlistPanelProps {
   onPromoteMixToShow: () => void;
   onUndoShow?: () => void;
   onRedoShow?: () => void;
+  onOpenStageSettings?: () => void;
   sidebarSide?: "left" | "right";
   onToggleSidebarSide?: () => void;
+  backupActionsSlot?: React.ReactNode;
+}
+
+function formatDurationShort(sec: number): string {
+  const s = Math.max(0, Math.round(sec));
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
 }
 
 export const ShowSetlistPanel: React.FC<ShowSetlistPanelProps> = ({
@@ -41,6 +51,7 @@ export const ShowSetlistPanel: React.FC<ShowSetlistPanelProps> = ({
   activeProject,
   busyProjectIds,
   isPlaying,
+  stageLocked = false,
   onSelectSongItem,
   onPrevSong,
   onNextSong,
@@ -48,18 +59,48 @@ export const ShowSetlistPanel: React.FC<ShowSetlistPanelProps> = ({
   onPromoteMixToShow,
   onUndoShow,
   onRedoShow,
+  onOpenStageSettings,
   sidebarSide = "right",
   onToggleSidebarSide,
+  backupActionsSlot = null,
 }) => {
   const [editing, setEditing] = useState(false);
   const [newShowName, setNewShowName] = useState("");
   const [dividerText, setDividerText] = useState("");
   const [dividerKind, setDividerKind] = useState<"section" | "break">("section");
   const [songToAddId, setSongToAddId] = useState<string>(projects[0]?.project_id ?? "");
+  const currentRowRef = useRef<HTMLDivElement | null>(null);
 
   const { activeShow, shows, activeItemIndex, activeItem, queuedNextItemId } = showMode;
+  const controlsLocked = isPlaying || stageLocked;
   const projectMap = new Map(projects.map((p) => [p.project_id, p]));
   const hasOverrides = Boolean(activeItem && Object.keys(activeItem.mix_overrides || {}).length > 0);
+
+  useEffect(() => {
+    if (stageLocked && editing) setEditing(false);
+  }, [stageLocked, editing]);
+
+  useEffect(() => {
+    if (!projects.some((p) => p.project_id === songToAddId)) {
+      setSongToAddId(projects[0]?.project_id ?? "");
+    }
+  }, [projects, songToAddId]);
+
+  useEffect(() => {
+    currentRowRef.current?.scrollIntoView({ block: "nearest" });
+  }, [activeItemIndex]);
+
+  const setlistRemainingSec = React.useMemo(() => {
+    if (!activeShow) return 0;
+    let sum = 0;
+    for (let i = Math.max(0, activeItemIndex); i < activeShow.items.length; i++) {
+      const it = activeShow.items[i];
+      if (it.type === "song") {
+        sum += projectMap.get(it.project_id)?.total_duration_sec ?? 0;
+      }
+    }
+    return sum;
+  }, [activeShow, activeItemIndex, projects]);
 
   const handleCreate = async () => {
     const label = newShowName.trim() || `Show ${shows.length + 1}`;
@@ -84,6 +125,23 @@ export const ShowSetlistPanel: React.FC<ShowSetlistPanelProps> = ({
                     ? "Erro ao salvar"
                     : ""}
             </span>
+            {onOpenStageSettings && (
+              <button
+                id="btn-stage-settings"
+                type="button"
+                className="btn btn-secondary btn-icon"
+                style={{ width: 24, height: 24 }}
+                onClick={(e) => {
+                  e.currentTarget.blur();
+                  onOpenStageSettings();
+                }}
+                disabled={controlsLocked}
+                title="Ajustes de palco (Áudio e Controle MIDI)"
+                aria-label="Ajustes de palco"
+              >
+                <Settings2 size={12} />
+              </button>
+            )}
             {onToggleSidebarSide && (
               <button
                 type="button"
@@ -137,6 +195,7 @@ export const ShowSetlistPanel: React.FC<ShowSetlistPanelProps> = ({
             className="select"
             style={{ flex: 1, minWidth: 0, height: 34 }}
             value={activeShow?.show_id ?? ""}
+            disabled={controlsLocked}
             onChange={(e) => showMode.selectShow(e.target.value)}
             aria-label="Selecionar plano de show"
           >
@@ -155,11 +214,28 @@ export const ShowSetlistPanel: React.FC<ShowSetlistPanelProps> = ({
               e.currentTarget.blur();
               void showMode.duplicateActiveShow();
             }}
-            disabled={!activeShow}
+            disabled={!activeShow || controlsLocked}
             title="Duplicar plano de show"
           >
             <Copy size={13} />
           </button>
+          {onOpenStageSettings && (
+            <button
+              id="btn-open-stage-settings"
+              className="btn btn-secondary btn-icon"
+              style={{ width: 34, height: 34, flexShrink: 0 }}
+              type="button"
+              onClick={(e) => {
+                e.currentTarget.blur();
+                onOpenStageSettings();
+              }}
+              disabled={stageLocked}
+              title="Configurações de palco (Áudio e MIDI)"
+              aria-label="Configurações de palco"
+            >
+              <Settings2 size={13} />
+            </button>
+          )}
           <button
             className={`btn btn-sm ${editing ? "btn-primary" : "btn-secondary"}`}
             style={{ height: 34, flexShrink: 0 }}
@@ -168,7 +244,7 @@ export const ShowSetlistPanel: React.FC<ShowSetlistPanelProps> = ({
               e.currentTarget.blur();
               setEditing((v) => !v);
             }}
-            disabled={!activeShow}
+            disabled={!activeShow || controlsLocked}
             title="Editar ordem, notas e divisores"
           >
             <Edit3 size={12} /> {editing ? "Concluir" : "Editar"}
@@ -192,29 +268,97 @@ export const ShowSetlistPanel: React.FC<ShowSetlistPanelProps> = ({
         )}
 
         {editing && activeShow && (
-          <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
-            <input
-              className="input"
-              value={activeShow.name}
-              maxLength={80}
-              aria-label="Nome do plano atual"
-              onChange={(e) => showMode.renameActiveShow(e.target.value)}
-              onBlur={() => {
-                if (!activeShow.name.trim()) {
-                  showMode.renameActiveShow("Plano de Show");
-                }
-              }}
-            />
-            <button
-              className="btn btn-danger btn-icon"
-              style={{ width: 34, height: 34, flexShrink: 0 }}
-              type="button"
-              onClick={() => void showMode.deleteActiveShow()}
-              title="Excluir este plano de show"
-            >
-              <Trash2 size={13} />
-            </button>
-          </div>
+          <>
+            <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+              <input
+                className="input"
+                value={activeShow.name}
+                maxLength={80}
+                aria-label="Nome do plano atual"
+                onChange={(e) => showMode.renameActiveShow(e.target.value)}
+                onBlur={() => {
+                  if (!activeShow.name.trim()) {
+                    showMode.renameActiveShow("Plano de Show");
+                  }
+                }}
+              />
+              <button
+                className="btn btn-danger btn-icon"
+                style={{ width: 34, height: 34, flexShrink: 0 }}
+                type="button"
+                disabled={controlsLocked}
+                onClick={() => void showMode.deleteActiveShow()}
+                title="Excluir este plano de show"
+              >
+                <Trash2 size={13} />
+              </button>
+            </div>
+            <div className="show-settings-card">
+              <div className="field">
+                <label>Nivelar volume do show</label>
+                <select
+                  className="select"
+                  value={activeShow.target_lufs ?? ""}
+                  onChange={(e) =>
+                    showMode.updateShowSettings(
+                      { target_lufs: e.target.value === "" ? null : Number(e.target.value) },
+                      "Alterar alvo de volume do show"
+                    )
+                  }
+                >
+                  <option value="">Desligado</option>
+                  <option value="-14">-14 LUFS (Equilibrado)</option>
+                  <option value="-12">-12 LUFS (Alto)</option>
+                  <option value="-10">-10 LUFS (Forte)</option>
+                </select>
+              </div>
+              <label className="checkbox-row">
+                <span>Avanço automático</span>
+                <input
+                  type="checkbox"
+                  checked={Boolean(activeShow.auto_advance)}
+                  onChange={(e) =>
+                    showMode.updateShowSettings(
+                      { auto_advance: e.target.checked },
+                      "Alternar avanço automático"
+                    )
+                  }
+                />
+              </label>
+              {activeShow.auto_advance && (
+                <div className="field">
+                  <label>Contagem entre músicas (s)</label>
+                  <input
+                    className="input input-mono"
+                    type="number"
+                    min={0}
+                    max={30}
+                    value={activeShow.auto_advance_countdown_sec ?? 4}
+                    onChange={(e) =>
+                      showMode.updateShowSettings(
+                        { auto_advance_countdown_sec: Math.max(0, Math.min(30, Number(e.target.value) || 0)) },
+                        "Alterar contagem entre músicas"
+                      )
+                    }
+                  />
+                </div>
+              )}
+              <label className="checkbox-row">
+                <span>Manter Click e Regência no pânico</span>
+                <input
+                  type="checkbox"
+                  checked={activeShow.keep_guides_on_panic !== false}
+                  onChange={(e) =>
+                    showMode.updateShowSettings(
+                      { keep_guides_on_panic: e.target.checked },
+                      "Alternar comportamento do pânico"
+                    )
+                  }
+                />
+              </label>
+              {backupActionsSlot}
+            </div>
+          </>
         )}
       </div>
 
@@ -334,7 +478,7 @@ export const ShowSetlistPanel: React.FC<ShowSetlistPanelProps> = ({
                         <button className="btn btn-secondary btn-icon" type="button" onClick={() => showMode.moveItem(item.id, 1)} disabled={idx === activeShow.items.length - 1}>
                           <ArrowDown size={11} />
                         </button>
-                        <button className="btn btn-danger btn-icon" type="button" onClick={() => showMode.removeItem(item.id)}>
+                        <button className="btn btn-danger btn-icon" type="button" onClick={() => showMode.removeItem(item.id)} disabled={controlsLocked}>
                           <Trash2 size={11} />
                         </button>
                       </div>
@@ -349,6 +493,10 @@ export const ShowSetlistPanel: React.FC<ShowSetlistPanelProps> = ({
               );
             }
 
+            const songOrder =
+              activeShow.items
+                .slice(0, idx + 1)
+                .filter((x) => x.type === "song").length;
             const proj = projectMap.get(item.project_id);
             const isMissing = !proj;
             const isCurrent = idx === activeItemIndex;
@@ -356,18 +504,27 @@ export const ShowSetlistPanel: React.FC<ShowSetlistPanelProps> = ({
             const bpm = proj ? (proj.regions[0]?.target_bpm ?? proj.average_bpm) : null;
             const itemHasOverride = Object.keys(item.mix_overrides || {}).length > 0;
             const itemIsUpdating = Boolean(busyProjectIds?.has(item.project_id));
+            const computedTrimDb = proj
+              ? computeShowTrimDb(
+                  proj.loudness_lufs,
+                  proj.true_peak_db,
+                  activeShow.target_lufs ?? null,
+                  item.manual_trim_db ?? 0
+                )
+              : 0;
 
             return (
               <div
                 key={item.id}
+                ref={isCurrent ? currentRowRef : undefined}
                 className={`show-song-row ${isCurrent ? "current" : ""} ${isQueued ? "queued" : ""} ${isMissing ? "missing" : ""}`}
                 onClick={() => {
-                  if (editing || isMissing) return;
+                  if (editing || isMissing || stageLocked) return;
                   onSelectSongItem(idx, item);
                 }}
               >
                 <div className="show-song-top">
-                  <span className="show-song-num">{idx + 1}</span>
+                  <span className="show-song-num">{songOrder}</span>
                   <div style={{ minWidth: 0, flex: 1 }}>
                     <div className="show-song-title">{proj?.title ?? (item.cached_title || "Música removida")}</div>
                     <div className="show-song-meta">
@@ -377,7 +534,16 @@ export const ShowSetlistPanel: React.FC<ShowSetlistPanelProps> = ({
                         <>
                           {item.key && <span className="show-chip key">{item.key}</span>}
                           {bpm !== null && <span className="show-chip">{Math.round(bpm)} BPM</span>}
+                          {proj && <span className="show-chip">{formatDurationShort(proj.total_duration_sec)}</span>}
                           {itemHasOverride && <span className="show-chip ov">Mix próprio</span>}
+                          {editing && proj && (
+                            <span
+                              className="show-chip"
+                              title="Volume analisado e ajuste automático aplicado"
+                            >
+                              {formatLufsBadge(proj.loudness_lufs, computedTrimDb)}
+                            </span>
+                          )}
                         </>
                       )}
                       {itemIsUpdating && <span className="show-chip ov">Atualizando...</span>}
@@ -387,7 +553,7 @@ export const ShowSetlistPanel: React.FC<ShowSetlistPanelProps> = ({
                   {!isCurrent && isQueued && <span className="show-status-pill next">PRÓXIMA</span>}
                 </div>
 
-                {!editing && item.notes && (
+                {!editing && !stageLocked && item.notes && (
                   <div className="show-song-notes">{item.notes}</div>
                 )}
 
@@ -396,11 +562,26 @@ export const ShowSetlistPanel: React.FC<ShowSetlistPanelProps> = ({
                     <div style={{ display: "flex", gap: 4 }}>
                       <input
                         className="input"
-                        style={{ width: 64, padding: "3px 6px", fontSize: 11 }}
+                        style={{ width: 58, padding: "3px 6px", fontSize: 11 }}
                         placeholder="Tom"
                         value={item.key ?? ""}
                         maxLength={16}
                         onChange={(e) => showMode.updateItemMeta(item.id, { key: e.target.value })}
+                      />
+                      <input
+                        className="input input-mono"
+                        style={{ width: 64, padding: "3px 6px", fontSize: 11 }}
+                        type="number"
+                        step={0.5}
+                        min={-18}
+                        max={12}
+                        title="Ajuste de volume (dB)"
+                        value={item.manual_trim_db ?? 0}
+                        onChange={(e) =>
+                          showMode.updateItemMeta(item.id, {
+                            manual_trim_db: Number(e.target.value) || 0,
+                          })
+                        }
                       />
                       <input
                         className="input"
@@ -503,6 +684,14 @@ export const ShowSetlistPanel: React.FC<ShowSetlistPanelProps> = ({
               <Plus size={13} />
             </button>
           </div>
+        </div>
+      )}
+      {(activeShow || (!stageLocked && backupActionsSlot)) && (
+        <div className="show-runtime-footer" style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+          {activeShow && (
+            <span>Restante no repertório: <strong>{formatDurationShort(setlistRemainingSec)}</strong></span>
+          )}
+          {!stageLocked && backupActionsSlot}
         </div>
       )}
     </aside>

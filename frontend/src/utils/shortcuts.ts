@@ -23,7 +23,8 @@ export const SHORTCUT_GROUPS: ShortcutGroup[] = [
       { id: "bar_next", keys: "→", comboIds: ["arrowright"], scope: "global", label: "Avançar 1 compasso" },
       { id: "bar_prev_4", keys: "Shift + ←", comboIds: ["shift+arrowleft"], scope: "global", label: "Voltar 4 compassos" },
       { id: "bar_next_4", keys: "Shift + →", comboIds: ["shift+arrowright"], scope: "global", label: "Avançar 4 compassos" },
-      { id: "loop", keys: "L", comboIds: ["l"], scope: "studio", label: "Repetir parte atual" },
+      { id: "panic_fade", keys: "Shift + Esc", comboIds: ["shift+escape"], scope: "global", label: "Pânico (fade de emergência)" },
+      { id: "loop", keys: "L", comboIds: ["l"], scope: "global", label: "Repetir parte atual" },
     ],
   },
   {
@@ -47,7 +48,7 @@ export const SHORTCUT_GROUPS: ShortcutGroup[] = [
       { id: "save_all", keys: "Ctrl + S", comboIds: ["mod+s"], scope: "studio", label: "Aplicar alterações pendentes" },
       { id: "new_cue", keys: "N", comboIds: ["n"], scope: "studio", label: "Inserir aviso livre no compasso" },
       { id: "delete_cue", keys: "Delete", comboIds: ["delete"], scope: "studio", label: "Remover aviso selecionado" },
-      { id: "escape", keys: "Esc", comboIds: ["escape"], scope: "global", label: "Cancelar arraste ou fechar janela" },
+      { id: "escape", keys: "Esc", comboIds: ["escape"], scope: "global", label: "Cancelar arraste, fechar janela ou sair de tela cheia" },
     ],
   },
   {

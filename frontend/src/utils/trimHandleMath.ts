@@ -153,14 +153,6 @@ export function computeTrimRunwayGeometry(input: TrimRunwayInput): TrimRunwayGeo
   if (isAddingNegBeats) {
     const addPx = (draftExtraBeats - committedExtraBeats) * firstBeatDur * zoomPps;
     draftStartCanvasX = Math.max(0, negRunwayPx - addPx);
-  } else if (isRemovingNegBeats) {
-    const remPx = (committedExtraBeats - draftExtraBeats) * firstBeatDur * zoomPps;
-    draftStartCanvasX = Math.min(draftEndCanvasX - 6, leftRunwayPx + remPx);
-  } else if (isRecoveringHead) {
-    const minQuantSec = Math.min(0, origSampleToQuantSec(0, input.anchors));
-    const span = Math.max(1e-4, Math.max(0, committedStartQuantSec) - minQuantSec);
-    const frac = Math.max(0, Math.min(1, (draftStartQuantSec - minQuantSec) / span));
-    draftStartCanvasX = negRunwayPx + frac * headOverhangPx;
   } else if (isCuttingMusic) {
     draftStartCanvasX = Math.max(
       leftRunwayPx,
@@ -169,6 +161,14 @@ export function computeTrimRunwayGeometry(input: TrimRunwayInput): TrimRunwayGeo
         leftRunwayPx + Math.max(input.countInDurationSec, draftStartQuantSec) * zoomPps
       )
     );
+  } else if (isRecoveringHead) {
+    const minQuantSec = Math.min(0, origSampleToQuantSec(0, input.anchors));
+    const span = Math.max(1e-4, Math.max(0, committedStartQuantSec) - minQuantSec);
+    const frac = Math.max(0, Math.min(1, (draftStartQuantSec - minQuantSec) / span));
+    draftStartCanvasX = negRunwayPx + frac * headOverhangPx;
+  } else if (isRemovingNegBeats) {
+    const remPx = (committedExtraBeats - draftExtraBeats) * firstBeatDur * zoomPps;
+    draftStartCanvasX = Math.min(draftEndCanvasX - 6, leftRunwayPx + remPx);
   }
 
   return {

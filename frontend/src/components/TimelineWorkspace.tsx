@@ -4,6 +4,7 @@ import type { MultitrackAudioEngine } from "../audio/MultitrackAudioEngine";
 import type { RegenciaSaveStatus } from "../hooks/useRegenciaAutoSave";
 import type {
   AppMode,
+  BlockSpan,
   ClickSettings,
   CueEvent,
   ProjectMap,
@@ -12,6 +13,12 @@ import type {
   TrackMixState,
   TrimSettings,
 } from "../types";
+import {
+  expandCountInSteps,
+  formatCountInCompactLabel,
+  getCountInSpanBeats,
+  getPatternBlockSpanSec,
+} from "../audio/countInPatterns";
 import { TrackHeader } from "./TrackHeader";
 import {
   barBeatToQuantTime,
@@ -48,6 +55,9 @@ interface TimelineWorkspaceProps {
   onSelectRegion: (id: string) => void;
   selectedCueId: string | null;
   onSelectCue: (id: string) => void;
+  outOfWindowCueIds?: string[];
+  suppressedCueIds?: string[];
+  blockSpansByCueId?: Record<string, BlockSpan>;
   onMoveCue?: (cueId: string, patch: Pick<CueEvent, "event_bar" | "event_beat" | "time_quant" | "speak_time_quant">) => void;
   onDragCuePreview?: (
     preview: {
@@ -95,6 +105,8 @@ interface TimelineWorkspaceProps {
 
 interface DragState {
   cueId: string;
+  cueKind: "spoken" | "count_in";
+  patternId: string | null;
   pointerId: number;
   startClientX: number;
   grabOffsetPx: number;
@@ -161,6 +173,9 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
   onSelectRegion,
   selectedCueId,
   onSelectCue,
+  outOfWindowCueIds = [],
+  suppressedCueIds = [],
+  blockSpansByCueId = {},
   onMoveCue,
   onDragCuePreview,
   regenciaSaveStatus = "idle",
@@ -557,11 +572,12 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         setDrag(null);
+        onDragCuePreview?.(null);
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [drag]);
+  }, [drag, onDragCuePreview]);
 
   const handleTimelineScroll = () => {
     if (scrollRef.current && headersRef.current) {
@@ -609,24 +625,52 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
     return { rawPath, quantPath, minBpm, maxBpm };
   }, [project.bpm_curve, project.regions, zoomPps]);
 
+  const outCueSet = useMemo(() => new Set(outOfWindowCueIds), [outOfWindowCueIds]);
+  const suppressedCueSet = useMemo(() => new Set(suppressedCueIds), [suppressedCueIds]);
+  const dormantCountInCount = useMemo(
+    () => project.cues.filter((c) => c.enabled && c.cue_kind === "count_in" && outCueSet.has(c.id)).length,
+    [project.cues, outCueSet]
+  );
+
   const laidOutCues = useMemo(() => {
     const sorted = [...project.cues].sort((a, b) => a.time_quant - b.time_quant);
-    const rowLastX = [-999, -999, -999];
+    const rowLastX: number[] = [-999, -999, -999];
     return sorted.map((cue) => {
-      const x = cue.time_quant * zoomPps;
-      const approxWidth = Math.max(68, cue.display_label.length * 6.8 + 26);
+      const isCountIn = cue.cue_kind === "count_in";
+      const spanInfo = isCountIn
+        ? getPatternBlockSpanSec(
+            cue.event_bar,
+            cue.event_beat,
+            cue.count_in_pattern,
+            project.regions,
+            (bar, beat, regs) => barBeatToQuantTime(bar, beat, regs, false)
+          )
+        : null;
+      const recordedSpan = blockSpansByCueId[cue.id];
+      const startSec = recordedSpan ? recordedSpan.start_sec : spanInfo ? spanInfo.startSec : cue.time_quant;
+      const endSec = recordedSpan ? recordedSpan.end_sec : spanInfo ? spanInfo.endSec : cue.time_quant;
+      const x = Math.max(0, startSec) * zoomPps;
+      const approxWidth = isCountIn
+        ? Math.max(36, Math.max(0, endSec - Math.max(0, startSec)) * zoomPps)
+        : Math.max(68, cue.display_label.length * 6.8 + 26);
       let row = 0;
       const freeRow = rowLastX.findIndex((lastX) => x >= lastX + 6);
       if (freeRow >= 0) {
         row = freeRow;
       } else {
-        row = rowLastX.indexOf(Math.min(...rowLastX));
+        rowLastX.push(-999);
+        row = rowLastX.length - 1;
       }
       rowLastX[row] = x + approxWidth;
-      return { cue, x, speakX: cue.speak_time_quant * zoomPps, row };
+      return { cue, x, width: approxWidth, speakX: Math.max(0, cue.speak_time_quant) * zoomPps, row, spanInfo };
     });
-  }, [project.cues, zoomPps]);
+  }, [project.cues, project.regions, zoomPps, blockSpansByCueId]);
 
+  const cueRowCount = useMemo(
+    () => Math.max(3, laidOutCues.reduce((mx, item) => Math.max(mx, item.row + 1), 3)),
+    [laidOutCues]
+  );
+  const cuesLaneHeight = Math.max(76, cueRowCount * 23 + 7);
   const canDragCues = !isShow && !regionsDirty && Boolean(onMoveCue);
 
   const handleCuePointerDown = (
@@ -642,12 +686,14 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
     e.currentTarget.setPointerCapture(e.pointerId);
     setDrag({
       cueId: cue.id,
+      cueKind: cue.cue_kind === "count_in" ? "count_in" : "spoken",
+      patternId: cue.count_in_pattern ?? null,
       pointerId: e.pointerId,
       startClientX: e.clientX,
       grabOffsetPx: canvasX - cueX,
       moved: false,
       frozenRow: row,
-      leadBeats: cue.lead_beats,
+      leadBeats: cue.cue_kind === "count_in" ? 0 : cue.lead_beats,
       previewBar: cue.event_bar,
       previewBeat: cue.event_beat,
       previewTimeQuant: cue.time_quant,
@@ -667,17 +713,26 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
     if (!drag.moved && dx < 5) return;
 
     const rect = sc.getBoundingClientRect();
+    // Horizontal edge auto-scroll matching trim and click-stop drags
+    const edgeMargin = 48;
+    if (e.clientX > rect.right - edgeMargin) {
+      sc.scrollLeft += Math.min(28, (e.clientX - (rect.right - edgeMargin)) * 0.65);
+    } else if (e.clientX < rect.left + edgeMargin) {
+      sc.scrollLeft = Math.max(0, sc.scrollLeft - Math.min(28, ((rect.left + edgeMargin) - e.clientX) * 0.65));
+    }
+
     const canvasX = e.clientX - rect.left + sc.scrollLeft - leftRunwayPx - drag.grabOffsetPx;
     const snapped = quantTimeToSnappedBarBeat(
       canvasX / zoomPps,
       project.regions,
       project.total_duration_sec,
-      drag.leadBeats
+      drag.leadBeats,
+      committedLeadInBeats
     );
-    const drawX = snapped.time_quant * zoomPps;
-    const rowTop = drag.frozenRow === 0 ? 4 : drag.frozenRow === 1 ? 27 : 50;
+    const drawX = Math.max(0, snapped.time_quant) * zoomPps;
+    const rowTop = drag.frozenRow * 23 + 4;
     const cuesRowTop = rect.top + 130 - sc.scrollTop; // 30 ruler + 46 regions + 54 bpm
-    const hudLeft = Math.max(rect.left + 104, Math.min(rect.right - 104, rect.left + leftRunwayPx + drawX - sc.scrollLeft));
+    const hudLeft = Math.max(rect.left + 124, Math.min(rect.right - 124, rect.left + leftRunwayPx + drawX - sc.scrollLeft));
     const hudBelow = drag.frozenRow === 0 || cuesRowTop + rowTop - 8 < rect.top + 28;
     const hudTop = hudBelow ? cuesRowTop + rowTop + 24 : cuesRowTop + rowTop - 6;
 
@@ -734,7 +789,7 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
   };
 
   const anySolo = useMemo(() => Object.values(mixStates).some((m) => m.solo), [mixStates]);
-  const totalCanvasHeight = 30 + 46 + 54 + 76 + project.tracks.length * 68;
+  const totalCanvasHeight = 30 + 46 + 54 + cuesLaneHeight + project.tracks.length * 68;
   const leadInBars = project.lead_in_bars ?? project.count_in_bars;
   const announceBars = project.announcement_bars ?? 0;
   const leadInBadgeText = useMemo(() => {
@@ -753,8 +808,9 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
       return { bars, beats };
     }
     const bar1Sec = project.count_in_duration_sec;
-    const spokenActive =
-      Boolean(project.config.regencia.include_count_in) && committedLeadInBeats >= nBeats;
+    const hasCountInAtMinus1 = project.cues.some(
+      (c) => c.enabled && c.cue_kind === "count_in" && c.event_bar === -1 && c.event_beat === 1 && !outCueSet.has(c.id)
+    );
     for (let k = committedLeadInBeats; k >= 1; k--) {
       const t = Math.max(0, bar1Sec - k * firstBeatDur);
       beats.push(t);
@@ -762,7 +818,7 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
       const isFirstBeat = k === committedLeadInBeats;
       if (isDownbeat || isFirstBeat) {
         const { bar, beat } = beatsBeforeBar1ToBarBeat(k, nBeats);
-        const isCount = spokenActive && bar === -1 && beat === 1;
+        const isCount = hasCountInAtMinus1 && bar === -1 && beat === 1;
         const isAnnounce = announceBars > 0 && t < (project.count_in_start_sec ?? bar1Sec) - 0.05 && bar < -1;
         bars.push({
           t,
@@ -775,7 +831,7 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
       }
     }
     return { bars, beats };
-  }, [firstReg, committedLeadInBeats, firstBeatDur, project.count_in_duration_sec, project.config.regencia.include_count_in, nBeats, announceBars, project.count_in_start_sec]);
+  }, [firstReg, committedLeadInBeats, firstBeatDur, project.count_in_duration_sec, project.cues, outCueSet, nBeats, announceBars, project.count_in_start_sec]);
 
   const runwayBeatXs = useMemo(() => {
     if (isShow || negRunwayPx <= 2 || firstBeatDur <= 0) return [] as Array<{ x: number; label: string; isDownbeat: boolean }>;
@@ -836,7 +892,7 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
             Compassos: <strong>{project.total_bars}</strong>
           </span>
           <span className="badge-stat">
-            Avisos: <strong>{project.cues.filter((c) => c.enabled).length}</strong>
+            Avisos: <strong>{project.cues.filter((c) => c.enabled && !outCueSet.has(c.id)).length}</strong>
           </span>
           {!isShow && regionsDirty && (
             <div className="regions-lock-inline">
@@ -874,12 +930,12 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
               <span
                 className="status-pill warn"
                 title={
-                  draftExtraBeats !== committedExtraBeats
+                  !isCuttingMusic && draftExtraBeats !== committedExtraBeats
                     ? "Aplique para renderizar e ouvir a margem inicial extra"
                     : "Aplique ou cancele o ajuste de início e fim"
                 }
               >
-                {draftExtraBeats !== committedExtraBeats ? "Margem extra pendente" : "Início/fim alterado"}
+                {!isCuttingMusic && draftExtraBeats !== committedExtraBeats ? "Margem extra pendente" : "Início/fim alterado"}
               </span>
               {onApplyTrim && (
                 <button
@@ -1066,7 +1122,7 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
               <span style={{ color: "#10b981" }}>━ Alinhado</span>
             </div>
           </div>
-          <div className="lane-header cues-h">
+          <div className="lane-header cues-h" style={{ height: cuesLaneHeight, minHeight: cuesLaneHeight }}>
             <span style={{ display: "flex", alignItems: "center", gap: 6 }}>
               <Mic size={12} color="#38bdf8" /> Mapa de Regência
             </span>
@@ -1148,7 +1204,10 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
                 className="trim-curtain head"
                 style={{
                   left: leftRunwayPx,
-                  width: Math.max(0, draftStartCanvasX - leftRunwayPx),
+                  width: Math.min(
+                    Math.max(0, draftStartCanvasX - leftRunwayPx),
+                    Math.max(0, (committedExtraBeats - draftExtraBeats) * firstBeatDur * zoomPps)
+                  ),
                   height: totalCanvasHeight,
                 }}
               />
@@ -1230,7 +1289,9 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
                 >
                   <div className="trim-handle-grip">INÍCIO</div>
                   {trimDrag?.side === "start" && (
-                    <div className={`trim-handle-hud ${draftStartCanvasX < 120 ? "align-left" : ""}`}>
+                    <div
+                      className={`trim-handle-hud ${draftStartCanvasX - (scrollRef.current?.scrollLeft ?? leftRunwayPx) < 120 ? "align-left" : ""}`}
+                    >
                       {startHudLabel}
                     </div>
                   )}
@@ -1453,17 +1514,82 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
               </svg>
             </div>
 
-            <div className="lane-row cues-row">
-              {laidOutCues.map(({ cue, x, speakX, row }) => {
+            <div className="lane-row cues-row" style={{ height: cuesLaneHeight }}>
+              {dormantCountInCount > 0 && !isShow && (
+                <button
+                  type="button"
+                  className="dormant-countin-chip"
+                  onClick={() => {
+                    const firstDormant = project.cues.find(
+                      (c) => c.enabled && c.cue_kind === "count_in" && outCueSet.has(c.id)
+                    );
+                    if (firstDormant) onSelectCue(firstDormant.id);
+                  }}
+                  title="Selecionar contagem fora do trecho ativo"
+                >
+                  {dormantCountInCount === 1
+                    ? "← 1 contagem fora do início"
+                    : `← ${dormantCountInCount} contagens fora do início`}
+                </button>
+              )}
+              {laidOutCues.map(({ cue, x, width, speakX, row }) => {
+                const isCountIn = cue.cue_kind === "count_in";
+                const isOut = outCueSet.has(cue.id);
+                const isSup = suppressedCueSet.has(cue.id);
                 const isDragging = drag?.cueId === cue.id && drag.moved;
-                const drawX = isDragging ? px(drag.previewTimeQuant) : x;
-                const drawSpeakX = isDragging ? px(drag.previewSpeakQuant) : speakX;
+                const drawSpanInfo =
+                  isCountIn && isDragging
+                    ? getPatternBlockSpanSec(
+                        drag.previewBar,
+                        drag.previewBeat,
+                        cue.count_in_pattern,
+                        project.regions,
+                        (bar, beat, regs) => barBeatToQuantTime(bar, beat, regs, false)
+                      )
+                    : isCountIn
+                      ? getPatternBlockSpanSec(
+                          cue.event_bar,
+                          cue.event_beat,
+                          cue.count_in_pattern,
+                          project.regions,
+                          (bar, beat, regs) => barBeatToQuantTime(bar, beat, regs, false)
+                        )
+                      : null;
+                const drawX = isDragging ? px(Math.max(0, drag.previewTimeQuant)) : x;
+                const drawWidth =
+                  isCountIn && drawSpanInfo
+                    ? Math.max(36, Math.max(0, drawSpanInfo.endSec - Math.max(0, isDragging ? drag.previewTimeQuant : drawSpanInfo.startSec)) * zoomPps)
+                    : width;
+                const drawSpeakX = isDragging ? px(Math.max(0, drag.previewSpeakQuant)) : speakX;
                 const drawRow = isDragging ? drag.frozenRow : row;
                 const isSel = !isShow && cue.id === selectedCueId;
-                const rowTop = drawRow === 0 ? 4 : drawRow === 1 ? 27 : 50;
+                const rowTop = drawRow * 23 + 4;
+                const stepTicks =
+                  isCountIn && drawSpanInfo
+                    ? expandCountInSteps(
+                        cue.count_in_pattern,
+                        (
+                          project.regions.find(
+                            (r) => (isDragging ? drag.previewBar : cue.event_bar) >= r.start_bar && (isDragging ? drag.previewBar : cue.event_bar) < r.end_bar
+                          ) ?? project.regions[0]
+                        )?.time_signature_num ?? nBeats
+                      )
+                    : [];
+                const spanBeatsVal = drawSpanInfo?.spanBeats ?? getCountInSpanBeats(cue.count_in_pattern, nBeats);
+                const countInLabel = isCountIn
+                  ? formatCountInCompactLabel(
+                      cue.count_in_pattern,
+                      (
+                        project.regions.find(
+                          (r) => (isDragging ? drag.previewBar : cue.event_bar) >= r.start_bar && (isDragging ? drag.previewBar : cue.event_bar) < r.end_bar
+                        ) ?? project.regions[0]
+                      )?.time_signature_num ?? nBeats,
+                      drawWidth
+                    )
+                  : cue.display_label;
                 return (
                   <React.Fragment key={cue.id}>
-                    {cue.enabled && drawX > drawSpeakX + 4 && (
+                    {!isCountIn && cue.enabled && drawX > drawSpeakX + 4 && (
                       <div
                         style={{
                           position: "absolute",
@@ -1478,12 +1604,15 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
                     )}
                     <button
                       type="button"
-                      className={`cue-flag cue-cat-${cue.category} ${isSel ? "selected" : ""} ${
+                      className={`cue-flag cue-cat-${cue.category} ${isCountIn ? "cue-count-in-capsule" : ""} ${
+                        isOut ? "cue-out-of-window" : ""
+                      } ${isSup ? "cue-conflict" : ""} ${isSel ? "selected" : ""} ${
                         !cue.enabled ? "disabled" : ""
                       } ${isDragging ? "dragging" : ""} ${canDragCues ? "draggable" : ""}`}
                       style={{
                         left: Math.max(2, drawX - 2),
                         top: rowTop,
+                        width: isCountIn ? drawWidth : undefined,
                         transition: isDragging ? "none" : undefined,
                       }}
                       onPointerDown={(e) => handleCuePointerDown(e, cue, x, row)}
@@ -1500,18 +1629,43 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
                       title={
                         regionsDirty && !isShow
                           ? "Aplique as regiões antes de arrastar avisos."
-                          : `${cue.text} · Compasso ${cue.event_bar}:${cue.event_beat} (fala ${cue.lead_beats} tempos antes)`
+                          : isCountIn && drawSpanInfo
+                            ? `${cue.text} · ${cue.event_bar}:${cue.event_beat} → ${drawSpanInfo.endBar}:${drawSpanInfo.endBeat} (${spanBeatsVal}t)${isOut ? " · Fora do trecho ativo" : ""}`
+                            : `${cue.text} · Compasso ${cue.event_bar}:${cue.event_beat} (fala ${cue.lead_beats} tempos antes)${isSup ? " · Ocultado por contagem" : isOut ? " · Fora do trecho ativo" : ""}`
                       }
                     >
+                      {isCountIn &&
+                        spanBeatsVal > 0 &&
+                        stepTicks.slice(1).map((st, tIdx) => (
+                          <span
+                            key={`tick-${cue.id}-${tIdx}`}
+                            className="cue-count-in-tick"
+                            style={{ left: `${Math.min(98, (st.beat_offset / spanBeatsVal) * 100)}%` }}
+                          />
+                        ))}
                       {canDragCues && <GripVertical size={9} style={{ opacity: 0.65, flexShrink: 0 }} />}
-                      <span>{cue.display_label}</span>
+                      <span style={{ position: "relative", zIndex: 1 }}>{countInLabel}</span>
                     </button>
                     {isDragging && (() => {
+                      if (isCountIn && drawSpanInfo) {
+                        const crossesBar1 = drag.previewBar < 0 && drawSpanInfo.endBar >= 1;
+                        const atLeftEdge = committedLeadInBeats > 0 && drag.previewTimeQuant <= 0.02;
+                        return (
+                          <div
+                            className={`cue-drag-hud ${drag.hudBelow ? "below" : ""}`}
+                            style={{ left: drag.hudLeft, top: drag.hudTop }}
+                          >
+                            Contagem: {drag.previewBar}:{drag.previewBeat} → {drawSpanInfo.endBar}:{drawSpanInfo.endBeat} ({spanBeatsVal} tempos{crossesBar1 ? " · cruza compasso 1" : ""})
+                            {atLeftEdge ? ' · Arraste "INÍCIO" para abrir mais compassos' : ""}
+                          </div>
+                        );
+                      }
                       const speakSnap = quantTimeToSnappedBarBeat(
                         drag.previewSpeakQuant,
                         project.regions,
                         project.total_duration_sec,
-                        0
+                        0,
+                        committedLeadInBeats
                       );
                       return (
                         <div

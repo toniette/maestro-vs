@@ -26,6 +26,7 @@ interface ExportInspectorProps {
   readOnly?: boolean;
   lastExport: ExportResponse | null;
   globalTrackTrimDb?: number;
+  showVsTrimDb?: number;
   onChangeGlobalTrackTrimDb?: (db: number) => void;
   onChangeClickSettings: (s: ClickSettings) => void;
   onChangeTrimSettings: (t: TrimSettings) => void;
@@ -48,6 +49,7 @@ export const ExportInspector: React.FC<ExportInspectorProps> = ({
   readOnly = false,
   lastExport,
   globalTrackTrimDb = -6,
+  showVsTrimDb = 0,
   onChangeGlobalTrackTrimDb,
   onChangeClickSettings,
   onChangeTrimSettings,
@@ -62,6 +64,7 @@ export const ExportInspector: React.FC<ExportInspectorProps> = ({
   const [includeCombinedGuide, setIncludeCombinedGuide] = useState<boolean>(true);
   const [includeVsMix, setIncludeVsMix] = useState<boolean>(true);
   const [excludeVocalsFromMix, setExcludeVocalsFromMix] = useState<boolean>(true);
+  const [applyShowTrimOnExport, setApplyShowTrimOnExport] = useState<boolean>(false);
   const trackIdsKey = project.tracks.map((t) => t.id).join(",");
   const hasVocalsTrack = project.tracks.some((t) => t.id === "vocals");
   const isSingleMusicTrack = project.import_mode === "single_unseparated";
@@ -110,6 +113,7 @@ export const ExportInspector: React.FC<ExportInspectorProps> = ({
       include_vs_mix: includeVsMix,
       exclude_vocals_from_vs_mix: excludeVocalsFromMix,
       track_gains: gains,
+      vs_trim_db: applyShowTrimOnExport ? showVsTrimDb : 0,
       as_zip: !outputDir,
     });
   };
@@ -317,6 +321,18 @@ export const ExportInspector: React.FC<ExportInspectorProps> = ({
                 type="checkbox"
                 checked={excludeVocalsFromMix}
                 onChange={(e) => setExcludeVocalsFromMix(e.target.checked)}
+              />
+            </label>
+          )}
+          {showVsTrimDb !== 0 && (
+            <label className="checkbox-row">
+              <span>
+                Aplicar ajuste de volume do show ({showVsTrimDb > 0 ? `+${showVsTrimDb.toFixed(1)}` : showVsTrimDb.toFixed(1)} dB)
+              </span>
+              <input
+                type="checkbox"
+                checked={applyShowTrimOnExport}
+                onChange={(e) => setApplyShowTrimOnExport(e.target.checked)}
               />
             </label>
           )}

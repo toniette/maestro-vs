@@ -33,7 +33,8 @@ export function recomputeCuesForRegions(
   regions: TempoRegion[]
 ): CueEvent[] {
   return cues.map((cue) => {
-    const times = computeCueTimes(cue.event_bar, cue.event_beat, cue.lead_beats, regions);
+    const leadBeats = cue.cue_kind === "count_in" ? 0 : cue.lead_beats;
+    const times = computeCueTimes(cue.event_bar, cue.event_beat, leadBeats, regions);
     return {
       ...cue,
       time_quant: times.time_quant,

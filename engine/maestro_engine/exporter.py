@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import zipfile
 from pathlib import Path
 from typing import Dict, List, Tuple
@@ -9,6 +10,7 @@ import numpy as np
 
 from .audio_io import compute_linked_gain, load_audio_stereo, pad_or_trim, save_audio_wav
 from .models import ExportRequest, ProjectMap
+from .pitch_transposer import resolve_track_wav_for_transpose
 from .stems_catalog import EXPORT_FILE_NAMING, MUSICAL_TRACK_IDS, SIMPLE_MUSIC_ID
 
 
@@ -26,7 +28,7 @@ def export_project_multitrack(
     """
     tracks_dir = project_dir / "tracks"
     if request.output_dir:
-        out_dir = Path(request.output_dir)
+        out_dir = Path(request.output_dir).resolve()
     else:
         safe_title = "".join(c if c.isalnum() or c in " _-" else "_" for c in project_map.title).strip() or "VS_Projeto"
         out_dir = project_dir / "exports" / f"{safe_title}_VS"
@@ -44,9 +46,27 @@ def export_project_multitrack(
     loaded: Dict[str, np.ndarray] = {}
     max_len = 0
 
+    req_transpose = int(getattr(request, "transpose_semitones", 0) or 0)
+    req_transpose_drums = bool(getattr(request, "transpose_drums", False))
+    if req_transpose != 0:
+        from .pitch_transposer import get_transposition_dir
+        tdir = get_transposition_dir(project_dir, req_transpose, transpose_drums=req_transpose_drums)
+        if not tdir.exists():
+            raise FileNotFoundError(
+                f"Tom {req_transpose:+d} ainda não preparado para exportação. Gere o tom antes de exportar."
+            )
+
     for track_info in project_map.tracks:
         if track_info.id == "regencia" and use_original_regencia:
             wav_path = tracks_dir / "regencia_original.wav"
+        elif req_transpose != 0:
+            wav_path = resolve_track_wav_for_transpose(
+                project_dir,
+                project_map,
+                track_info.id,
+                req_transpose,
+                transpose_drums=req_transpose_drums,
+            )
         else:
             wav_path = tracks_dir / track_info.filename
         if not wav_path.exists():
@@ -65,9 +85,33 @@ def export_project_multitrack(
 
     exported_files: List[str] = []
 
-    # Compute single linked gain across exported musical tracks so relative balance stays intact
+    # Compute unified export gain across musical stems and 10_VS_Mix_Sem_Click.wav
     exported_stem_keys = [sk for sk in MUSICAL_TRACK_IDS if sk in loaded and sk in request.include_tracks]
     linked_gain, _ = compute_linked_gain(loaded, ceiling=0.966, stem_keys=exported_stem_keys)
+    requested_trim_scale = 10.0 ** (float(getattr(request, "vs_trim_db", 0.0) or 0.0) / 20.0)
+
+    stem_peak = max(
+        (float(np.max(np.abs(loaded[sk]))) for sk in exported_stem_keys if loaded[sk].size),
+        default=0.0,
+    )
+    safe_sum_headroom_scale = (0.966 / stem_peak) if stem_peak > 1e-6 else linked_gain
+
+    vs_mix_buf: np.ndarray | None = None
+    if request.include_vs_mix and exported_stem_keys:
+        tmp_mix = np.zeros((2, max_len), dtype=np.float32)
+        has_any_in_mix = False
+        for sk in exported_stem_keys:
+            if sk == "vocals" and request.exclude_vocals_from_vs_mix:
+                continue
+            tmp_mix += loaded[sk]
+            has_any_in_mix = True
+        if has_any_in_mix:
+            vs_mix_buf = tmp_mix
+            mix_peak = float(np.max(np.abs(vs_mix_buf))) if vs_mix_buf.size else 0.0
+            if mix_peak > 1e-6:
+                safe_sum_headroom_scale = min(safe_sum_headroom_scale, 0.966 / mix_peak)
+
+    export_gain_scale = min(requested_trim_scale, safe_sum_headroom_scale) if request.vs_trim_db else linked_gain
 
     # 1) Individual selected tracks
     for tid in request.include_tracks:
@@ -81,49 +125,42 @@ def export_project_multitrack(
                     sr=sr,
                     bit_depth=bit_depth,
                     peak_limit=False,
-                    gain_scale=linked_gain,
+                    gain_scale=export_gain_scale,
                     mono=is_mono,
                 )
             else:
                 save_audio_wav(out_dir / fname, loaded[tid], sr=sr, bit_depth=bit_depth, peak_limit=True)
             exported_files.append(fname)
 
-    # 2) Combined Guide track (03_Click_e_Regencia.wav)
+    # 2) Combined Guide track (03_Click_e_Regencia.wav) — unity sum (volumes already baked)
     if request.include_combined_guide and ("click" in loaded or "regencia" in loaded):
         guide_mix = np.zeros((2, max_len), dtype=np.float32)
         if "click" in loaded:
-            guide_mix += loaded["click"] * 0.85
+            guide_mix += loaded["click"]
         if "regencia" in loaded:
-            guide_mix += loaded["regencia"] * 0.95
+            guide_mix += loaded["regencia"]
         fname = "03_Click_e_Regencia.wav"
         save_audio_wav(out_dir / fname, guide_mix, sr=sr, bit_depth=bit_depth, peak_limit=True)
         exported_files.append(fname)
 
     # 3) Combined VS Mix without click/regência (10_VS_Mix_Sem_Click.wav)
-    if request.include_vs_mix and exported_stem_keys:
-        vs_mix = np.zeros((2, max_len), dtype=np.float32)
-        has_any_in_mix = False
-        for sk in exported_stem_keys:
-            if sk == "vocals" and request.exclude_vocals_from_vs_mix:
-                continue
-            vs_mix += loaded[sk]
-            has_any_in_mix = True
-        if has_any_in_mix:
-            fname = "10_VS_Mix_Sem_Click.wav"
-            is_single_mono_mix = (
-                export_mono_music
-                and len(exported_stem_keys) == 1
-                and exported_stem_keys[0] == SIMPLE_MUSIC_ID
-            )
-            save_audio_wav(
-                out_dir / fname,
-                vs_mix,
-                sr=sr,
-                bit_depth=bit_depth,
-                peak_limit=True,
-                mono=is_single_mono_mix,
-            )
-            exported_files.append(fname)
+    if vs_mix_buf is not None:
+        fname = "10_VS_Mix_Sem_Click.wav"
+        is_single_mono_mix = (
+            export_mono_music
+            and len(exported_stem_keys) == 1
+            and exported_stem_keys[0] == SIMPLE_MUSIC_ID
+        )
+        save_audio_wav(
+            out_dir / fname,
+            vs_mix_buf,
+            sr=sr,
+            bit_depth=bit_depth,
+            peak_limit=True,
+            gain_scale=export_gain_scale,
+            mono=is_single_mono_mix,
+        )
+        exported_files.append(fname)
 
     # 4) Export clean JSON Song Map (mapa_vs.json)
     map_payload = project_map.model_dump()

@@ -183,7 +183,7 @@ def test_lead_in_planner_oq2_c_combinations_and_anti_beep():
     assert p_two_long.reused_bars == 1 and p_two_long.extra_announcement_bars == 1
     assert p_two_long.total_lead_in_bars == 3
 
-    # 5) count_in=2, include_count_in=False -> reuses BOTH bars without expanding
+    # 5) Wave 1 decouples plan_lead_in() from include_count_in: always reserves 1 bar when count_in_bars >= 1
     p_two_nocount = plan_lead_in(
         ClickSettings(count_in_bars=2),
         RegenciaSettings(include_count_in=False, announce_track_name=True, track_name_text="Título Bem Longo"),
@@ -191,8 +191,8 @@ def test_lead_in_planner_oq2_c_combinations_and_anti_beep():
         sr,
         measure_tts_fn=_measure_long,
     )
-    assert p_two_nocount.reused_bars == 2 and p_two_nocount.extra_announcement_bars == 0
-    assert p_two_nocount.total_lead_in_bars == 2
+    assert p_two_nocount.reused_bars == 1 and p_two_nocount.extra_announcement_bars == 1
+    assert p_two_nocount.total_lead_in_bars == 3
 
     # 6) Anti-beep fallback suppresses announcement and emits warning
     p_beep = plan_lead_in(
@@ -527,7 +527,7 @@ def test_v2_to_v3_migration_is_noop():
         "config": {"separation_engine": "bs_roformer_cascade", "click": {"count_in_bars": 2}},
     }
     migrated = migrate_project_map(v2)
-    assert migrated["schema_version"] == 4
+    assert migrated["schema_version"] == 5
     assert migrated["config"]["trim"]["enabled"] is False
     assert migrated["config"]["trim"]["extra_head_beats"] == 0
     assert migrated["config"]["regencia"]["announce_track_name"] is False

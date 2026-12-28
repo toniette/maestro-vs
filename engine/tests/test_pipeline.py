@@ -163,6 +163,7 @@ def test_regencia_falls_back_from_invalid_voice_to_neural(tmp_path: Path, monkey
         return False
 
     monkeypatch.setattr(rg, "_synth_edge_tts_to_wav", _fake_edge_tts)
+    rg._POLISHED_CLIP_CACHE.clear()
 
     clip = rg.synthesize_cue_phrase(
         text="Refrão",

@@ -106,6 +106,7 @@ const SUB_STAGE_LABELS: Record<string, string> = {
   loading_model: "Analisando música",
   separating: "Separando instrumentos",
   quantizing: "Ajustando andamento",
+  transposing: "Ajustando tom",
   rendering_guides: "Gerando Click e Regência",
   cancelling: "Cancelando...",
   cancelled: "Cancelado",

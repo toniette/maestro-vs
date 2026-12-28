@@ -33,7 +33,8 @@ export function formatNegativeBarBeat(bar: number, beat: number): string {
 export function barBeatToQuantTime(
   bar: number,
   beat: number,
-  regions: TempoRegion[]
+  regions: TempoRegion[],
+  clampZero = true
 ): number {
   if (!regions.length) return 0;
   for (const reg of regions) {
@@ -52,7 +53,8 @@ export function barBeatToQuantTime(
       bar < 0
         ? (-bar) * first.time_signature_num - (beat - 1)
         : (first.start_bar - bar) * first.time_signature_num - (beat - 1);
-    return Number(Math.max(0, first.start_time_quant - beatsBefore * beatDur).toFixed(4));
+    const tVal = first.start_time_quant - beatsBefore * beatDur;
+    return Number((clampZero ? Math.max(0, tVal) : tVal).toFixed(4));
   }
 
   const last = regions[regions.length - 1];
@@ -67,25 +69,28 @@ export function computeCueTimes(
   leadBeats: number,
   regions: TempoRegion[]
 ): { time_quant: number; speak_time_quant: number } {
-  const timeQuant = barBeatToQuantTime(bar, beat, regions);
+  if (!regions.length) return { time_quant: 0, speak_time_quant: 0 };
+  const timeQuant = barBeatToQuantTime(bar, beat, regions, false);
+  const first = regions[0];
   const targetReg =
     regions.find((r) => bar >= r.start_bar && bar < r.end_bar) ??
-    regions[regions.length - 1];
+    (bar < first.start_bar ? first : regions[regions.length - 1]);
   const beatDur = targetReg ? 60 / Math.max(30, targetReg.target_bpm) : 0.5;
-  const speakQuant = Number(Math.max(0, timeQuant - Math.max(0, leadBeats) * beatDur).toFixed(4));
+  const speakQuant = Number((timeQuant - Math.max(0, leadBeats) * beatDur).toFixed(4));
   return { time_quant: timeQuant, speak_time_quant: speakQuant };
 }
 
 /**
  * Inverse map from quantized timeline seconds to the nearest whole beat (1..time_signature_num),
  * handling multi-BPM / multi-meter regions, boundary rollover into the next region's downbeat,
- * and strict clamping inside [Bar 1 Beat 1, totalDurationSec - 0.01).
+ * and optional zero-less negative lead-in bars (when leadInBeats > 0).
  */
 export function quantTimeToSnappedBarBeat(
   tSec: number,
   regions: TempoRegion[],
   totalDurationSec: number,
-  leadBeats = 2
+  leadBeats = 2,
+  leadInBeats = 0
 ): SnappedBarBeat {
   if (!regions.length) {
     return { event_bar: 1, event_beat: 1, time_quant: 0, speak_time_quant: 0 };
@@ -93,9 +98,27 @@ export function quantTimeToSnappedBarBeat(
 
   const first = regions[0];
   const last = regions[regions.length - 1];
-  const minT = first.start_time_quant;
+  const safeLeadInBeats = Math.max(0, Math.round(leadInBeats || 0));
+  const beatDurFirst = 60 / Math.max(30, first.target_bpm);
+  const minT =
+    safeLeadInBeats > 0
+      ? Math.max(0, first.start_time_quant - safeLeadInBeats * beatDurFirst)
+      : first.start_time_quant;
   const maxT = Math.max(minT, Math.min(last.end_time_quant, totalDurationSec - 0.01));
   const clamped = Math.max(minT, Math.min(maxT - 1e-6, tSec));
+
+  // Negative lead-in region (zero-less ..., -2, -1)
+  if (safeLeadInBeats > 0 && clamped < first.start_time_quant - 1e-6) {
+    const rawBeatsBefore = (first.start_time_quant - clamped) / beatDurFirst;
+    const snappedBefore = Math.max(1, Math.min(safeLeadInBeats, Math.round(rawBeatsBefore)));
+    if (rawBeatsBefore < 0.5) {
+      const { time_quant, speak_time_quant } = computeCueTimes(first.start_bar, 1, leadBeats, regions);
+      return { event_bar: first.start_bar, event_beat: 1, time_quant, speak_time_quant };
+    }
+    const neg = beatsBeforeBar1ToBarBeat(snappedBefore, first.time_signature_num);
+    const { time_quant, speak_time_quant } = computeCueTimes(neg.bar, neg.beat, leadBeats, regions);
+    return { event_bar: neg.bar, event_beat: neg.beat, time_quant, speak_time_quant };
+  }
 
   let regIdx = regions.findIndex(
     (r) => clamped >= r.start_time_quant - 1e-6 && clamped < r.end_time_quant
@@ -134,7 +157,7 @@ export function quantTimeToSnappedBarBeat(
     if (targetBeat > 1) {
       targetBeat -= 1;
     } else {
-      targetBar -= 1;
+      targetBar = targetBar === 1 ? -1 : targetBar - 1;
       const prevReg =
         regions.find((r) => targetBar >= r.start_bar && targetBar < r.end_bar) ?? first;
       targetBeat = prevReg.time_signature_num;
@@ -266,22 +289,45 @@ export function projectActiveViewForTrim(
     });
   }
 
+  const resolvedRegs = activeRegs.length > 0 ? activeRegs : regions;
   const activeCues: CueEvent[] = [];
   for (const c of cues) {
+    if (c.event_bar < 0) {
+      const leadBeats = c.cue_kind === "count_in" ? 0 : c.lead_beats;
+      const { time_quant, speak_time_quant } = computeCueTimes(
+        c.event_bar,
+        c.event_beat,
+        leadBeats,
+        resolvedRegs
+      );
+      if (time_quant >= safeTotal - 0.01) continue;
+      activeCues.push({ ...c, time_quant, speak_time_quant });
+      continue;
+    }
     if (c.event_bar < firstActiveBar) continue;
-    const tq = Number(Math.max(safeLead, c.time_quant - activeBarQuantStartSec).toFixed(4));
-    if (tq >= safeTotal - 0.01) continue;
+    const newBar = c.event_bar - trimBars;
+    const leadBeats = c.cue_kind === "count_in" ? 0 : c.lead_beats;
+    const { time_quant, speak_time_quant } = computeCueTimes(
+      newBar,
+      c.event_beat,
+      leadBeats,
+      resolvedRegs
+    );
+    if (time_quant >= safeTotal - 0.01) continue;
     activeCues.push({
       ...c,
-      event_bar: c.event_bar - trimBars,
-      time_quant: tq,
-      speak_time_quant: Number(Math.max(0, c.speak_time_quant - activeBarQuantStartSec).toFixed(4)),
+      event_bar: newBar,
+      time_quant,
+      speak_time_quant,
     });
   }
 
   return {
-    regions: activeRegs.length > 0 ? activeRegs : regions,
+    regions: resolvedRegs,
     cues: activeCues,
     activeBarQuantStartSec,
   };
 }
+
+/** Convenience alias for Wave 1 dual-frame terminology. */
+export const projectCuesForActiveView = projectActiveViewForTrim;

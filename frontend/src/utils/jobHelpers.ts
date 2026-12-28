@@ -16,6 +16,7 @@ export function isJobTerminal(job: JobProgress): boolean {
 
 export function getJobKindLabel(kind?: JobProgress["kind"]): string {
   if (kind === "reseparate") return "Atualização de instrumentos";
+  if (kind === "transpose") return "Ajuste de tom";
   return "Nova música";
 }
 
@@ -23,6 +24,9 @@ export function getJobCompletionCta(
   job: JobProgress,
   activeProjectId: string | null
 ): string {
+  if (job.kind === "transpose") {
+    return "Aplicar novo tom";
+  }
   if (job.kind === "reseparate") {
     if (activeProjectId && job.project_id === activeProjectId) {
       return "Aplicar novos instrumentos";

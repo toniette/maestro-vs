@@ -99,6 +99,7 @@ export type CueCategory =
   | "frase"
   | "pausa"
   | "andamento"
+  | "contagem"
   | "personalizado";
 
 export interface TempoRegion {
@@ -123,6 +124,8 @@ export interface CueEvent {
   text: string;
   display_label: string;
   category: CueCategory;
+  cue_kind?: "spoken" | "count_in";
+  count_in_pattern?: string | null;
   event_bar: number;
   event_beat: number;
   lead_beats: number;
@@ -132,6 +135,18 @@ export interface CueEvent {
   auto_detected: boolean;
   confidence: number;
   instrument?: string | null;
+}
+
+export interface BlockSpan {
+  start_sec: number;
+  end_sec: number;
+}
+
+export interface SkippedOverlapSlot {
+  cue_id: string;
+  bar: number;
+  beat: number;
+  text: string;
 }
 
 export interface StemTrackInfo {
@@ -239,11 +254,25 @@ export interface ProjectMap {
   has_original_regencia?: boolean;
   active_regencia_source?: RegenciaSourceMode;
   original_regencia_peaks?: number[];
+  loudness_lufs?: number | null;
+  true_peak_db?: number | null;
+  musical_key?: string | null;
+  transpose_semitones?: number;
+  transpose_drums?: boolean;
+  cached_transpositions?: TranspositionCacheEntry[];
+}
+
+export interface TranspositionCacheEntry {
+  semitones: number;
+  transpose_drums: boolean;
+  dir_key: string;
+  loudness_lufs?: number | null;
+  true_peak_db?: number | null;
 }
 
 export type BootStatus = "booting" | "ready" | "error";
 
-export type JobKind = "import" | "demo" | "reseparate";
+export type JobKind = "import" | "demo" | "reseparate" | "transpose";
 export type JobLane = "heavy" | "fast";
 
 export interface JobProgress {
@@ -318,6 +347,8 @@ export interface ShowSongItem {
   project_id: string;
   cached_title: string;
   key?: string | null;
+  manual_trim_db?: number;
+  transpose_semitones?: number | null;
   notes: string;
   mix_overrides: Record<string, PartialTrackMixOverride>;
 }
@@ -339,6 +370,10 @@ export interface ShowPlan {
   created_at: string;
   updated_at: string;
   master_volume: number;
+  target_lufs?: number | null;
+  auto_advance?: boolean;
+  auto_advance_countdown_sec?: number;
+  keep_guides_on_panic?: boolean;
   default_mix: Record<string, ShowTrackMixDefaults>;
   items: ShowItem[];
 }
@@ -352,6 +387,9 @@ export interface ExportRequest {
   include_vs_mix: boolean;
   exclude_vocals_from_vs_mix: boolean;
   track_gains: Record<string, number>;
+  vs_trim_db?: number;
+  transpose_semitones?: number;
+  transpose_drums?: boolean;
   as_zip: boolean;
 }
 
@@ -376,7 +414,11 @@ declare global {
         ignoredCount: number;
       }>;
       openFolder: (folderPath: string) => Promise<boolean>;
+      saveBackupZip?: (defaultName: string) => Promise<string | null>;
+      pickBackupZip?: () => Promise<string | null>;
       getEngineUrl: () => Promise<string>;
+      onFlushState?: (cb: () => void) => () => void;
+      notifyFlushStateDone?: () => void;
     };
   }
 }
