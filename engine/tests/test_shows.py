@@ -157,3 +157,27 @@ def test_migrate_show_plan_idempotent():
     assert m1 == m2
     assert m1["schema_version"] == 1
     assert "solo" not in m1["default_mix"]["drums"]
+
+
+def test_show_plan_preserves_simple_vs_music_track():
+    raw = {
+        "show_id": "show_simple_vs",
+        "name": "Show Simples",
+        "default_mix": {
+            "music": {"volume": 0.88, "pan": 0.0, "muted": False, "solo": True},
+        },
+        "items": [
+            {
+                "id": "item_1",
+                "type": "song",
+                "project_id": "vs_simple",
+                "mix_overrides": {
+                    "music": {"volume": 0.72, "solo": True},
+                },
+            }
+        ],
+    }
+    migrated = migrate_show_plan(raw)
+    assert "music" in migrated["default_mix"]
+    assert migrated["default_mix"]["music"] == {"volume": 0.88, "pan": 0.0, "muted": False}
+    assert migrated["items"][0]["mix_overrides"]["music"] == {"volume": 0.72}

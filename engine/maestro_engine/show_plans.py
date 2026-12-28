@@ -11,7 +11,7 @@ from typing import Annotated, Any, Dict, List, Literal, Optional, Union
 
 from pydantic import BaseModel, Field, field_validator
 
-from .stems_catalog import ALL_TRACK_IDS
+from .stems_catalog import ALL_KNOWN_TRACK_IDS
 
 logger = logging.getLogger(__name__)
 
@@ -80,7 +80,7 @@ def _strip_solo_fields(raw: Dict[str, Any]) -> Dict[str, Any]:
     if isinstance(def_mix, dict):
         cleaned_def: Dict[str, Any] = {}
         for k, v in def_mix.items():
-            if k in ALL_TRACK_IDS and isinstance(v, dict):
+            if k in ALL_KNOWN_TRACK_IDS and isinstance(v, dict):
                 cleaned_def[k] = {fk: fv for fk, fv in v.items() if fk in {"volume", "pan", "muted"}}
         data["default_mix"] = cleaned_def
 
@@ -91,7 +91,7 @@ def _strip_solo_fields(raw: Dict[str, Any]) -> Dict[str, Any]:
             if isinstance(item, dict) and item.get("type") == "song" and isinstance(item.get("mix_overrides"), dict):
                 ov: Dict[str, Any] = {}
                 for k, v in item["mix_overrides"].items():
-                    if k in ALL_TRACK_IDS and isinstance(v, dict):
+                    if k in ALL_KNOWN_TRACK_IDS and isinstance(v, dict):
                         sparse = {fk: fv for fk, fv in v.items() if fk in {"volume", "pan", "muted"} and fv is not None}
                         if sparse:
                             ov[k] = sparse

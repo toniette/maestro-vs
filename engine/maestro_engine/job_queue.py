@@ -36,7 +36,7 @@ def _now_iso() -> str:
 
 
 def is_neural_engine(engine: SeparationEngine) -> bool:
-    return engine != SeparationEngine.FAST_DSP
+    return engine not in (SeparationEngine.FAST_DSP, SeparationEngine.NONE)
 
 
 def infer_sub_stage(stage: str, detail: str) -> str:

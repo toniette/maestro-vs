@@ -527,11 +527,15 @@ def test_v2_to_v3_migration_is_noop():
         "config": {"separation_engine": "bs_roformer_cascade", "click": {"count_in_bars": 2}},
     }
     migrated = migrate_project_map(v2)
-    assert migrated["schema_version"] == 3
+    assert migrated["schema_version"] == 4
     assert migrated["config"]["trim"]["enabled"] is False
     assert migrated["config"]["regencia"]["announce_track_name"] is False
     assert migrated["config"]["click"]["stop_before_tail"] is False
     assert migrated["lead_in_bars"] == 2
+    assert migrated["import_mode"] == "single_separated"
+    assert migrated["source_channel_mode"] == "stereo"
+    assert migrated["has_original_regencia"] is False
+    assert migrated["active_regencia_source"] == "generated"
 
 
 def test_put_trim_endpoint_accepts_wrapped_and_bare_payloads(monkeypatch):

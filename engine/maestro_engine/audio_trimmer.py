@@ -6,7 +6,7 @@ import numpy as np
 from scipy.signal import butter, sosfiltfilt
 
 from .models import TempoRegion, TrimAnalysis, TrimSettings
-from .stems_catalog import CANONICAL_STEMS
+from .stems_catalog import MUSICAL_TRACK_IDS
 
 DIGITAL_SILENCE_DB = -70.0
 NOISE_FLOOR_CEILING_DB = -45.0
@@ -309,7 +309,7 @@ def detect_tail_click_stop_sample(
         return total_target_samples
 
     mix: Optional[np.ndarray] = None
-    for key in CANONICAL_STEMS:
+    for key in MUSICAL_TRACK_IDS:
         arr = quantized_stems.get(key)
         if arr is None or arr.size == 0:
             continue

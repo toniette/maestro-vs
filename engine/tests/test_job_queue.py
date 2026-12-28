@@ -238,3 +238,12 @@ def test_startup_cleanup_removes_orphans_and_preserves_valid_projects(tmp_path: 
     assert not stale_staging.exists()
     assert valid.exists()
     assert (valid / "project.json").exists()
+
+
+def test_separation_engine_none_uses_fast_lane():
+    from maestro_engine.job_queue import is_neural_engine
+    from maestro_engine.models import SeparationEngine
+
+    assert is_neural_engine(SeparationEngine.NONE) is False
+    assert is_neural_engine(SeparationEngine.FAST_DSP) is False
+    assert is_neural_engine(SeparationEngine.BS_ROFORMER_CASCADE) is True

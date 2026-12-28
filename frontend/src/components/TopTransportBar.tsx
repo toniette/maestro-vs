@@ -291,11 +291,15 @@ export const TopTransportBar: React.FC<TopTransportBarProps> = ({
                   type="button"
                   className="btn btn-secondary btn-sm"
                   onClick={onOpenReseparate}
-                  disabled={isActiveProjectLocked}
+                  disabled={isActiveProjectLocked || activeProject?.import_mode === "multitrack"}
                   title={
-                    isActiveProjectLocked
-                      ? "Aguarde a atualização dos instrumentos concluir"
-                      : "Refazer separação dos instrumentos"
+                    activeProject?.import_mode === "multitrack"
+                      ? "VS importado já em faixas separadas"
+                      : isActiveProjectLocked
+                        ? "Aguarde a atualização dos instrumentos concluir"
+                        : activeProject?.import_mode === "single_unseparated"
+                          ? "Separar instrumentos desta música"
+                          : "Refazer separação dos instrumentos"
                   }
                 >
                   <RefreshCw size={13} />

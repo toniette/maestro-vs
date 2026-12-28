@@ -10,7 +10,7 @@ import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Literal, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -55,9 +55,24 @@ from .regencia_scheduler import (
     compose_regencia_peaks_from_schedule,
     normalize_phrase_key,
 )
+from .multitrack_ingest import (
+    detect_source_channel_mode,
+    extract_click_oracle_beats,
+    extract_split_channel_audio,
+    ingest_multitrack_pack,
+)
 from .separation_backends import SeparationCancelledError
 from .separator import separate_stems_with_result
-from .stems_catalog import CANONICAL_STEMS, GUIDE_METADATA, STEM_METADATA, STEM_ORDER
+from .stems_catalog import (
+    CANONICAL_STEMS,
+    GUIDE_METADATA,
+    MUSICAL_STEM_IDS,
+    MUSICAL_TRACK_IDS,
+    SIMPLE_MUSIC_ID,
+    STEM_METADATA,
+    STEM_ORDER,
+    get_musical_track_metadata,
+)
 from .structure_analyzer import analyze_structure_and_cues, recompute_all_cue_times
 from .tempo_quantizer import (
     TempoAnalysisResult,
@@ -133,6 +148,20 @@ def list_projects(base_dir: Path = WORKSPACE_PROJECTS_DIR) -> List[ProjectMap]:
     return projects
 
 
+def _musical_keys(stems: Dict[str, np.ndarray]) -> List[str]:
+    return [k for k in MUSICAL_TRACK_IDS if k in stems]
+
+
+def _load_present_raw_stems(raw_stems_dir: Path, sr: int) -> Dict[str, np.ndarray]:
+    stems: Dict[str, np.ndarray] = {}
+    for key in [SIMPLE_MUSIC_ID, *STEM_ORDER, "regencia_original"]:
+        p = raw_stems_dir / f"{key}.wav"
+        if p.exists():
+            arr, _ = load_audio_stereo(p, sr=sr)
+            stems[key] = arr
+    return stems
+
+
 def _build_track_infos(
     tracks_dir: Path,
     track_arrays: Dict[str, np.ndarray],
@@ -143,13 +172,13 @@ def _build_track_infos(
     tracks_dir.mkdir(parents=True, exist_ok=True)
     prev_map = {t.id: t for t in (preserve_from or [])}
     infos: List[StemTrackInfo] = []
-    ordered_keys = ["click", "regencia"] + STEM_ORDER
+    ordered_keys = ["click", "regencia", SIMPLE_MUSIC_ID] + STEM_ORDER
     for key in ordered_keys:
         if key not in track_arrays:
             continue
         arr = track_arrays[key]
         fname = f"{key}.wav"
-        if key in CANONICAL_STEMS:
+        if key in MUSICAL_TRACK_IDS:
             save_audio_wav(tracks_dir / fname, arr, sr=sr, bit_depth=24, peak_limit=False, gain_scale=linked_gain)
             peaks = compute_waveform_peaks(arr * linked_gain, num_points=900)
         else:
@@ -176,7 +205,7 @@ def _build_track_infos(
                 )
             )
         else:
-            meta = STEM_METADATA[key]
+            meta = get_musical_track_metadata(key)
             infos.append(
                 StemTrackInfo(
                     id=key,
@@ -437,7 +466,9 @@ def _render_tracks_to_dir(
     head_overhang_sec = round(max(0.0, -start_q_sec), 4)
     tail_overhang_sec = round(max(0.0, end_q_sec - total_dur_sec), 4)
 
-    linked_gain, linked_gain_db = compute_linked_gain(quantized_stems, ceiling=0.966, stem_keys=CANONICAL_STEMS)
+    linked_gain, linked_gain_db = compute_linked_gain(
+        quantized_stems, ceiling=0.966, stem_keys=_musical_keys(quantized_stems)
+    )
     active_tempo_res = tempo_res
     if trimmed_leading_bars > 0:
         active_tempo_res = TempoAnalysisResult(
@@ -487,6 +518,9 @@ def _render_tracks_to_dir(
     all_tracks = {"click": click_audio, "regencia": regencia_audio, **quantized_stems}
     _assert_sample_parity(all_tracks, total_target_samples)
 
+    original_regencia_peaks: List[float] = []
+    has_original_regencia = "regencia_original" in quantized_stems
+
     if atomic_swap:
         staging_dir = tracks_dir.parent / f".staging_tracks_{uuid.uuid4().hex[:8]}"
         staging_dir.mkdir(parents=True, exist_ok=True)
@@ -498,6 +532,10 @@ def _render_tracks_to_dir(
                 linked_gain=linked_gain,
                 preserve_from=preserve_from,
             )
+            if has_original_regencia:
+                orig_reg = pad_or_trim(quantized_stems["regencia_original"], total_target_samples)
+                save_audio_wav(staging_dir / "regencia_original.wav", orig_reg, sr=sr, bit_depth=24, peak_limit=True)
+                original_regencia_peaks = compute_waveform_peaks(orig_reg, num_points=900)
             _swap_dir_atomic(staging_dir, tracks_dir)
         finally:
             if staging_dir.exists():
@@ -510,6 +548,10 @@ def _render_tracks_to_dir(
             linked_gain=linked_gain,
             preserve_from=preserve_from,
         )
+        if has_original_regencia:
+            orig_reg = pad_or_trim(quantized_stems["regencia_original"], total_target_samples)
+            save_audio_wav(tracks_dir / "regencia_original.wav", orig_reg, sr=sr, bit_depth=24, peak_limit=True)
+            original_regencia_peaks = compute_waveform_peaks(orig_reg, num_points=900)
 
     return {
         "track_infos": track_infos,
@@ -527,6 +569,8 @@ def _render_tracks_to_dir(
         "head_overhang_sec": head_overhang_sec,
         "tail_overhang_sec": tail_overhang_sec,
         "orig_to_quant_anchors": orig_to_quant_anchors,
+        "has_original_regencia": has_original_regencia,
+        "original_regencia_peaks": original_regencia_peaks,
     }
 
 
@@ -556,6 +600,8 @@ def run_full_pipeline(
     progress_cb: Optional[ProgressCb] = None,
     cancel_event: Optional[threading.Event] = None,
     process_cb: Optional[Callable[[object], None]] = None,
+    skip_separation: bool = False,
+    split_channel_music_side: Optional[Literal["left", "right"]] = None,
 ) -> ProjectMap:
     """
     Execute the complete MaestroVS audio pipeline:
@@ -596,12 +642,30 @@ def run_full_pipeline(
         sr = config.sample_rate
         check_cancel()
         emit(5.0, "Carregando áudio original", f"Lendo {source_audio_path.name}...")
-        stored_source = pdir / f"source{source_audio_path.suffix.lower() or '.wav'}"
-        if source_audio_path.resolve() != stored_source.resolve():
-            shutil.copy2(source_audio_path, stored_source)
 
-        full_audio, sr = load_audio_stereo(stored_source, sr=sr)
+        oracle_beats: Optional[List[float]] = None
+        if split_channel_music_side in ("left", "right"):
+            source_channel_mode: Literal["stereo", "mono"] = "mono"
+            full_audio, guide_mono = extract_split_channel_audio(
+                source_audio_path, music_side=split_channel_music_side, sr=sr
+            )
+            stored_source = pdir / "source.wav"
+            save_audio_wav(stored_source, full_audio, sr=sr, bit_depth=32, peak_limit=False)
+            oracle_beats = extract_click_oracle_beats(guide_mono, full_audio, sr=sr)
+        else:
+            source_channel_mode = detect_source_channel_mode(source_audio_path)
+            stored_source = pdir / f"source{source_audio_path.suffix.lower() or '.wav'}"
+            if source_audio_path.resolve() != stored_source.resolve():
+                shutil.copy2(source_audio_path, stored_source)
+            full_audio, sr = load_audio_stereo(stored_source, sr=sr)
+
         source_num_samples = int(full_audio.shape[1])
+        do_skip_sep = bool(skip_separation or config.separation_engine == SeparationEngine.NONE)
+        if do_skip_sep:
+            config.separation_engine = SeparationEngine.NONE
+            import_mode: Literal["single_separated", "single_unseparated", "multitrack"] = "single_unseparated"
+        else:
+            import_mode = "single_separated"
 
         # Normalize retired/unsupported edge-tts voices automatically
         if config.regencia.voice in UNSUPPORTED_EDGE_VOICES:
@@ -620,30 +684,51 @@ def run_full_pipeline(
             source_num_samples=source_num_samples,
         )
 
-        # Step 3: Separate stems from canonical float32 WAV (non-destructive: full source untouched)
+        # Step 3: Separate stems (or keep single unseparated 'music' track for Simple VS)
         check_cancel()
-        emit(10.0, "Separando instrumentos", "Isolando voz, bateria, baixo, guitarra e teclado...")
+        if do_skip_sep:
+            emit(25.0, "Preparando faixa musical", "Mantendo o áudio original sem separar instrumentos...")
+            raw_stems: Dict[str, np.ndarray] = {SIMPLE_MUSIC_ID: full_audio.astype(np.float32)}
+            sep_backend_id = "none"
+            sep_models_used: List[str] = []
+            sep_device = "cpu"
+            sep_residual_policy = "direct"
+            sep_harmonic_snr: Optional[float] = None
+            sep_lag_samples = 0
+            sep_separate_sec = 0.0
+            sep_engine_used = SeparationEngine.NONE.value
+        else:
+            emit(10.0, "Separando instrumentos", "Isolando voz, bateria, baixo, guitarra e teclado...")
 
-        def sep_cb(frac: float, _sub: str, msg: str) -> None:
-            emit(10.0 + frac * 45.0, "Separando instrumentos", msg)
+            def sep_cb(frac: float, _sub: str, msg: str) -> None:
+                emit(10.0 + frac * 45.0, "Separando instrumentos", msg)
 
-        with tempfile.TemporaryDirectory(prefix="maestro_canon_") as td:
-            canon_wav = Path(td) / "canonical_44k1_f32.wav"
-            save_audio_wav(canon_wav, full_audio, sr=sr, bit_depth=32, peak_limit=False)
-            sep_kwargs = dict(
-                canonical_wav_path=canon_wav,
-                target_samples=source_num_samples,
-                sr=sr,
-                engine=config.separation_engine,
-                progress_cb=sep_cb,
-                cancel_event=cancel_event,
-            )
-            if process_cb is not None:
-                sep_kwargs["process_cb"] = process_cb
-            sep_res = separate_stems_with_result(**sep_kwargs)
+            with tempfile.TemporaryDirectory(prefix="maestro_canon_") as td:
+                canon_wav = Path(td) / "canonical_44k1_f32.wav"
+                save_audio_wav(canon_wav, full_audio, sr=sr, bit_depth=32, peak_limit=False)
+                sep_kwargs = dict(
+                    canonical_wav_path=canon_wav,
+                    target_samples=source_num_samples,
+                    sr=sr,
+                    engine=config.separation_engine,
+                    progress_cb=sep_cb,
+                    cancel_event=cancel_event,
+                )
+                if process_cb is not None:
+                    sep_kwargs["process_cb"] = process_cb
+                sep_res = separate_stems_with_result(**sep_kwargs)
 
-        check_cancel()
-        raw_stems = sep_res.stems
+            check_cancel()
+            raw_stems = sep_res.stems
+            sep_backend_id = sep_res.backend_id
+            sep_models_used = sep_res.models_used
+            sep_device = sep_res.device
+            sep_residual_policy = sep_res.residual_policy
+            sep_harmonic_snr = sep_res.harmonic_bed_snr_db
+            sep_lag_samples = sep_res.alignment_lag_samples
+            sep_separate_sec = sep_res.separate_sec
+            sep_engine_used = sep_res.engine_used
+
         for key, arr in raw_stems.items():
             save_audio_wav(raw_stems_dir / f"{key}.wav", arr, sr=sr, bit_depth=32, peak_limit=False)
 
@@ -663,6 +748,7 @@ def run_full_pipeline(
             force_single_bpm=config.force_single_bpm,
             progress_cb=tempo_cb,
             analysis_window_samples=(init_trim_start, init_trim_end),
+            oracle_beats_orig=oracle_beats,
         )
 
         check_cancel()
@@ -758,12 +844,12 @@ def run_full_pipeline(
         total_samples = int(rendered["total_target_samples"])
         click_stop_sample = rendered["click_stop_sample"]
         telemetry = ProcessingTelemetry(
-            backend_id=sep_res.backend_id,
-            models_used=sep_res.models_used,
-            device=sep_res.device,
-            residual_policy=sep_res.residual_policy,
-            harmonic_bed_snr_db=sep_res.harmonic_bed_snr_db,
-            alignment_lag_samples=sep_res.alignment_lag_samples,
+            backend_id=sep_backend_id,
+            models_used=sep_models_used,
+            device=sep_device,
+            residual_policy=sep_residual_policy,
+            harmonic_bed_snr_db=sep_harmonic_snr,
+            alignment_lag_samples=sep_lag_samples,
             linked_gain_scale=round(float(rendered["linked_gain"]), 6),
             linked_gain_db=float(rendered["linked_gain_db"]),
             quantization_mode=str(rendered["quant_mode"]),
@@ -788,15 +874,18 @@ def run_full_pipeline(
             total_num_samples=total_samples,
             stage_timings_sec={
                 "trim_sec": trim_sec,
-                "separate_sec": sep_res.separate_sec,
+                "separate_sec": sep_separate_sec,
                 "quantize_sec": float(rendered["quant_sec"]),
                 "total_sec": round(time.monotonic() - t_total, 2),
             },
             warnings=warnings,
+            import_mode=import_mode,
+            channel_mode=source_channel_mode,
+            has_original_regencia=False,
         )
 
         project = ProjectMap(
-            schema_version=3,
+            schema_version=4,
             project_id=pid,
             title=title,
             source_filename=source_audio_path.name,
@@ -816,7 +905,7 @@ def run_full_pipeline(
             total_num_samples=total_samples,
             click_stop_sample=click_stop_sample,
             average_bpm=tempo_res.average_bpm,
-            separation_engine_used=sep_res.engine_used,
+            separation_engine_used=sep_engine_used,
             processing_telemetry=telemetry,
             trim_analysis=trim_analysis,
             source_peaks_db=source_peaks_db,
@@ -828,13 +917,23 @@ def run_full_pipeline(
             beat_times_orig=tempo_res.beat_times_orig,
             beat_times_quant=tempo_res.beat_times_quant,
             bar_start_times_quant=tempo_res.bar_start_times_quant,
+            trimmed_leading_bars=int(rendered.get("trimmed_leading_bars", 0)),
+            head_overhang_sec=float(rendered.get("head_overhang_sec", 0.0)),
+            tail_overhang_sec=float(rendered.get("tail_overhang_sec", 0.0)),
+            orig_to_quant_anchors=list(rendered.get("orig_to_quant_anchors", [])),
+            import_mode=import_mode,
+            source_channel_mode=source_channel_mode,
+            split_channel_music_side=split_channel_music_side if split_channel_music_side in ("left", "right") else None,
+            has_original_regencia=False,
+            active_regencia_source="generated",
         )
         save_project_map(project, base_dir=base_dir)
         committed = True
         logger.info(
-            "Pipeline completed: project=%s engine=%s quant=%s drift=%.2fms trim=[%.2fs..%.2fs] lead_in=%db samples=%d total=%.1fs",
+            "Pipeline completed: project=%s mode=%s engine=%s quant=%s drift=%.2fms trim=[%.2fs..%.2fs] lead_in=%db samples=%d total=%.1fs",
             pid,
-            sep_res.engine_used,
+            import_mode,
+            sep_engine_used,
             rendered["quant_mode"],
             float(rendered["max_drift_ms"]),
             eff_trim_start / float(sr),
@@ -848,6 +947,280 @@ def run_full_pipeline(
     finally:
         if not committed and pdir.exists() and not (pdir / "project.json").exists():
             shutil.rmtree(pdir, ignore_errors=True)
+
+
+def run_multitrack_pipeline(
+    paths: Sequence[Path],
+    title: str,
+    config: ProcessingConfig,
+    role_overrides: Optional[Dict[str, str]] = None,
+    project_id: Optional[str] = None,
+    base_dir: Path = WORKSPACE_PROJECTS_DIR,
+    progress_cb: Optional[ProgressCb] = None,
+    cancel_event: Optional[threading.Event] = None,
+) -> ProjectMap:
+    """
+    Ingest a pre-separated multitrack VS pack (files, folder, or .zip) via 2-pass streaming,
+    omit empty stems, discard incoming Click (optionally using it as beat oracle), and keep
+    any incoming Regência inside the single 'Regência' lane defaulting to 'original'.
+    """
+    t_total = time.monotonic()
+    pid = project_id or f"vs_{uuid.uuid4().hex[:10]}"
+    pdir = get_project_dir(pid, base_dir)
+    base_dir.mkdir(parents=True, exist_ok=True)
+    free_bytes = shutil.disk_usage(base_dir).free
+    if free_bytes < MIN_FREE_DISK_BYTES:
+        raise RuntimeError(
+            f"Espaço livre insuficiente para importar com segurança ({free_bytes / (1024**3):.2f} GiB livres; mínimo 1,5 GiB)."
+        )
+
+    raw_stems_dir = pdir / "raw_stems"
+    tracks_dir = pdir / "tracks"
+    pdir.mkdir(parents=True, exist_ok=True)
+    raw_stems_dir.mkdir(parents=True, exist_ok=True)
+    tracks_dir.mkdir(parents=True, exist_ok=True)
+    committed = False
+
+    def emit(pct: float, stage: str, detail: str = "") -> None:
+        if progress_cb:
+            progress_cb(pct, stage, detail)
+
+    def check_cancel() -> None:
+        if cancel_event is not None and cancel_event.is_set():
+            raise SeparationCancelledError("Importação cancelada pelo usuário.")
+
+    try:
+        sr = config.sample_rate
+        config.separation_engine = SeparationEngine.NONE
+        if config.regencia.voice in UNSUPPORTED_EDGE_VOICES:
+            config.regencia.voice = "pt-BR-AntonioNeural"
+
+        check_cancel()
+        emit(8.0, "Importando multipista", "Agrupando faixas enviadas...")
+        t_ingest = time.monotonic()
+        ingest_res = ingest_multitrack_pack(
+            paths=paths,
+            target_sr=sr,
+            role_overrides=role_overrides,
+            progress_cb=lambda frac, msg: emit(8.0 + frac * 42.0, "Importando multipista", msg),
+            min_free_disk_bytes=MIN_FREE_DISK_BYTES,
+        )
+        ingest_sec = round(time.monotonic() - t_ingest, 2)
+        check_cancel()
+
+        raw_stems = ingest_res.raw_stems
+        full_audio = ingest_res.source_mix
+        source_num_samples = ingest_res.source_num_samples
+        stored_source = pdir / "source.wav"
+        save_audio_wav(stored_source, full_audio, sr=sr, bit_depth=32, peak_limit=False)
+        for key, arr in raw_stems.items():
+            save_audio_wav(raw_stems_dir / f"{key}.wav", arr, sr=sr, bit_depth=32, peak_limit=False)
+
+        emit(52.0, "Analisando silêncio e picos", "Preparando limites iniciais...")
+        trim_analysis = detect_conservative_trim_bounds(full_audio, sr=sr)
+        source_peaks_db = compute_source_peaks_db(full_audio, num_bins=800, floor_db=-72.0)
+        init_trim_start, init_trim_end = resolve_effective_trim(
+            analysis=trim_analysis,
+            settings=config.trim,
+            source_num_samples=source_num_samples,
+        )
+
+        check_cancel()
+        emit(58.0, "Mapeando regiões e variações de andamento", "Detectando batidas e compassos...")
+        musical_only = {k: v for k, v in raw_stems.items() if k in MUSICAL_STEM_IDS}
+        tempo_res = analyze_tempo_regions(
+            stems=musical_only,
+            full_audio=full_audio,
+            sr=sr,
+            count_in_bars=config.click.count_in_bars,
+            tempo_change_sensitivity=config.tempo_change_sensitivity,
+            force_single_bpm=config.force_single_bpm,
+            progress_cb=lambda frac, msg: emit(58.0 + frac * 14.0, "Mapeando regiões e variações de andamento", msg),
+            analysis_window_samples=(init_trim_start, init_trim_end),
+            oracle_beats_orig=ingest_res.click_oracle_beats,
+        )
+
+        first_beat_sample = int(round(tempo_res.first_beat_orig_sec * sr))
+        eff_trim_start, eff_trim_end = resolve_effective_trim(
+            analysis=trim_analysis,
+            settings=config.trim,
+            source_num_samples=source_num_samples,
+            first_beat_orig_sample=first_beat_sample,
+            sr=sr,
+        )
+
+        lead_in_plan = plan_lead_in(
+            click_settings=config.click,
+            regencia_settings=config.regencia,
+            first_reg=tempo_res.regions[0] if tempo_res.regions else None,
+            sr=sr,
+            measure_tts_fn=measure_cue_phrase_duration,
+        )
+        if lead_in_plan.total_lead_in_bars != config.click.count_in_bars:
+            existing_raw_bpms = [pt.raw_bpm for pt in tempo_res.bpm_curve]
+            tempo_res = build_quantized_grid_from_regions(
+                regions=tempo_res.regions,
+                beats_orig=tempo_res.beat_times_orig,
+                bar_raw_bpms=existing_raw_bpms,
+                duration_orig=source_num_samples / float(sr),
+                sr=sr,
+                count_in_bars=lead_in_plan.total_lead_in_bars,
+            )
+
+        total_preview_samples = _compute_total_target_samples(
+            tempo_res=tempo_res,
+            lead_in_samples=lead_in_plan.lead_in_samples,
+            trim_end_sample=eff_trim_end,
+            source_num_samples=source_num_samples,
+            trim_enabled=config.trim.enabled,
+            sr=sr,
+        )
+
+        emit(74.0, "Alinhando faixas", "Sincronizando instrumentos na grade de andamento...")
+        quantized_preview, _ = quantize_stems(
+            musical_only,
+            tempo_res,
+            sr=sr,
+            return_report=True,
+            lead_in_samples=lead_in_plan.lead_in_samples,
+            trim_start_sample=eff_trim_start,
+            trim_end_sample=eff_trim_end,
+            total_target_samples=total_preview_samples,
+            tail_fade_out_ms=config.trim.tail_fade_out_ms if config.trim.enabled else 0,
+            source_num_samples=source_num_samples,
+        )
+
+        emit(82.0, "Analisando estrutura", "Detectando partes, entradas e pausas...")
+        cues = analyze_structure_and_cues(
+            quantized_stems=quantized_preview,
+            regions=tempo_res.regions,
+            bar_start_times_quant=tempo_res.bar_start_times_quant,
+            count_in_duration_sec=lead_in_plan.lead_in_samples / float(sr),
+            total_duration_quant=total_preview_samples / float(sr),
+            sr=sr,
+            regencia_settings=config.regencia,
+        )
+
+        emit(90.0, "Gerando Click e Regência", "Preparando metrônomo e guia falada...")
+        rendered = _render_tracks_to_dir(
+            tracks_dir=tracks_dir,
+            raw_stems=raw_stems,
+            tempo_res=tempo_res,
+            cues=cues,
+            click_settings=config.click,
+            regencia_settings=config.regencia,
+            sr=sr,
+            lead_in_plan=lead_in_plan,
+            trim_start_sample=eff_trim_start,
+            trim_end_sample=eff_trim_end,
+            source_num_samples=source_num_samples,
+            trim_settings=config.trim,
+            atomic_swap=True,
+        )
+
+        has_orig_reg = bool(rendered.get("has_original_regencia", False))
+        warnings = list(ingest_res.warnings) + list(lead_in_plan.warnings)
+        total_samples = int(rendered["total_target_samples"])
+        click_stop_sample = rendered["click_stop_sample"]
+
+        telemetry = ProcessingTelemetry(
+            backend_id="multitrack_ingest",
+            models_used=[],
+            device="cpu",
+            residual_policy="direct",
+            linked_gain_scale=round(float(rendered["linked_gain"]), 6),
+            linked_gain_db=float(rendered["linked_gain_db"]),
+            quantization_mode=str(rendered["quant_mode"]),
+            max_timemap_drift_ms=float(rendered["max_drift_ms"]),
+            trim_mode=config.trim.mode if config.trim.enabled else "disabled",
+            head_trim_sec=round(eff_trim_start / float(sr), 4),
+            tail_trim_sec=round(eff_trim_end / float(sr), 4),
+            tail_fade_out_ms=config.trim.tail_fade_out_ms if config.trim.enabled else 0,
+            click_stop_sec=(round(click_stop_sample / float(sr), 4) if click_stop_sample is not None else None),
+            announcement_engine=lead_in_plan.announcement_engine,
+            announcement_duration_sec=lead_in_plan.announcement_sec,
+            announcement_bars=lead_in_plan.announcement_bars,
+            lead_in_bars=lead_in_plan.total_lead_in_bars,
+            total_num_samples=total_samples,
+            stage_timings_sec={
+                "ingest_sec": ingest_sec,
+                "quantize_sec": float(rendered["quant_sec"]),
+                "total_sec": round(time.monotonic() - t_total, 2),
+            },
+            warnings=warnings,
+            import_mode="multitrack",
+            channel_mode="stereo",
+            has_original_regencia=has_orig_reg,
+            discarded_files=ingest_res.discarded_files,
+            imported_file_map=ingest_res.imported_file_map,
+        )
+
+        project = ProjectMap(
+            schema_version=4,
+            project_id=pid,
+            title=title,
+            source_filename=title,
+            source_relpath=stored_source.name,
+            source_num_samples=source_num_samples,
+            created_at=datetime.now(timezone.utc).isoformat(),
+            sample_rate=sr,
+            count_in_bars=lead_in_plan.total_lead_in_bars,
+            count_in_duration_sec=round(lead_in_plan.lead_in_samples / float(sr), 4),
+            announcement_bars=lead_in_plan.announcement_bars,
+            reused_announcement_bars=lead_in_plan.reused_bars,
+            extra_announcement_bars=lead_in_plan.extra_announcement_bars,
+            lead_in_bars=lead_in_plan.total_lead_in_bars,
+            announcement_duration_sec=lead_in_plan.announcement_sec,
+            total_bars=tempo_res.total_bars,
+            total_duration_sec=round(total_samples / float(sr), 4),
+            total_num_samples=total_samples,
+            click_stop_sample=click_stop_sample,
+            average_bpm=tempo_res.average_bpm,
+            separation_engine_used=SeparationEngine.NONE.value,
+            processing_telemetry=telemetry,
+            trim_analysis=trim_analysis,
+            source_peaks_db=source_peaks_db,
+            config=config,
+            regions=tempo_res.regions,
+            cues=cues,
+            tracks=rendered["track_infos"],
+            bpm_curve=tempo_res.bpm_curve,
+            beat_times_orig=tempo_res.beat_times_orig,
+            beat_times_quant=tempo_res.beat_times_quant,
+            bar_start_times_quant=tempo_res.bar_start_times_quant,
+            trimmed_leading_bars=int(rendered.get("trimmed_leading_bars", 0)),
+            head_overhang_sec=float(rendered.get("head_overhang_sec", 0.0)),
+            tail_overhang_sec=float(rendered.get("tail_overhang_sec", 0.0)),
+            orig_to_quant_anchors=list(rendered.get("orig_to_quant_anchors", [])),
+            import_mode="multitrack",
+            source_channel_mode="stereo",
+            has_original_regencia=has_orig_reg,
+            active_regencia_source="original" if has_orig_reg else "generated",
+            original_regencia_peaks=list(rendered.get("original_regencia_peaks", [])),
+        )
+        save_project_map(project, base_dir=base_dir)
+        committed = True
+        emit(100.0, "Concluído", "VS Multipista pronto no estúdio!")
+        return project
+    finally:
+        if not committed and pdir.exists() and not (pdir / "project.json").exists():
+            shutil.rmtree(pdir, ignore_errors=True)
+
+
+def set_project_regencia_source(
+    project_id: str,
+    source: Literal["generated", "original"],
+    base_dir: Path = WORKSPACE_PROJECTS_DIR,
+) -> ProjectMap:
+    """Switch active single-lane Regência source between 'original' and 'generated'."""
+    project = load_project_map(project_id, base_dir=base_dir)
+    if source == "original":
+        pdir = get_project_dir(project_id, base_dir)
+        if not project.has_original_regencia or not (pdir / "tracks" / "regencia_original.wav").exists():
+            raise ValueError("Este projeto não possui regência original importada.")
+    project.active_regencia_source = source
+    save_project_map(project, base_dir=base_dir)
+    return project
 
 
 def _ensure_source_metadata(project: ProjectMap, pdir: Path, raw_stems: Dict[str, np.ndarray], sr: int) -> int:
@@ -920,8 +1293,12 @@ def _apply_render_metadata(
             tel.warnings.append(w)
     project.processing_telemetry = tel
 
-    project.schema_version = 3
+    project.schema_version = 4
     project.tracks = rendered["track_infos"]
+    if "has_original_regencia" in rendered:
+        project.has_original_regencia = bool(rendered["has_original_regencia"])
+    if rendered.get("original_regencia_peaks"):
+        project.original_regencia_peaks = list(rendered["original_regencia_peaks"])
     project.regions = tempo_res.regions
     project.cues = updated_cues
     project.bpm_curve = tempo_res.bpm_curve
@@ -972,6 +1349,8 @@ def rerender_regions_and_quantization(
     and committing via atomic staging swap.
     """
     project = load_project_map(project_id, base_dir=base_dir)
+    if project.import_mode == "multitrack":
+        raise ValueError("Projetos importados em multipista já estão separados.")
     pdir = get_project_dir(project_id, base_dir)
     raw_stems_dir = pdir / "raw_stems"
     tracks_dir = pdir / "tracks"
@@ -984,14 +1363,8 @@ def rerender_regions_and_quantization(
     if trim_settings is not None:
         project.config.trim = trim_settings
 
-    raw_stems: Dict[str, np.ndarray] = {}
-    duration_orig = 0.0
-    for key in STEM_ORDER:
-        p = raw_stems_dir / f"{key}.wav"
-        if p.exists():
-            arr, _ = load_audio_stereo(p, sr=sr)
-            raw_stems[key] = arr
-            duration_orig = max(duration_orig, arr.shape[1] / float(sr))
+    raw_stems = _load_present_raw_stems(raw_stems_dir, sr)
+    duration_orig = max((arr.shape[1] / float(sr) for arr in raw_stems.values()), default=0.0)
 
     source_num_samples = _ensure_source_metadata(project, pdir, raw_stems, sr)
     existing_raw_bpms = [pt.raw_bpm for pt in project.bpm_curve]
@@ -1092,6 +1465,8 @@ def reseparate_project(
     """
     t_total = time.monotonic()
     project = load_project_map(project_id, base_dir=base_dir)
+    if project.import_mode == "multitrack":
+        raise ValueError("Projetos importados em multipista já estão separados.")
     pdir = get_project_dir(project_id, base_dir)
     sr = project.sample_rate
     source_path = _find_source_file(pdir, project)
@@ -1201,6 +1576,7 @@ def reseparate_project(
             project.source_num_samples = target_len
             project.config.separation_engine = engine
             project.separation_engine_used = sep_res.engine_used
+            project.import_mode = "single_separated"
             project.processing_telemetry = ProcessingTelemetry(
                 backend_id=sep_res.backend_id,
                 models_used=sep_res.models_used,
@@ -1242,6 +1618,8 @@ def reanalyze_project_from_raw_stems(
     reusing already-separated raw_stems/ (skips neural separation).
     """
     project = load_project_map(project_id, base_dir=base_dir)
+    if project.import_mode == "multitrack":
+        raise ValueError("Projetos importados em multipista já estão separados.")
     pdir = get_project_dir(project_id, base_dir)
     raw_stems_dir = pdir / "raw_stems"
     tracks_dir = pdir / "tracks"
@@ -1255,12 +1633,7 @@ def reanalyze_project_from_raw_stems(
     full_audio, sr = load_audio_stereo(source_path, sr=sr)
     shutil.rmtree(pdir / ".warped_cache", ignore_errors=True)
 
-    raw_stems: Dict[str, np.ndarray] = {}
-    for key in STEM_ORDER:
-        p = raw_stems_dir / f"{key}.wav"
-        if p.exists():
-            arr, _ = load_audio_stereo(p, sr=sr)
-            raw_stems[key] = arr
+    raw_stems = _load_present_raw_stems(raw_stems_dir, sr)
 
     if not raw_stems:
         raise FileNotFoundError(f"Stems originais não encontrados em '{raw_stems_dir}'.")
@@ -1410,6 +1783,8 @@ def ensure_regencia_wav_materialized(
 ) -> ProjectMap:
     """Materialize tracks/regencia.wav atomically if deferred cue edits marked it dirty."""
     project = load_project_map(project_id, base_dir=base_dir)
+    if project.import_mode == "multitrack":
+        raise ValueError("Projetos importados em multipista já estão separados.")
     pdir = get_project_dir(project_id, base_dir)
     tracks_dir = pdir / "tracks"
     reg_wav_path = tracks_dir / "regencia.wav"
@@ -1474,6 +1849,8 @@ def rerender_guides_only(
     re-alignment whenever lead_in_bars/samples or Track Name announcement geometry changes.
     """
     project = load_project_map(project_id, base_dir=base_dir)
+    if project.import_mode == "multitrack":
+        raise ValueError("Projetos importados em multipista já estão separados.")
     pdir = get_project_dir(project_id, base_dir)
     tracks_dir = pdir / "tracks"
     sr = project.sample_rate
@@ -1703,6 +2080,8 @@ def reset_cues_from_current_regions(
     changes lead-in geometry.
     """
     project = load_project_map(project_id, base_dir=base_dir)
+    if project.import_mode == "multitrack":
+        raise ValueError("Projetos importados em multipista já estão separados.")
     pdir = get_project_dir(project_id, base_dir)
     tracks_dir = pdir / "tracks"
     sr = project.sample_rate
@@ -1716,8 +2095,10 @@ def reset_cues_from_current_regions(
         eff_reg.voice = "pt-BR-AntonioNeural"
 
     quantized_stems: Dict[str, np.ndarray] = {}
+    present_musical_ids = [t.id for t in project.tracks if t.id in MUSICAL_TRACK_IDS]
+    expected_keys = present_musical_ids if present_musical_ids else list(STEM_ORDER)
     missing_stems: List[str] = []
-    for key in STEM_ORDER:
+    for key in expected_keys:
         wav_path = tracks_dir / f"{key}.wav"
         if wav_path.exists():
             arr, _ = load_audio_stereo(wav_path, sr=sr)
@@ -1736,14 +2117,8 @@ def reset_cues_from_current_regions(
             quantized_stems = {k: (v / gain_scale).astype(np.float32) for k, v in quantized_stems.items()}
     else:
         raw_stems_dir = pdir / "raw_stems"
-        raw_stems: Dict[str, np.ndarray] = {}
-        duration_orig = 0.0
-        for key in STEM_ORDER:
-            p = raw_stems_dir / f"{key}.wav"
-            if p.exists():
-                arr, _ = load_audio_stereo(p, sr=sr)
-                raw_stems[key] = arr
-                duration_orig = max(duration_orig, arr.shape[1] / float(sr))
+        raw_stems = _load_present_raw_stems(raw_stems_dir, sr)
+        duration_orig = max((arr.shape[1] / float(sr) for arr in raw_stems.values()), default=0.0)
         if not raw_stems:
             raise FileNotFoundError(f"Stems ausentes para o projeto {project_id}.")
         existing_raw_bpms = [pt.raw_bpm for pt in project.bpm_curve]
@@ -1755,7 +2130,7 @@ def reset_cues_from_current_regions(
             sr=sr,
             count_in_bars=project.lead_in_bars if project.lead_in_bars > 0 else project.count_in_bars,
         )
-        quantized_stems, _ = quantize_stems(raw_stems, tempo_res, sr=sr, use_rubberband=False)
+        quantized_stems, _ = quantize_stems(raw_stems, tempo_res, sr=sr, return_report=True)
 
     total_target_samples = (
         int(project.total_num_samples)

@@ -8,10 +8,14 @@ import {
   fetchProject,
   fetchProjects,
   fetchVoiceClipManifest,
+  importMultitrackFiles,
+  importMultitrackLocal,
   initApiBase,
   previewVoiceCue,
   reseparateProject,
   sendPlaybackGuard,
+  setRegenciaSource,
+  trackWavUrl,
   updateClick,
   updateRegions,
   updateTrim,
@@ -89,7 +93,7 @@ function defaultMixStates(project: ProjectMap): Record<string, TrackMixState> {
     map[tr.id] = {
       volume: tr.default_volume,
       pan: tr.default_pan,
-      muted: false,
+      muted: Boolean(tr.muted),
       solo: false,
     };
   });
@@ -500,6 +504,26 @@ export const App: React.FC = () => {
 
       const engine = engineRef.current;
       if (!engine) return;
+
+      const origSourceMode = proj.has_original_regencia
+        ? (proj.active_regencia_source ?? "original")
+        : "generated";
+      engine.setRegenciaSourceMode(origSourceMode);
+      engine.setRegenciaOriginalBuffer(null);
+      if (proj.has_original_regencia) {
+        void (async () => {
+          try {
+            const res = await fetch(trackWavUrl(proj.project_id, "regencia_original", cacheBust));
+            if (!res.ok) return;
+            const buf = await engine.decodeAudioBytes(await res.arrayBuffer());
+            if (activeProjectRef.current?.project_id === proj.project_id) {
+              engine.setRegenciaOriginalBuffer(buf);
+            }
+          } catch {
+            // fallback gracefully to generated regencia
+          }
+        })();
+      }
 
       const versionKey = getVersionKey(proj.project_id);
       if (explicitMix && engine.activatePreloaded(proj.project_id, versionKey, targetMix)) {
@@ -1698,17 +1722,21 @@ export const App: React.FC = () => {
   const handleUploadFile = async (
     file: File,
     title: string,
-    config: ProcessingConfig
+    config: ProcessingConfig,
+    options?: { skipSeparation?: boolean; splitChannelMusicSide?: "left" | "right" | null }
   ): Promise<boolean> => {
     try {
-      const res = await uploadSongProject(file, title, config);
+      const res = await uploadSongProject(file, title, config, options);
       backgroundJobs.registerEnqueuedJob(
         res.job ?? {
           job_id: res.job_id,
           project_id: res.project_id,
           title,
           kind: "import",
-          lane: config.separation_engine === "fast_dsp" ? "fast" : "heavy",
+          lane:
+            config.separation_engine === "fast_dsp" || config.separation_engine === "none"
+              ? "fast"
+              : "heavy",
           separation_engine: config.separation_engine,
           status: "queued",
           stage: "Aguardando na fila...",
@@ -1726,6 +1754,82 @@ export const App: React.FC = () => {
       return false;
     }
   };
+
+  const handleImportMultitrack = async (payload: {
+    title: string;
+    config: ProcessingConfig;
+    roleOverrides: Record<string, string>;
+    localPaths?: string[];
+    files?: File[];
+  }): Promise<boolean> => {
+    try {
+      const res =
+        payload.localPaths && payload.localPaths.length > 0
+          ? await importMultitrackLocal(
+              payload.localPaths,
+              payload.title,
+              payload.config,
+              payload.roleOverrides
+            )
+          : await importMultitrackFiles(
+              payload.files ?? [],
+              payload.title,
+              payload.config,
+              payload.roleOverrides
+            );
+      backgroundJobs.registerEnqueuedJob(
+        res.job ?? {
+          job_id: res.job_id,
+          project_id: res.project_id,
+          title: payload.title,
+          kind: "import",
+          lane: "fast",
+          separation_engine: "none",
+          status: "queued",
+          stage: "Aguardando na fila...",
+          sub_stage: "queued",
+          progress: 0,
+          detail: "",
+          cancellable: true,
+          queued_at: new Date().toISOString(),
+        }
+      );
+      showToast(`"${payload.title}" adicionada à fila de preparo!`);
+      return true;
+    } catch (err) {
+      showToast(getFriendlyErrorMessage(err), true);
+      return false;
+    }
+  };
+
+  const handleChangeRegenciaSource = useCallback(
+    async (source: "generated" | "original") => {
+      if (!activeProject || !activeProject.has_original_regencia) return;
+      if (activeProject.active_regencia_source === source) return;
+      engineRef.current?.setRegenciaSourceMode(source);
+      const prev = activeProject;
+      const optimistic = { ...activeProject, active_regencia_source: source };
+      setActiveProject(optimistic);
+      setProjects((list) =>
+        list.map((p) => (p.project_id === optimistic.project_id ? optimistic : p))
+      );
+      try {
+        const updated = await setRegenciaSource(activeProject.project_id, source);
+        setActiveProject(updated);
+        setProjects((list) =>
+          list.map((p) => (p.project_id === updated.project_id ? updated : p))
+        );
+      } catch (err) {
+        engineRef.current?.setRegenciaSourceMode(prev.active_regencia_source ?? "generated");
+        setActiveProject(prev);
+        setProjects((list) =>
+          list.map((p) => (p.project_id === prev.project_id ? prev : p))
+        );
+        showToast(getFriendlyErrorMessage(err), true);
+      }
+    },
+    [activeProject, showToast]
+  );
 
   const handleCreateDemo = async (
     title: string,
@@ -2160,10 +2264,17 @@ export const App: React.FC = () => {
 
   const projectWithDrafts = useMemo(() => {
     if (!activeProject) return null;
+    const useOriginalPeaks =
+      Boolean(activeProject.has_original_regencia) &&
+      activeProject.active_regencia_source === "original" &&
+      (activeProject.original_regencia_peaks?.length ?? 0) > 0;
+    const displayRegPeaks = useOriginalPeaks
+      ? activeProject.original_regencia_peaks
+      : liveRegenciaPeaks;
     const tracks =
-      liveRegenciaPeaks && liveRegenciaPeaks.length > 0
+      displayRegPeaks && displayRegPeaks.length > 0
         ? activeProject.tracks.map((tr) =>
-            tr.id === "regencia" ? { ...tr, peaks: liveRegenciaPeaks } : tr
+            tr.id === "regencia" ? { ...tr, peaks: displayRegPeaks } : tr
           )
         : activeProject.tracks;
     return {
@@ -2255,6 +2366,7 @@ export const App: React.FC = () => {
             canClose={false}
             onClose={() => setShowImportModal(false)}
             onSubmitFile={handleUploadFile}
+            onSubmitMultitrack={handleImportMultitrack}
             onSubmitDemo={handleCreateDemo}
           />
         )
@@ -2293,6 +2405,9 @@ export const App: React.FC = () => {
             regionsDirty={regionsTimingDirty}
             onApplyRegions={() => void handleApplyQuantization()}
             onDiscardRegions={handleDiscardRegions}
+            hasOriginalRegencia={Boolean(activeProject?.has_original_regencia)}
+            activeRegenciaSource={activeProject?.active_regencia_source ?? "generated"}
+            onChangeRegenciaSource={(src) => void handleChangeRegenciaSource(src)}
             trimSettings={draftTrim}
             trimDirty={trimDirty}
             isSavingTrim={isSavingTrim}
@@ -2470,11 +2585,15 @@ export const App: React.FC = () => {
                     onFlushAutoSave={() => void regenciaAutoSave.flush()}
                     onRetryAutoSave={() => regenciaAutoSave.retry()}
                     onRequestResetCues={() => setShowResetCuesConfirmModal(true)}
+                    hasOriginalRegencia={Boolean(activeProject?.has_original_regencia)}
+                    activeRegenciaSource={activeProject?.active_regencia_source ?? "generated"}
+                    onChangeRegenciaSource={(src) => void handleChangeRegenciaSource(src)}
                   />
                 )}
 
                 {inspectorTab === "export" && draftClick && (
                   <ExportInspector
+                    key={activeProject!.project_id}
                     project={activeProject!}
                     clickSettings={draftClick}
                     trimSettings={draftTrim}
@@ -2547,6 +2666,7 @@ export const App: React.FC = () => {
           canClose={true}
           onClose={() => setShowImportModal(false)}
           onSubmitFile={handleUploadFile}
+          onSubmitMultitrack={handleImportMultitrack}
           onSubmitDemo={handleCreateDemo}
         />
       )}

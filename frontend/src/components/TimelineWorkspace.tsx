@@ -2,7 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Activity, GripVertical, Headphones, Layers, Mic, Redo2, Undo2, ZoomIn, ZoomOut } from "lucide-react";
 import type { MultitrackAudioEngine } from "../audio/MultitrackAudioEngine";
 import type { RegenciaSaveStatus } from "../hooks/useRegenciaAutoSave";
-import type { AppMode, CueEvent, ProjectMap, TempoRegion, TrackMixState, TrimSettings } from "../types";
+import type { AppMode, CueEvent, ProjectMap, RegenciaSourceMode, TempoRegion, TrackMixState, TrimSettings } from "../types";
 import { TrackHeader } from "./TrackHeader";
 import { quantTimeToSnappedBarBeat } from "../utils/timelineGrid";
 import {
@@ -44,6 +44,9 @@ interface TimelineWorkspaceProps {
   regionsDirty?: boolean;
   onApplyRegions?: () => void;
   onDiscardRegions?: () => void;
+  hasOriginalRegencia?: boolean;
+  activeRegenciaSource?: RegenciaSourceMode;
+  onChangeRegenciaSource?: (source: RegenciaSourceMode) => void;
   trimSettings?: TrimSettings;
   trimDirty?: boolean;
   isSavingTrim?: boolean;
@@ -136,6 +139,9 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
   regionsDirty = false,
   onApplyRegions,
   onDiscardRegions,
+  hasOriginalRegencia = false,
+  activeRegenciaSource = "generated",
+  onChangeRegenciaSource,
   trimSettings,
   trimDirty = false,
   isSavingTrim = false,
@@ -692,6 +698,9 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
               track={tr}
               engine={engine}
               hasOverride={overrideTrackIds?.has(tr.id)}
+              hasOriginalRegencia={hasOriginalRegencia}
+              activeRegenciaSource={activeRegenciaSource}
+              onChangeRegenciaSource={onChangeRegenciaSource}
               mix={
                 mixStates[tr.id] ?? {
                   volume: tr.default_volume,

@@ -52,9 +52,10 @@ def save_audio_wav(
     bit_depth: int = 24,
     peak_limit: bool = True,
     gain_scale: float = 1.0,
+    mono: bool = False,
 ) -> Path:
     """
-    Save float audio of shape (2, N) or (N,) to stereo WAV.
+    Save float audio of shape (2, N) or (N,) to stereo (or 1-ch mono when mono=True) WAV.
     - bit_depth=32 writes lossless IEEE FLOAT with zero peak limiting.
     - bit_depth=16 or 24 applies gain_scale first, and only peak-limits independently
       when peak_limit=True. Use peak_limit=False with compute_linked_gain() for stems.
@@ -75,7 +76,8 @@ def save_audio_wav(
         stereo = stereo * float(gain_scale)
 
     if bit_depth == 32:
-        sf.write(str(path), stereo.T, sr, subtype="FLOAT")
+        out_arr = np.mean(stereo, axis=0) if mono else stereo.T
+        sf.write(str(path), out_arr, sr, subtype="FLOAT")
         return path
 
     # Soft peak safety limit at -0.3 dBFS to avoid digital clipping when requested
@@ -85,7 +87,9 @@ def save_audio_wav(
             stereo = stereo * (0.966 / peak)
 
     subtype = "PCM_24" if bit_depth == 24 else "PCM_16"
-    sf.write(str(path), np.clip(stereo, -1.0, 1.0).T.astype(np.float32), sr, subtype=subtype)
+    clipped = np.clip(stereo, -1.0, 1.0).astype(np.float32)
+    out_arr = np.mean(clipped, axis=0) if mono else clipped.T
+    sf.write(str(path), out_arr, sr, subtype=subtype)
     return path
 
 

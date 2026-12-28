@@ -1,6 +1,13 @@
 import React, { useMemo, useRef, useState } from "react";
 import { AlertCircle, CheckCircle2, Loader2, Plus, RotateCcw, Trash2, Volume2 } from "lucide-react";
-import type { CueCategory, CueEvent, RegenciaSettings, TempoRegion, VoiceOption } from "../types";
+import type {
+  CueCategory,
+  CueEvent,
+  RegenciaSettings,
+  RegenciaSourceMode,
+  TempoRegion,
+  VoiceOption,
+} from "../types";
 import type { RegenciaSaveStatus } from "../hooks/useRegenciaAutoSave";
 import { getVoiceLabel } from "../uiLabels";
 import { computeCueTimes } from "../utils/timelineGrid";
@@ -40,6 +47,9 @@ interface CueInspectorProps {
   onRequestResetCues: () => void;
   onApplyRegions?: () => void;
   onDiscardRegions?: () => void;
+  hasOriginalRegencia?: boolean;
+  activeRegenciaSource?: RegenciaSourceMode;
+  onChangeRegenciaSource?: (source: RegenciaSourceMode) => void;
 }
 
 const PRESET_CUES: Array<{ label: string; text: string; category: CueCategory; lead: number }> = [
@@ -100,6 +110,9 @@ export const CueInspector: React.FC<CueInspectorProps> = ({
   onRequestResetCues,
   onApplyRegions,
   onDiscardRegions,
+  hasOriginalRegencia = false,
+  activeRegenciaSource = "generated",
+  onChangeRegenciaSource,
 }) => {
   const [filterCat, setFilterCat] = useState<string>("all");
   const lastNonEmptyTextRef = useRef<Map<string, string>>(new Map());
@@ -220,6 +233,22 @@ export const CueInspector: React.FC<CueInspectorProps> = ({
               )}
             </div>
           )}
+        </div>
+      )}
+
+      {hasOriginalRegencia && activeRegenciaSource === "original" && onChangeRegenciaSource && !readOnly && (
+        <div className="regencia-source-hint" role="status">
+          <span>
+            Você está ouvindo a <strong>Regência Original</strong> importada. As edições abaixo
+            alteram apenas a versão gerada.
+          </span>
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm"
+            onClick={() => onChangeRegenciaSource("generated")}
+          >
+            Ouvir Regência Gerada
+          </button>
         </div>
       )}
 

@@ -199,6 +199,8 @@ export class MultitrackAudioEngine {
   private regenciaSchedule: ScheduledRegenciaClip[] = [];
   private regenciaVolumeScale = 1.0;
   private regenciaSparseEnabled = false;
+  private regenciaSourceMode: "generated" | "original" = "generated";
+  private regenciaOriginalBuffer: AudioBuffer | null = null;
   private activeRegenciaClipNodes: Array<{ src: AudioBufferSourceNode; gain: GainNode }> = [];
 
   private activeProjectId: string | null = null;
@@ -632,6 +634,86 @@ export class MultitrackAudioEngine {
     return ctx.decodeAudioData(wavBytes.slice(0));
   }
 
+  setRegenciaOriginalBuffer(buf: AudioBuffer | null): void {
+    this.regenciaOriginalBuffer = buf;
+    if (this.regenciaSourceMode === "original" && this.isPlaying) {
+      this.applyActiveRegenciaSourceLive();
+    }
+  }
+
+  setRegenciaSourceMode(mode: "generated" | "original"): void {
+    if (this.regenciaSourceMode === mode) return;
+    this.regenciaSourceMode = mode;
+    if (this.isPlaying) {
+      this.applyActiveRegenciaSourceLive();
+    }
+  }
+
+  private applyActiveRegenciaSourceLive(): void {
+    if (!this.ctx) return;
+    const regTrack = this.tracks.get("regencia");
+    if (!regTrack) return;
+
+    const now = this.ctx.currentTime;
+    const swapAt = Math.max(now + 0.005, this.startCtxTime);
+    const offsetAtSwap = this.startOffsetSec + Math.max(0, swapAt - this.startCtxTime);
+
+    // Fade out monolithic regencia source if playing
+    if (regTrack.source) {
+      const oldSrc = regTrack.source;
+      const oldFade = regTrack.fadeGain;
+      try {
+        oldSrc.onended = () => {
+          try {
+            oldSrc.disconnect();
+            oldFade?.disconnect();
+          } catch {
+            // ignore
+          }
+        };
+        if (oldFade) {
+          oldFade.gain.cancelScheduledValues(swapAt);
+          oldFade.gain.setValueAtTime(oldFade.gain.value, swapAt);
+          oldFade.gain.linearRampToValueAtTime(0.0, swapAt + 0.005);
+        }
+        oldSrc.stop(swapAt + 0.006);
+      } catch {
+        // ignore
+      }
+      regTrack.source = undefined;
+      regTrack.fadeGain = undefined;
+    }
+    this.fadeOutActiveRegenciaClips(swapAt);
+
+    if (this.regenciaSourceMode === "original" && this.regenciaOriginalBuffer) {
+      if (offsetAtSwap >= this.regenciaOriginalBuffer.duration) return;
+      const src = this.ctx.createBufferSource();
+      src.buffer = this.regenciaOriginalBuffer;
+      const fadeGain = this.ctx.createGain();
+      fadeGain.gain.setValueAtTime(0.0, swapAt);
+      fadeGain.gain.linearRampToValueAtTime(1.0, swapAt + 0.006);
+      src.connect(fadeGain);
+      fadeGain.connect(regTrack.gainNode);
+      src.start(swapAt, offsetAtSwap);
+      regTrack.source = src;
+      regTrack.fadeGain = fadeGain;
+    } else if (this.regenciaSparseEnabled) {
+      this.scheduleSparseRegenciaFrom(this.ctx, swapAt, offsetAtSwap);
+    } else {
+      if (offsetAtSwap >= regTrack.buffer.duration) return;
+      const src = this.ctx.createBufferSource();
+      src.buffer = regTrack.buffer;
+      const fadeGain = this.ctx.createGain();
+      fadeGain.gain.setValueAtTime(0.0, swapAt);
+      fadeGain.gain.linearRampToValueAtTime(1.0, swapAt + 0.006);
+      src.connect(fadeGain);
+      fadeGain.connect(regTrack.gainNode);
+      src.start(swapAt, offsetAtSwap);
+      regTrack.source = src;
+      regTrack.fadeGain = fadeGain;
+    }
+  }
+
   setRegenciaSchedule(
     schedule: ScheduledRegenciaClip[],
     volumeScale: number,
@@ -642,6 +724,7 @@ export class MultitrackAudioEngine {
     this.regenciaSparseEnabled = enabled;
 
     if (!this.isPlaying || !this.ctx || !enabled) return;
+    if (this.regenciaSourceMode === "original") return;
     const regTrack = this.tracks.get("regencia");
     if (!regTrack) return;
 
@@ -1206,9 +1289,25 @@ export class MultitrackAudioEngine {
 
     const scheduleAt = ctx.currentTime + 0.025;
     for (const [id, tr] of this.tracks.entries()) {
-      if (id === "regencia" && this.regenciaSparseEnabled) {
-        this.scheduleSparseRegenciaFrom(ctx, scheduleAt, offset);
-        continue;
+      if (id === "regencia") {
+        if (this.regenciaSourceMode === "original" && this.regenciaOriginalBuffer) {
+          if (offset < this.regenciaOriginalBuffer.duration) {
+            const src = ctx.createBufferSource();
+            src.buffer = this.regenciaOriginalBuffer;
+            const fadeGain = ctx.createGain();
+            fadeGain.gain.setValueAtTime(1.0, scheduleAt);
+            src.connect(fadeGain);
+            fadeGain.connect(tr.gainNode);
+            src.start(scheduleAt, offset);
+            tr.source = src;
+            tr.fadeGain = fadeGain;
+          }
+          continue;
+        }
+        if (this.regenciaSparseEnabled) {
+          this.scheduleSparseRegenciaFrom(ctx, scheduleAt, offset);
+          continue;
+        }
       }
       const src = ctx.createBufferSource();
       src.buffer = tr.buffer;

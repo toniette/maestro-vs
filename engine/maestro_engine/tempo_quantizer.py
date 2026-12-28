@@ -547,6 +547,7 @@ def analyze_tempo_regions(
     force_single_bpm: Optional[float] = None,
     progress_cb: Optional[Callable[[float, str], None]] = None,
     analysis_window_samples: Optional[Tuple[int, int]] = None,
+    oracle_beats_orig: Optional[List[float]] = None,
 ) -> TempoAnalysisResult:
     """
     Detect beats, bar grid, and tempo regions across the active audio window, then map all
@@ -598,8 +599,26 @@ def analyze_tempo_regions(
     if progress_cb:
         progress_cb(0.45, f"Mapeando batidas em {len(coarse_segments)} região(ões) de andamento...")
 
-    beats_orig, fitted_bpms = _track_beats_per_segment(rhythm_sig, sr, hop_length, coarse_segments)
-    steady_single_bpm = fitted_bpms[0] if (len(coarse_segments) == 1 and len(fitted_bpms) == 1 and fitted_bpms[0] is not None) else None
+    if oracle_beats_orig and not (force_single_bpm and force_single_bpm > 30):
+        shifted_oracle = [
+            float(t) - offset_sec
+            for t in oracle_beats_orig
+            if (offset_sec - 0.05) <= float(t) <= (offset_sec + duration_orig + 0.5)
+        ]
+        shifted_oracle = [max(0.0, t) for t in shifted_oracle]
+        if len(shifted_oracle) >= 8:
+            beats_orig = shifted_oracle
+            ivs = np.diff(beats_orig)
+            med_iv = float(np.median(ivs[ivs > 0.1])) if np.any(ivs > 0.1) else 0.5
+            oracle_bpm = round(60.0 / max(0.25, med_iv), 2)
+            coarse_segments = [(0.0, duration_orig, oracle_bpm)]
+            steady_single_bpm = oracle_bpm
+        else:
+            beats_orig, fitted_bpms = _track_beats_per_segment(rhythm_sig, sr, hop_length, coarse_segments)
+            steady_single_bpm = fitted_bpms[0] if (len(coarse_segments) == 1 and len(fitted_bpms) == 1 and fitted_bpms[0] is not None) else None
+    else:
+        beats_orig, fitted_bpms = _track_beats_per_segment(rhythm_sig, sr, hop_length, coarse_segments)
+        steady_single_bpm = fitted_bpms[0] if (len(coarse_segments) == 1 and len(fitted_bpms) == 1 and fitted_bpms[0] is not None) else None
 
     # Align bar 1 downbeat near beginning of song
     beats_per_bar = 4

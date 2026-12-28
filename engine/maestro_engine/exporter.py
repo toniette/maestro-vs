@@ -9,7 +9,7 @@ import numpy as np
 
 from .audio_io import compute_linked_gain, load_audio_stereo, pad_or_trim, save_audio_wav
 from .models import ExportRequest, ProjectMap
-from .stems_catalog import CANONICAL_STEMS, EXPORT_FILE_NAMING
+from .stems_catalog import EXPORT_FILE_NAMING, MUSICAL_TRACK_IDS, SIMPLE_MUSIC_ID
 
 
 def export_project_multitrack(
@@ -18,9 +18,10 @@ def export_project_multitrack(
     request: ExportRequest,
 ) -> Tuple[Path, List[str]]:
     """
-    Export all selected quantized stems, Click, Regência, optional combined Guide track,
-    optional VS Mix (without click/regência), and mapa_vs.json to either a user-chosen
-    local folder or a downloadable ZIP archive.
+    Export all selected quantized stems (or single 'music' track on Simple VS), Click, Regência
+    (routing from regencia_original.wav when active_regencia_source == 'original'), optional
+    combined Guide track, optional VS Mix (without click/regência), and mapa_vs.json to either
+    a user-chosen local folder or a downloadable ZIP archive.
     Returns (export_path_or_zip, list_of_exported_filenames).
     """
     tracks_dir = project_dir / "tracks"
@@ -33,12 +34,21 @@ def export_project_multitrack(
 
     sr = request.sample_rate
     bit_depth = 24 if request.bit_depth == 24 else 16
+    use_original_regencia = (
+        bool(getattr(project_map, "has_original_regencia", False))
+        and getattr(project_map, "active_regencia_source", "generated") == "original"
+        and (tracks_dir / "regencia_original.wav").exists()
+    )
+    export_mono_music = getattr(project_map, "source_channel_mode", "stereo") == "mono"
 
     loaded: Dict[str, np.ndarray] = {}
     max_len = 0
 
     for track_info in project_map.tracks:
-        wav_path = tracks_dir / track_info.filename
+        if track_info.id == "regencia" and use_original_regencia:
+            wav_path = tracks_dir / "regencia_original.wav"
+        else:
+            wav_path = tracks_dir / track_info.filename
         if not wav_path.exists():
             continue
         audio, _ = load_audio_stereo(wav_path, sr=sr)
@@ -55,16 +65,25 @@ def export_project_multitrack(
 
     exported_files: List[str] = []
 
-    # Compute single linked gain across exported musical stems so relative balance stays intact
-    exported_stem_keys = [sk for sk in CANONICAL_STEMS if sk in loaded and sk in request.include_tracks]
+    # Compute single linked gain across exported musical tracks so relative balance stays intact
+    exported_stem_keys = [sk for sk in MUSICAL_TRACK_IDS if sk in loaded and sk in request.include_tracks]
     linked_gain, _ = compute_linked_gain(loaded, ceiling=0.966, stem_keys=exported_stem_keys)
 
     # 1) Individual selected tracks
     for tid in request.include_tracks:
         if tid in loaded and tid in EXPORT_FILE_NAMING:
             fname = EXPORT_FILE_NAMING[tid]
-            if tid in CANONICAL_STEMS:
-                save_audio_wav(out_dir / fname, loaded[tid], sr=sr, bit_depth=bit_depth, peak_limit=False, gain_scale=linked_gain)
+            if tid in MUSICAL_TRACK_IDS:
+                is_mono = (tid == SIMPLE_MUSIC_ID and export_mono_music)
+                save_audio_wav(
+                    out_dir / fname,
+                    loaded[tid],
+                    sr=sr,
+                    bit_depth=bit_depth,
+                    peak_limit=False,
+                    gain_scale=linked_gain,
+                    mono=is_mono,
+                )
             else:
                 save_audio_wav(out_dir / fname, loaded[tid], sr=sr, bit_depth=bit_depth, peak_limit=True)
             exported_files.append(fname)
@@ -81,21 +100,36 @@ def export_project_multitrack(
         exported_files.append(fname)
 
     # 3) Combined VS Mix without click/regência (10_VS_Mix_Sem_Click.wav)
-    if request.include_vs_mix:
+    if request.include_vs_mix and exported_stem_keys:
         vs_mix = np.zeros((2, max_len), dtype=np.float32)
-        for sk in CANONICAL_STEMS:
+        has_any_in_mix = False
+        for sk in exported_stem_keys:
             if sk == "vocals" and request.exclude_vocals_from_vs_mix:
                 continue
-            if sk in loaded and sk in request.include_tracks:
-                vs_mix += loaded[sk]
-        fname = "10_VS_Mix_Sem_Click.wav"
-        save_audio_wav(out_dir / fname, vs_mix, sr=sr, bit_depth=bit_depth, peak_limit=True)
-        exported_files.append(fname)
+            vs_mix += loaded[sk]
+            has_any_in_mix = True
+        if has_any_in_mix:
+            fname = "10_VS_Mix_Sem_Click.wav"
+            is_single_mono_mix = (
+                export_mono_music
+                and len(exported_stem_keys) == 1
+                and exported_stem_keys[0] == SIMPLE_MUSIC_ID
+            )
+            save_audio_wav(
+                out_dir / fname,
+                vs_mix,
+                sr=sr,
+                bit_depth=bit_depth,
+                peak_limit=True,
+                mono=is_single_mono_mix,
+            )
+            exported_files.append(fname)
 
     # 4) Export clean JSON Song Map (mapa_vs.json)
     map_payload = project_map.model_dump()
     # Omit bulky peak arrays from exported JSON map so it stays clean & readable
     map_payload.pop("source_peaks_db", None)
+    map_payload.pop("original_regencia_peaks", None)
     for tr in map_payload.get("tracks", []):
         tr.pop("peaks", None)
     map_file = out_dir / "mapa_vs.json"

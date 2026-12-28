@@ -13,6 +13,7 @@ class SeparationEngine(str, Enum):
     HTDEMUCS_6S = "htdemucs_6s"
     HTDEMUCS = "htdemucs"
     FAST_DSP = "fast_dsp"
+    NONE = "none"
 
 
 class ProcessingTelemetry(BaseModel):
@@ -44,6 +45,11 @@ class ProcessingTelemetry(BaseModel):
     warnings: List[str] = Field(default_factory=list)
     trimmed_head_past_bar1: bool = False
     shifted_bars: int = 0
+    import_mode: str = "single_separated"
+    channel_mode: str = "stereo"
+    has_original_regencia: bool = False
+    discarded_files: List[str] = Field(default_factory=list)
+    imported_file_map: Dict[str, str] = Field(default_factory=dict)
 
 
 class TrimSettings(BaseModel):
@@ -180,7 +186,7 @@ class BpmCurvePoint(BaseModel):
 
 
 class ProjectMap(BaseModel):
-    schema_version: int = 3
+    schema_version: int = 4
     project_id: str
     title: str
     source_filename: str
@@ -217,10 +223,16 @@ class ProjectMap(BaseModel):
     head_overhang_sec: float = 0.0
     tail_overhang_sec: float = 0.0
     orig_to_quant_anchors: List[Tuple[int, float]] = Field(default_factory=list)
+    import_mode: Literal["single_separated", "single_unseparated", "multitrack"] = "single_separated"
+    source_channel_mode: Literal["stereo", "mono"] = "stereo"
+    split_channel_music_side: Optional[Literal["left", "right"]] = None
+    has_original_regencia: bool = False
+    active_regencia_source: Literal["generated", "original"] = "generated"
+    original_regencia_peaks: List[float] = Field(default_factory=list)
 
 
 def migrate_project_map(raw: Dict[str, Any]) -> Dict[str, Any]:
-    """Idempotently migrate legacy schema_version 1/2 project JSON dicts to schema_version=3 (no-op behavior)."""
+    """Idempotently migrate legacy schema_version 1/2/3 project JSON dicts to schema_version=4."""
     data = dict(raw)
     version = int(data.get("schema_version") or 1)
     if version < 2:
@@ -264,11 +276,26 @@ def migrate_project_map(raw: Dict[str, Any]) -> Dict[str, Any]:
         data.setdefault("total_num_samples", 0)
         data.setdefault("click_stop_sample", None)
 
+    if version < 4:
+        data["schema_version"] = 4
+        data.setdefault("import_mode", "single_separated")
+        data.setdefault("source_channel_mode", "stereo")
+        data.setdefault("split_channel_music_side", None)
+        data.setdefault("has_original_regencia", False)
+        data.setdefault("active_regencia_source", "generated")
+        data.setdefault("original_regencia_peaks", [])
+
     data.setdefault("regencia_wav_dirty", False)
     data.setdefault("trimmed_leading_bars", 0)
     data.setdefault("head_overhang_sec", 0.0)
     data.setdefault("tail_overhang_sec", 0.0)
     data.setdefault("orig_to_quant_anchors", [])
+    data.setdefault("import_mode", "single_separated")
+    data.setdefault("source_channel_mode", "stereo")
+    data.setdefault("split_channel_music_side", None)
+    data.setdefault("has_original_regencia", False)
+    data.setdefault("active_regencia_source", "generated")
+    data.setdefault("original_regencia_peaks", [])
 
     raw_tracks = data.get("tracks")
     if isinstance(raw_tracks, list):

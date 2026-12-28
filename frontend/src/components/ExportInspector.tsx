@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import { CheckCircle2, Download, FolderOpen, RefreshCw } from "lucide-react";
 import type {
   ClickPreset,
@@ -57,6 +57,10 @@ export const ExportInspector: React.FC<ExportInspectorProps> = ({
   const [includeCombinedGuide, setIncludeCombinedGuide] = useState<boolean>(true);
   const [includeVsMix, setIncludeVsMix] = useState<boolean>(true);
   const [excludeVocalsFromMix, setExcludeVocalsFromMix] = useState<boolean>(true);
+  const trackIdsKey = project.tracks.map((t) => t.id).join(",");
+  const hasVocalsTrack = project.tracks.some((t) => t.id === "vocals");
+  const isSingleMusicTrack = project.import_mode === "single_unseparated";
+
   const [selectedTracks, setSelectedTracks] = useState<Record<string, boolean>>(() => {
     const init: Record<string, boolean> = {};
     project.tracks.forEach((t) => {
@@ -64,6 +68,14 @@ export const ExportInspector: React.FC<ExportInspectorProps> = ({
     });
     return init;
   });
+
+  useEffect(() => {
+    const next: Record<string, boolean> = {};
+    project.tracks.forEach((t) => {
+      next[t.id] = true;
+    });
+    setSelectedTracks(next);
+  }, [project.project_id, trackIdsKey]);
 
   const toggleTrack = (id: string) => {
     setSelectedTracks((prev) => ({ ...prev, [id]: !prev[id] }));
@@ -269,14 +281,14 @@ export const ExportInspector: React.FC<ExportInspectorProps> = ({
             />
           </label>
           <label className="checkbox-row">
-            <span>Gerar mix da banda sem Click</span>
+            <span>{isSingleMusicTrack ? "Gerar música sem Click (cópia)" : "Gerar mix da banda sem Click"}</span>
             <input
               type="checkbox"
               checked={includeVsMix}
               onChange={(e) => setIncludeVsMix(e.target.checked)}
             />
           </label>
-          {includeVsMix && (
+          {includeVsMix && hasVocalsTrack && (
             <label className="checkbox-row" style={{ paddingLeft: 14 }}>
               <span>Remover Voz principal do Mix VS</span>
               <input

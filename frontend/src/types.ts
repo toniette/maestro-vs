@@ -3,7 +3,35 @@ export type SeparationEngine =
   | "bs_roformer_sw"
   | "htdemucs_6s"
   | "htdemucs"
-  | "fast_dsp";
+  | "fast_dsp"
+  | "none";
+
+export type ImportMode = "single_separated" | "single_unseparated" | "multitrack";
+export type SourceChannelMode = "stereo" | "mono";
+export type SplitChannelSide = "left" | "right";
+export type RegenciaSourceMode = "generated" | "original";
+
+export type MultitrackRole =
+  | "drums"
+  | "bass"
+  | "guitar"
+  | "piano"
+  | "vocals"
+  | "other"
+  | "regencia_original"
+  | "discard_click";
+
+export interface MultitrackFileEntry {
+  key: string;
+  displayName: string;
+  sizeBytes: number;
+  role: MultitrackRole;
+  confidence: number;
+  needsReview: boolean;
+  file?: File;
+  sourcePath?: string;
+  fromZip?: boolean;
+}
 
 export interface TrimSettings {
   enabled: boolean;
@@ -51,6 +79,11 @@ export interface ProcessingTelemetry {
   warnings: string[];
   trimmed_head_past_bar1?: boolean;
   shifted_bars?: number;
+  import_mode?: ImportMode;
+  channel_mode?: SourceChannelMode;
+  has_original_regencia?: boolean;
+  discarded_files?: string[];
+  imported_file_map?: Record<string, string>;
 }
 export type ClickPreset = "ableton_wood" | "digital_beep" | "rimshot" | "cowbell";
 export type ClickSubdivision = "1/4" | "1/8" | "1/16";
@@ -193,6 +226,12 @@ export interface ProjectMap {
   head_overhang_sec?: number;
   tail_overhang_sec?: number;
   orig_to_quant_anchors?: Array<[number, number]>;
+  import_mode?: ImportMode;
+  source_channel_mode?: SourceChannelMode;
+  split_channel_music_side?: SplitChannelSide | null;
+  has_original_regencia?: boolean;
+  active_regencia_source?: RegenciaSourceMode;
+  original_regencia_peaks?: number[];
 }
 
 export type BootStatus = "booting" | "ready" | "error";
@@ -323,6 +362,12 @@ declare global {
       isDesktop: boolean;
       platform: string;
       pickExportFolder: () => Promise<string | null>;
+      pickMultitrackFiles?: () => Promise<string[]>;
+      pickMultitrackFolder?: () => Promise<string[]>;
+      inspectMultitrackPaths?: (paths: string[]) => Promise<{
+        entries: Array<{ name: string; sizeBytes: number; sourcePath: string; fromZip: boolean }>;
+        ignoredCount: number;
+      }>;
       openFolder: (folderPath: string) => Promise<boolean>;
       getEngineUrl: () => Promise<string>;
     };

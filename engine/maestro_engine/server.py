@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import logging
 import os
 import shutil
@@ -8,7 +9,7 @@ import threading
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, Literal, Optional
 
 from fastapi import Body, FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.concurrency import run_in_threadpool
@@ -53,6 +54,8 @@ from .pipeline import (
     reseparate_project,
     reset_cues_from_current_regions,
     run_full_pipeline,
+    run_multitrack_pipeline,
+    set_project_regencia_source,
 )
 from .regencia_generator import (
     get_available_voices,
@@ -300,11 +303,27 @@ def api_delete_project(project_id: str):
         return {"deleted": True, "project_id": project_id}
 
 
+MAX_MULTITRACK_UPLOAD_BYTES = 3 * 1024 * 1024 * 1024  # 3 GiB aggregate cap
+
+
+class RegenciaSourcePayload(BaseModel):
+    source: Literal["generated", "original"]
+
+
+class MultitrackLocalImportPayload(BaseModel):
+    title: Optional[str] = None
+    paths: List[str]
+    role_overrides: Dict[str, str] = {}
+    config: ProcessingConfig = ProcessingConfig(separation_engine=SeparationEngine.NONE)
+
+
 @app.post("/api/projects/upload")
 async def api_upload_project(
     file: UploadFile = File(...),
     title: Optional[str] = Form(default=None),
     config_json: Optional[str] = Form(default=None),
+    skip_separation: bool = Form(default=False),
+    split_channel_music_side: Optional[str] = Form(default=None),
 ):
     if not file.filename:
         raise HTTPException(status_code=400, detail="Nenhum arquivo enviado.")
@@ -315,6 +334,16 @@ async def api_upload_project(
             config = ProcessingConfig.model_validate_json(config_json)
         except Exception as exc:
             raise HTTPException(status_code=400, detail=f"Configuração inválida: {exc}")
+
+    side_norm: Optional[Literal["left", "right"]] = None
+    if split_channel_music_side:
+        s = split_channel_music_side.strip().lower()
+        if s not in ("left", "right"):
+            raise HTTPException(status_code=400, detail="Lado de canal inválido. Use 'left' ou 'right'.")
+        side_norm = s  # type: ignore[assignment]
+
+    if skip_separation:
+        config.separation_engine = SeparationEngine.NONE
 
     song_title = (title or Path(file.filename).stem).strip() or "Nova Música VS"
     project_id = f"vs_{uuid.uuid4().hex[:10]}"
@@ -363,6 +392,8 @@ async def api_upload_project(
             progress_cb=progress_cb,
             cancel_event=cancel_evt,
             process_cb=process_cb,
+            skip_separation=skip_separation,
+            split_channel_music_side=side_norm,
         )
 
     try:
@@ -372,6 +403,159 @@ async def api_upload_project(
             title=song_title,
             kind="import",
             separation_engine=config.separation_engine,
+            runner=_runner,
+            cleanup_cb=_cleanup,
+        )
+    except QueueFullError as exc:
+        _cleanup()
+        raise HTTPException(status_code=429, detail=str(exc))
+    except ProjectBusyError as exc:
+        _cleanup()
+        raise HTTPException(status_code=409, detail=str(exc))
+
+    return {"job_id": job_id, "project_id": project_id, "job": job.model_dump()}
+
+
+@app.post("/api/projects/import-multitrack-local")
+def api_import_multitrack_local(payload: MultitrackLocalImportPayload):
+    if not payload.paths:
+        raise HTTPException(status_code=400, detail="Nenhum arquivo ou pasta selecionado.")
+
+    resolved_paths: List[Path] = []
+    for raw_p in payload.paths:
+        p = Path(raw_p)
+        if not p.is_absolute():
+            raise HTTPException(status_code=400, detail=f"Caminho local inválido: {raw_p}")
+        if p.is_symlink():
+            raise HTTPException(status_code=400, detail=f"Links simbólicos não são permitidos: {p.name}")
+        if not p.exists():
+            raise HTTPException(status_code=400, detail=f"Caminho não encontrado: {p.name}")
+        if not (p.is_file() or p.is_dir()):
+            raise HTTPException(status_code=400, detail=f"Tipo de item inválido: {p.name}")
+        resolved_paths.append(p.resolve())
+
+    song_title = (payload.title or resolved_paths[0].stem).strip() or "VS Multipista"
+    cfg = payload.config.model_copy(deep=True)
+    cfg.separation_engine = SeparationEngine.NONE
+    project_id = f"vs_{uuid.uuid4().hex[:10]}"
+    job_id = f"job_{uuid.uuid4().hex[:10]}"
+
+    def _runner(cancel_evt, progress_cb, _process_cb) -> None:
+        run_multitrack_pipeline(
+            paths=resolved_paths,
+            title=song_title,
+            config=cfg,
+            role_overrides=payload.role_overrides,
+            project_id=project_id,
+            base_dir=PROJECTS_BASE_DIR,
+            progress_cb=progress_cb,
+            cancel_event=cancel_evt,
+        )
+
+    try:
+        job = JOB_QUEUE.enqueue(
+            job_id=job_id,
+            project_id=project_id,
+            title=song_title,
+            kind="import",
+            separation_engine=SeparationEngine.NONE,
+            runner=_runner,
+        )
+    except QueueFullError as exc:
+        raise HTTPException(status_code=429, detail=str(exc))
+    except ProjectBusyError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+
+    return {"job_id": job_id, "project_id": project_id, "job": job.model_dump()}
+
+
+@app.post("/api/projects/import-multitrack")
+async def api_import_multitrack(
+    files: List[UploadFile] = File(...),
+    title: Optional[str] = Form(default=None),
+    config_json: Optional[str] = Form(default=None),
+    role_overrides_json: Optional[str] = Form(default=None),
+):
+    if not files:
+        raise HTTPException(status_code=400, detail="Nenhum arquivo enviado.")
+
+    config = ProcessingConfig(separation_engine=SeparationEngine.NONE)
+    if config_json:
+        try:
+            config = ProcessingConfig.model_validate_json(config_json)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Configuração inválida: {exc}")
+    config.separation_engine = SeparationEngine.NONE
+
+    role_overrides: Dict[str, str] = {}
+    if role_overrides_json:
+        try:
+            parsed_ov = json.loads(role_overrides_json)
+            if isinstance(parsed_ov, dict):
+                role_overrides = {str(k): str(v) for k, v in parsed_ov.items()}
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Mapeamento de faixas inválido: {exc}")
+
+    project_id = f"vs_{uuid.uuid4().hex[:10]}"
+    job_id = f"job_{uuid.uuid4().hex[:10]}"
+    upload_dir = PROJECTS_BASE_DIR / ".queue_uploads" / job_id
+    upload_dir.mkdir(parents=True, exist_ok=True)
+
+    saved_paths: List[Path] = []
+    total_written = 0
+    chunk_size = 1024 * 1024
+    try:
+        for idx, up in enumerate(files):
+            raw_name = Path(up.filename or f"track_{idx}.wav").name
+            safe_name = f"{idx:02d}_{raw_name}"
+            dst = upload_dir / safe_name
+            out = await run_in_threadpool(open, dst, "wb")
+            try:
+                while True:
+                    chunk = await up.read(chunk_size)
+                    if not chunk:
+                        break
+                    total_written += len(chunk)
+                    if total_written > MAX_MULTITRACK_UPLOAD_BYTES:
+                        raise HTTPException(
+                            status_code=413,
+                            detail="O pacote enviado ultrapassa o limite máximo de 3 GB.",
+                        )
+                    await run_in_threadpool(out.write, chunk)
+            finally:
+                await run_in_threadpool(out.close)
+            saved_paths.append(dst)
+            if raw_name in role_overrides and safe_name not in role_overrides:
+                role_overrides[safe_name] = role_overrides[raw_name]
+    except Exception:
+        shutil.rmtree(upload_dir, ignore_errors=True)
+        raise
+
+    first_stem = Path(files[0].filename or "VS Multipista").stem
+    song_title = (title or first_stem).strip() or "VS Multipista"
+
+    def _cleanup() -> None:
+        shutil.rmtree(upload_dir, ignore_errors=True)
+
+    def _runner(cancel_evt, progress_cb, _process_cb) -> None:
+        run_multitrack_pipeline(
+            paths=saved_paths,
+            title=song_title,
+            config=config,
+            role_overrides=role_overrides,
+            project_id=project_id,
+            base_dir=PROJECTS_BASE_DIR,
+            progress_cb=progress_cb,
+            cancel_event=cancel_evt,
+        )
+
+    try:
+        job = JOB_QUEUE.enqueue(
+            job_id=job_id,
+            project_id=project_id,
+            title=song_title,
+            kind="import",
+            separation_engine=SeparationEngine.NONE,
             runner=_runner,
             cleanup_cb=_cleanup,
         )
@@ -438,6 +622,11 @@ def api_reseparate_project(project_id: str, payload: ReseparatePayload = Body(de
         proj = load_project_map(project_id, base_dir=PROJECTS_BASE_DIR)
     except FileNotFoundError:
         raise HTTPException(status_code=404, detail="Projeto não encontrado.")
+    if proj.import_mode == "multitrack":
+        raise HTTPException(
+            status_code=409,
+            detail="Projetos importados em multipista já estão separados em faixas.",
+        )
 
     job_id = f"job_{uuid.uuid4().hex[:10]}"
     project_lock = _get_project_lock(project_id)
@@ -541,6 +730,23 @@ def api_delete_show(show_id: str):
             return {"deleted": True, "show_id": safe_id}
         except FileNotFoundError:
             raise HTTPException(status_code=404, detail="Plano de show não encontrado.")
+
+
+@app.put("/api/projects/{project_id}/regencia-source", response_model=ProjectMap)
+def api_set_regencia_source(project_id: str, payload: RegenciaSourcePayload):
+    _ensure_project_not_busy(project_id)
+    with _get_project_lock(project_id):
+        _ensure_project_not_busy(project_id)
+        try:
+            return set_project_regencia_source(
+                project_id=project_id,
+                source=payload.source,
+                base_dir=PROJECTS_BASE_DIR,
+            )
+        except FileNotFoundError:
+            raise HTTPException(status_code=404, detail="Projeto não encontrado.")
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
 
 
 @app.get("/api/projects/{project_id}/tracks/{track_id}.wav")

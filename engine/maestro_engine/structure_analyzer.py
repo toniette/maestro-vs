@@ -9,6 +9,7 @@ from scipy.ndimage import gaussian_filter1d
 
 from .audio_io import to_mono
 from .models import CueCategory, CueEvent, RegenciaSettings, TempoRegion
+from .stems_catalog import CANONICAL_STEMS, SIMPLE_MUSIC_ID
 from .tempo_quantizer import bar_beat_to_quant_time
 
 INSTRUMENT_PT = {
@@ -285,9 +286,22 @@ def analyze_structure_and_cues(
     if total_bars == 0:
         return []
 
+    # Filter strictly to musical tracks (never include regencia_original in analysis)
+    musical_stems = {
+        k: v for k, v in quantized_stems.items()
+        if k in CANONICAL_STEMS or k == SIMPLE_MUSIC_ID
+    }
+    if not musical_stems:
+        return []
+
+    single_unseparated = (
+        SIMPLE_MUSIC_ID in musical_stems
+        and not any(k in musical_stems for k in CANONICAL_STEMS)
+    )
+
     # Build exact sample ranges for every quantized bar
     bar_samples: List[Tuple[int, int]] = []
-    total_samples = max(st.shape[1] for st in quantized_stems.values())
+    total_samples = max(st.shape[1] for st in musical_stems.values())
     for b in range(total_bars):
         s0 = int(round(bar_start_times_quant[b] * sr))
         if b + 1 < total_bars:
@@ -297,13 +311,32 @@ def analyze_structure_and_cues(
         bar_samples.append((max(0, s0), max(s0 + 1, min(total_samples, s1))))
 
     # Mono mixes per stem + full quantized mix
-    stem_monos = {k: to_mono(v) for k, v in quantized_stems.items()}
-    full_mono = sum(stem_monos.values()) / max(1.0, np.sqrt(len(stem_monos)))
-
-    stem_db: Dict[str, np.ndarray] = {
-        k: _bar_rms_db(m, bar_samples) for k, m in stem_monos.items()
-    }
-    total_db = _bar_rms_db(full_mono, bar_samples)
+    stem_monos = {k: to_mono(v) for k, v in musical_stems.items()}
+    if single_unseparated:
+        full_mono = stem_monos[SIMPLE_MUSIC_ID]
+        # Lightweight HPSS proxy for structural section novelty without claiming single-instrument cues
+        ds_step = 2 if sr >= 32000 else 1
+        y_ds = full_mono[::ds_step]
+        try:
+            harm_ds, perc_ds = librosa.effects.hpss(y_ds, margin=1.5)
+            # Expand back to sample indices roughly for per-bar RMS proxies
+            harm_proxy = np.repeat(harm_ds, ds_step)[: len(full_mono)]
+            perc_proxy = np.repeat(perc_ds, ds_step)[: len(full_mono)]
+        except Exception:
+            harm_proxy = full_mono
+            perc_proxy = full_mono
+        stem_db: Dict[str, np.ndarray] = {
+            SIMPLE_MUSIC_ID: _bar_rms_db(full_mono, bar_samples),
+        }
+        vocals_proxy_db = _bar_rms_db(harm_proxy, bar_samples)
+        drums_proxy_db = _bar_rms_db(perc_proxy, bar_samples)
+        total_db = stem_db[SIMPLE_MUSIC_ID]
+    else:
+        full_mono = sum(stem_monos.values()) / max(1.0, np.sqrt(len(stem_monos)))
+        stem_db = {k: _bar_rms_db(m, bar_samples) for k, m in stem_monos.items()}
+        total_db = _bar_rms_db(full_mono, bar_samples)
+        vocals_proxy_db = stem_db.get("vocals", np.full(total_bars, -60.0))
+        drums_proxy_db = stem_db.get("drums", np.full(total_bars, -60.0))
 
     # Determine per-stem activity boolean per bar
     stem_active: Dict[str, np.ndarray] = {}
@@ -350,8 +383,8 @@ def analyze_structure_and_cues(
         total_bars=total_bars,
         bar_feats=bar_feats,
         total_db=total_db,
-        vocals_db=stem_db.get("vocals", np.full(total_bars, -60.0)),
-        drums_db=stem_db.get("drums", np.full(total_bars, -60.0)),
+        vocals_db=vocals_proxy_db,
+        drums_db=drums_proxy_db,
         regions=regions,
     )
 
@@ -399,9 +432,9 @@ def analyze_structure_and_cues(
                     confidence=0.95,
                 )
 
-    # 3) Instrument & Vocal Entrances
+    # 3) Instrument & Vocal Entrances (skipped on unseparated single-track VS)
     band_entrance_bars = set()
-    if regencia_settings.include_entrances:
+    if regencia_settings.include_entrances and not single_unseparated:
         band_keys = ["drums", "bass", "guitar", "piano"]
         last_entrance_bar: Dict[str, int] = {}
         for b in range(1, total_bars):  # 0-indexed bar index (bar b+1 in 1-indexed)
@@ -469,7 +502,7 @@ def analyze_structure_and_cues(
                     )
 
     # 4) Instrumental Solos (Vocals absent + one lead instrument dominant for >= 2 bars)
-    if regencia_settings.include_solos:
+    if regencia_settings.include_solos and not single_unseparated:
         lead_candidates = ["guitar", "piano", "other", "bass"]
         v_act = stem_active.get("vocals", np.zeros(total_bars, dtype=bool))
         b = 0
@@ -516,7 +549,7 @@ def analyze_structure_and_cues(
             b += 1
 
     # 5) Drum Fills ("Virada") — transient burst on last 1-2 beats of a bar
-    if regencia_settings.include_fills and "drums" in stem_monos:
+    if regencia_settings.include_fills and not single_unseparated and "drums" in stem_monos:
         drums_mono = stem_monos["drums"]
         d_act = stem_active["drums"]
         hop = 256
@@ -556,7 +589,7 @@ def analyze_structure_and_cues(
                     )
 
     # 6) Instrument Phrases / Conventions ("Frase de guitarra", "Frase de teclado", etc.)
-    if regencia_settings.include_phrases:
+    if regencia_settings.include_phrases and not single_unseparated:
         v_act = stem_active.get("vocals", np.zeros(total_bars, dtype=bool))
         for k in ["guitar", "piano", "other"]:
             mono = stem_monos.get(k)

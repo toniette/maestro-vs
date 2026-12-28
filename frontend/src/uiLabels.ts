@@ -59,7 +59,23 @@ const ENGINE_LABELS: Record<string, string> = {
   htdemucs_6s: "Padrão (6 instrumentos)",
   htdemucs: "Padrão (4 instrumentos)",
   fast_dsp: "Prévia Rápida",
+  none: "Sem separação",
 };
+
+export const MULTITRACK_ROLE_LABELS: Record<string, string> = {
+  drums: "Bateria",
+  bass: "Baixo",
+  guitar: "Guitarra / Violão",
+  piano: "Teclado / Piano",
+  vocals: "Voz",
+  other: "Outros",
+  regencia_original: "Regência Original",
+  discard_click: "Ignorar (Click)",
+};
+
+export function getMultitrackRoleLabel(role: string): string {
+  return MULTITRACK_ROLE_LABELS[role] ?? "Outros";
+}
 
 const QUANTIZATION_LABELS: Record<string, string> = {
   bypass_identity: "Tempo original preservado",
@@ -131,7 +147,13 @@ export function getFriendlyErrorMessage(raw: unknown): string {
     return "A fila de preparo está cheia. Aguarde uma música concluir antes de adicionar outra.";
   }
   if (low.includes("413") || low.includes("muito grande")) {
-    return "Arquivo muito grande. Escolha um arquivo de áudio menor (até 500 MB).";
+    return "Arquivo muito grande. Escolha um arquivo de áudio menor.";
+  }
+  if (low.includes("senha") || low.includes("criptograf")) {
+    return "O arquivo compactado está protegido por senha. Extraia antes de importar.";
+  }
+  if (low.includes("dentro de outro zip") || low.includes("inseguro") || low.includes("simbólic")) {
+    return "O arquivo compactado contém itens não suportados. Extraia a pasta antes de importar.";
   }
   if (low.includes("409") || low.includes("em andamento") || low.includes("processada")) {
     return "Esta música está sendo processada no momento. Aguarde ou cancele antes de editar.";

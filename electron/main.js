@@ -115,6 +115,137 @@ ipcMain.handle("maestro:pickExportFolder", async () => {
   return result.filePaths[0];
 });
 
+const MT_AUDIO_EXTS = new Set([".wav", ".mp3", ".flac", ".m4a", ".ogg", ".aiff", ".aif"]);
+const MT_JUNK_NAMES = new Set([".ds_store", "thumbs.db", "desktop.ini"]);
+
+function readZipCentralDirectoryNames(zipPath) {
+  const stat = fs.statSync(zipPath);
+  const tailSize = Math.min(stat.size, 65557);
+  const fd = fs.openSync(zipPath, "r");
+  try {
+    const tailBuf = Buffer.alloc(tailSize);
+    fs.readSync(fd, tailBuf, 0, tailSize, stat.size - tailSize);
+    let eocdOffset = -1;
+    for (let i = tailSize - 22; i >= 0; i--) {
+      if (tailBuf.readUInt32LE(i) === 0x06054b50) {
+        eocdOffset = i;
+        break;
+      }
+    }
+    if (eocdOffset < 0) {
+      throw new Error(`O arquivo ${path.basename(zipPath)} não é um ZIP válido.`);
+    }
+    const cdSize = tailBuf.readUInt32LE(eocdOffset + 12);
+    const cdOffset = tailBuf.readUInt32LE(eocdOffset + 16);
+    if (cdOffset === 0xffffffff || cdSize === 0xffffffff || cdOffset + cdSize > stat.size) {
+      throw new Error(`O arquivo ${path.basename(zipPath)} usa formato ZIP64 ou está incompleto.`);
+    }
+    const cdBuf = Buffer.alloc(cdSize);
+    fs.readSync(fd, cdBuf, 0, cdSize, cdOffset);
+    const entries = [];
+    let pos = 0;
+    while (pos + 46 <= cdSize && cdBuf.readUInt32LE(pos) === 0x02014b50) {
+      const flagBits = cdBuf.readUInt16LE(pos + 8);
+      const uncompSize = cdBuf.readUInt32LE(pos + 24);
+      const nameLen = cdBuf.readUInt16LE(pos + 28);
+      const extraLen = cdBuf.readUInt16LE(pos + 30);
+      const commentLen = cdBuf.readUInt16LE(pos + 32);
+      const extAttr = cdBuf.readUInt32LE(pos + 38);
+      const name = cdBuf.toString("utf8", pos + 46, pos + 46 + nameLen).replace(/\\/g, "/");
+      pos += 46 + nameLen + extraLen + commentLen;
+      if (name.endsWith("/") || name.includes("__MACOSX/")) continue;
+      const base = path.posix.basename(name);
+      if (base.startsWith("._") || MT_JUNK_NAMES.has(base.toLowerCase())) continue;
+      if (flagBits & 0x1) continue;
+      const mode = (extAttr >>> 16) & 0o170000;
+      if (mode === 0o120000) continue;
+      const ext = path.posix.extname(base).toLowerCase();
+      if (!MT_AUDIO_EXTS.has(ext)) continue;
+      entries.push({ name, sizeBytes: uncompSize, sourcePath: zipPath, fromZip: true });
+    }
+    return entries;
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function collectLocalPaths(paths) {
+  const entries = [];
+  const ignoredCount = { n: 0 };
+  const walkDir = (dirPath, rootDir) => {
+    for (const dirent of fs.readdirSync(dirPath, { withFileTypes: true })) {
+      if (dirent.isSymbolicLink() || dirent.name === "__MACOSX" || dirent.name.startsWith(".")) {
+        ignoredCount.n += 1;
+        continue;
+      }
+      const full = path.join(dirPath, dirent.name);
+      if (dirent.isDirectory()) {
+        walkDir(full, rootDir);
+      } else if (dirent.isFile()) {
+        const lower = dirent.name.toLowerCase();
+        if (MT_JUNK_NAMES.has(lower) || lower.startsWith("._")) {
+          ignoredCount.n += 1;
+          continue;
+        }
+        const ext = path.extname(dirent.name).toLowerCase();
+        if (!MT_AUDIO_EXTS.has(ext)) {
+          ignoredCount.n += 1;
+          continue;
+        }
+        const rel = path.relative(rootDir, full).replace(/\\/g, "/");
+        entries.push({ name: rel, sizeBytes: fs.statSync(full).size, sourcePath: full, fromZip: false });
+      }
+    }
+  };
+  for (const p of paths || []) {
+    if (!p || !fs.existsSync(p)) continue;
+    const st = fs.lstatSync(p);
+    if (st.isSymbolicLink()) continue;
+    if (st.isDirectory()) {
+      walkDir(p, p);
+    } else if (st.isFile()) {
+      const ext = path.extname(p).toLowerCase();
+      if (ext === ".zip") {
+        entries.push(...readZipCentralDirectoryNames(p));
+      } else if (MT_AUDIO_EXTS.has(ext)) {
+        entries.push({ name: path.basename(p), sizeBytes: st.size, sourcePath: p, fromZip: false });
+      } else {
+        ignoredCount.n += 1;
+      }
+    }
+  }
+  return { entries, ignoredCount: ignoredCount.n };
+}
+
+ipcMain.handle("maestro:pickMultitrackFiles", async () => {
+  const result = await dialog.showOpenDialog(mainWindow, {
+    title: "Escolher faixas do VS Multipista ou arquivo ZIP",
+    properties: ["openFile", "multiSelections"],
+    filters: [
+      { name: "Áudio e ZIP", extensions: ["wav", "mp3", "flac", "m4a", "ogg", "aiff", "aif", "zip"] },
+    ],
+  });
+  if (result.canceled || !result.filePaths.length) {
+    return [];
+  }
+  return result.filePaths;
+});
+
+ipcMain.handle("maestro:pickMultitrackFolder", async () => {
+  const result = await dialog.showOpenDialog(mainWindow, {
+    title: "Escolher pasta com faixas do VS Multipista",
+    properties: ["openDirectory"],
+  });
+  if (result.canceled || !result.filePaths.length) {
+    return [];
+  }
+  return result.filePaths;
+});
+
+ipcMain.handle("maestro:inspectMultitrackPaths", async (_evt, paths) => {
+  return collectLocalPaths(paths);
+});
+
 ipcMain.handle("maestro:openFolder", async (_evt, folderPath) => {
   if (folderPath && fs.existsSync(folderPath)) {
     await shell.openPath(folderPath);

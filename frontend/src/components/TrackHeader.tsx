@@ -1,6 +1,6 @@
 import React from "react";
 import type { MultitrackAudioEngine } from "../audio/MultitrackAudioEngine";
-import type { AppMode, StemTrackInfo, TrackMixState } from "../types";
+import type { AppMode, RegenciaSourceMode, StemTrackInfo, TrackMixState } from "../types";
 import { formatPanLabel } from "../uiLabels";
 import { EditableSlider, parsePanInput, parsePercentInput } from "./EditableSlider";
 import { TrackLevelMeter } from "./LevelMeter";
@@ -12,6 +12,9 @@ interface TrackHeaderProps {
   mix: TrackMixState;
   engine?: MultitrackAudioEngine | null;
   hasOverride?: boolean;
+  hasOriginalRegencia?: boolean;
+  activeRegenciaSource?: RegenciaSourceMode;
+  onChangeRegenciaSource?: (source: RegenciaSourceMode) => void;
   onChangeMix: (trackId: string, patch: Partial<TrackMixState>) => void;
   onMixGestureStart?: (key: string) => void;
   onMixGestureEnd?: (key: string, label: string) => void;
@@ -24,6 +27,9 @@ export const TrackHeader: React.FC<TrackHeaderProps> = ({
   mix,
   engine = null,
   hasOverride = false,
+  hasOriginalRegencia = false,
+  activeRegenciaSource = "generated",
+  onChangeRegenciaSource,
   onChangeMix,
   onMixGestureStart,
   onMixGestureEnd,
@@ -43,7 +49,28 @@ export const TrackHeader: React.FC<TrackHeaderProps> = ({
               {track.name}
             </span>
             {hasOverride && <span className="override-dot" title="Ajuste próprio desta música" />}
-            <span className="track-tag">{track.category === "guide" ? "GUIA" : "FAIXA"}</span>
+            {track.id === "regencia" && hasOriginalRegencia && onChangeRegenciaSource ? (
+              <div className="regencia-source-toggle" role="group" aria-label="Origem da Regência">
+                <button
+                  type="button"
+                  className={activeRegenciaSource === "original" ? "active" : ""}
+                  onClick={() => onChangeRegenciaSource("original")}
+                  title="Ouvir a Regência original importada"
+                >
+                  Original
+                </button>
+                <button
+                  type="button"
+                  className={activeRegenciaSource === "generated" ? "active" : ""}
+                  onClick={() => onChangeRegenciaSource("generated")}
+                  title="Ouvir a Regência gerada pelo app"
+                >
+                  Gerada
+                </button>
+              </div>
+            ) : (
+              <span className="track-tag">{track.category === "guide" ? "GUIA" : "FAIXA"}</span>
+            )}
           </div>
 
           <div className="ms-group">

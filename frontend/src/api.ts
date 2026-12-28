@@ -8,8 +8,10 @@ import type {
   ProcessingConfig,
   ProjectMap,
   RegenciaSettings,
+  RegenciaSourceMode,
   SeparationEngine,
   ShowPlan,
+  SplitChannelSide,
   TempoRegion,
   TrimSettings,
 } from "./types";
@@ -82,16 +84,78 @@ export async function deleteProject(projectId: string): Promise<void> {
 export async function uploadSongProject(
   file: File,
   title: string,
-  config: ProcessingConfig
+  config: ProcessingConfig,
+  options?: {
+    skipSeparation?: boolean;
+    splitChannelMusicSide?: SplitChannelSide | null;
+  }
 ): Promise<{ job_id: string; project_id: string; job?: JobProgress }> {
   const fd = new FormData();
   fd.append("file", file);
   fd.append("title", title);
   fd.append("config_json", JSON.stringify(config));
+  if (options?.skipSeparation) {
+    fd.append("skip_separation", "true");
+  }
+  if (options?.splitChannelMusicSide) {
+    fd.append("split_channel_music_side", options.splitChannelMusicSide);
+  }
   return handleJson(
     await fetch(apiUrl("/api/projects/upload"), {
       method: "POST",
       body: fd,
+    })
+  );
+}
+
+export async function importMultitrackLocal(
+  paths: string[],
+  title: string,
+  config: ProcessingConfig,
+  roleOverrides: Record<string, string>
+): Promise<{ job_id: string; project_id: string; job?: JobProgress }> {
+  return handleJson(
+    await fetch(apiUrl("/api/projects/import-multitrack-local"), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        paths,
+        title,
+        config,
+        role_overrides: roleOverrides,
+      }),
+    })
+  );
+}
+
+export async function importMultitrackFiles(
+  files: File[],
+  title: string,
+  config: ProcessingConfig,
+  roleOverrides: Record<string, string>
+): Promise<{ job_id: string; project_id: string; job?: JobProgress }> {
+  const fd = new FormData();
+  files.forEach((f) => fd.append("files", f, f.name));
+  fd.append("title", title);
+  fd.append("config_json", JSON.stringify(config));
+  fd.append("role_overrides_json", JSON.stringify(roleOverrides));
+  return handleJson(
+    await fetch(apiUrl("/api/projects/import-multitrack"), {
+      method: "POST",
+      body: fd,
+    })
+  );
+}
+
+export async function setRegenciaSource(
+  projectId: string,
+  source: RegenciaSourceMode
+): Promise<ProjectMap> {
+  return handleJson<ProjectMap>(
+    await fetch(apiUrl(`/api/projects/${projectId}/regencia-source`), {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ source }),
     })
   );
 }
