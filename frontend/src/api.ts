@@ -392,6 +392,41 @@ export async function updateProjectKey(
   );
 }
 
+export async function analyzeProjectKey(
+  projectId: string,
+  force = false
+): Promise<ProjectMap> {
+  const res = await fetch(apiUrl(`/api/projects/${projectId}/analyze-key`), {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ force }),
+  });
+  if (!res.ok) {
+    let detail = `Erro ${res.status}`;
+    try {
+      const data = (await res.json()) as { detail?: string };
+      if (data?.detail) detail = data.detail;
+    } catch {
+      // ignore
+    }
+    throw new Error(detail);
+  }
+  return (await res.json()) as ProjectMap;
+}
+
+export async function updateClickMultipliers(
+  projectId: string,
+  regionMultipliers: Record<string, number>
+): Promise<ProjectMap> {
+  return handleJson<ProjectMap>(
+    await fetch(apiUrl(`/api/projects/${projectId}/click-multipliers`), {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ region_multipliers: regionMultipliers }),
+    })
+  );
+}
+
 export async function transposeProject(
   projectId: string,
   semitones: number,

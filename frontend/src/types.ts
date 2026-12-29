@@ -88,6 +88,13 @@ export interface ProcessingTelemetry {
   has_original_regencia?: boolean;
   discarded_files?: string[];
   imported_file_map?: Record<string, string>;
+  detected_key?: string | null;
+  key_confidence?: number | null;
+  key_low_confidence?: boolean;
+  key_modulation_detected?: boolean;
+  key_second_candidate?: string | null;
+  key_tuning_cents?: number | null;
+  key_stems_used?: string[];
 }
 export type ClickPreset = "ableton_wood" | "digital_beep" | "rimshot" | "cowbell";
 export type ClickSubdivision = "1/4" | "1/8" | "1/16";
@@ -101,6 +108,8 @@ export type CueCategory =
   | "andamento"
   | "contagem"
   | "personalizado";
+
+export type ClickMultiplier = 0.5 | 1.0 | 2.0;
 
 export interface TempoRegion {
   id: string;
@@ -117,6 +126,7 @@ export interface TempoRegion {
   end_time_quant: number;
   color: string;
   section_type: string;
+  click_multiplier?: ClickMultiplier;
 }
 
 export interface CueEvent {
@@ -257,6 +267,7 @@ export interface ProjectMap {
   loudness_lufs?: number | null;
   true_peak_db?: number | null;
   musical_key?: string | null;
+  musical_key_source?: "auto" | "manual" | null;
   transpose_semitones?: number;
   transpose_drums?: boolean;
   cached_transpositions?: TranspositionCacheEntry[];

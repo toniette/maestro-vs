@@ -41,9 +41,11 @@ from .models import (
     TempoRegion,
     TrimSettings,
 )
+from .key_detector import detect_key_from_wav_files
 from .pipeline import (
     WORKSPACE_PROJECTS_DIR,
     analyze_project_loudness,
+    commit_detected_key,
     ensure_regencia_wav_materialized,
     get_project_dir,
     list_projects,
@@ -58,6 +60,7 @@ from .pipeline import (
     run_multitrack_pipeline,
     save_project_map,
     set_project_regencia_source,
+    update_region_click_multipliers,
     validate_project_id,
 )
 from .pitch_transposer import (
@@ -779,6 +782,14 @@ class UpdateKeyPayload(BaseModel):
     musical_key: Optional[str] = None
 
 
+class AnalyzeKeyPayload(BaseModel):
+    force: bool = False
+
+
+class ClickMultipliersPayload(BaseModel):
+    region_multipliers: Dict[str, float]
+
+
 @app.put("/api/projects/{project_id}/key", response_model=ProjectMap)
 def api_update_project_key(project_id: str, payload: UpdateKeyPayload):
     safe_id = _safe_pid(project_id)
@@ -787,10 +798,63 @@ def api_update_project_key(project_id: str, payload: UpdateKeyPayload):
             proj = load_project_map(safe_id, base_dir=PROJECTS_BASE_DIR)
             raw_key = (payload.musical_key or "").strip()
             proj.musical_key = raw_key[:16] if raw_key else None
+            proj.musical_key_source = "manual"
             save_project_map(proj, base_dir=PROJECTS_BASE_DIR)
             return proj
         except FileNotFoundError:
             raise HTTPException(status_code=404, detail="Projeto não encontrado.")
+
+
+@app.post("/api/projects/{project_id}/analyze-key", response_model=ProjectMap)
+def api_analyze_project_key(project_id: str, payload: AnalyzeKeyPayload = Body(default_factory=AnalyzeKeyPayload)):
+    safe_id = _safe_pid(project_id)
+    _ensure_project_not_busy(safe_id)
+    if JOB_QUEUE.playback_guard.has_active_show_lease():
+        raise HTTPException(status_code=409, detail="Aguarde o fim da reprodução para detectar o tom.")
+
+    # Load snapshot under lock, then release lock during librosa DSP so WAV streaming never blocks
+    with _get_project_lock(safe_id):
+        try:
+            proj_snap = load_project_map(safe_id, base_dir=PROJECTS_BASE_DIR)
+            pdir = get_project_dir(safe_id, base_dir=PROJECTS_BASE_DIR)
+        except FileNotFoundError:
+            raise HTTPException(status_code=404, detail="Projeto não encontrado.")
+        if not payload.force and proj_snap.musical_key_source == "manual":
+            return proj_snap
+
+    result = detect_key_from_wav_files(pdir, proj_snap)
+    if result is None:
+        raise HTTPException(
+            status_code=422,
+            detail="Nenhum áudio legível encontrado neste projeto para detectar o tom.",
+        )
+
+    with _get_project_lock(safe_id):
+        try:
+            proj_fresh = load_project_map(safe_id, base_dir=PROJECTS_BASE_DIR)
+        except FileNotFoundError:
+            raise HTTPException(status_code=404, detail="Projeto não encontrado.")
+        commit_detected_key(proj_fresh, result, force=payload.force)
+        save_project_map(proj_fresh, base_dir=PROJECTS_BASE_DIR)
+        return proj_fresh
+
+
+@app.put("/api/projects/{project_id}/click-multipliers", response_model=ProjectMap)
+def api_update_click_multipliers(project_id: str, payload: ClickMultipliersPayload):
+    safe_id = _safe_pid(project_id)
+    _ensure_project_not_busy(safe_id)
+    with _get_project_lock(safe_id):
+        _ensure_project_not_busy(safe_id)
+        try:
+            return update_region_click_multipliers(
+                project_id=safe_id,
+                region_multipliers=payload.region_multipliers,
+                base_dir=PROJECTS_BASE_DIR,
+            )
+        except FileNotFoundError:
+            raise HTTPException(status_code=404, detail="Projeto não encontrado.")
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
 
 
 @app.post("/api/projects/{project_id}/transpose")

@@ -35,6 +35,11 @@ from .count_in_patterns import (
     format_count_in_canonical_text,
     format_count_in_display_label,
 )
+from .key_detector import (
+    KeyDetectionResult,
+    detect_key_from_stems_dict,
+    detect_key_from_wav_files,
+)
 from .lead_in_planner import LeadInPlan, plan_lead_in
 from .loudness import measure_project_vs_loudness
 from .pitch_transposer import clear_project_transpositions
@@ -441,6 +446,79 @@ def _regions_cache_hash(regions: List[TempoRegion], sr: int, origin_sample: int)
     return hashlib.sha1(payload.encode("utf-8")).hexdigest()[:12]
 
 
+def _effective_click_stop_tolerance_sec(regions: List[TempoRegion], bar: int) -> float:
+    """Tighten click_stop_sample tolerance proportionally to effective pulse spacing."""
+    eff_bpm = 120.0
+    mult = 1.0
+    for r in regions:
+        if r.start_bar <= bar < r.end_bar:
+            eff_bpm = max(30.0, float(r.target_bpm))
+            mult = float(getattr(r, "click_multiplier", 1.0) or 1.0)
+            break
+    else:
+        if regions:
+            eff_bpm = max(30.0, float(regions[-1].target_bpm))
+            mult = float(getattr(regions[-1], "click_multiplier", 1.0) or 1.0)
+    beat_sec = 60.0 / eff_bpm
+    eff_pulse_sec = beat_sec / (2.0 if mult == 2.0 else (0.5 if mult == 0.5 else 1.0))
+    return min(0.06, 0.25 * eff_pulse_sec)
+
+
+def _apply_detected_key(
+    project: ProjectMap,
+    result: Optional[KeyDetectionResult],
+    force: bool = False,
+) -> bool:
+    """
+    Record key-detection diagnostics on telemetry and update project.musical_key unless
+    a manual override exists (when force=False). Returns True if project.musical_key changed.
+    """
+    if result is None:
+        return False
+    if project.processing_telemetry is None:
+        project.processing_telemetry = ProcessingTelemetry()
+    tel = project.processing_telemetry
+    tel.detected_key = result.key
+    tel.key_confidence = result.confidence
+    tel.key_low_confidence = result.low_confidence
+    tel.key_modulation_detected = result.modulation_detected
+    tel.key_second_candidate = result.second_candidate
+    tel.key_tuning_cents = result.tuning_cents
+    tel.key_stems_used = list(result.stems_used)
+    tel.stage_timings_sec["key_detection_sec"] = result.elapsed_sec
+
+    skipped_manual = (not force) and (project.musical_key_source == "manual")
+    changed = False
+    if not skipped_manual:
+        changed = (project.musical_key != result.key) or (project.musical_key_source != "auto")
+        project.musical_key = result.key
+        project.musical_key_source = "auto"
+
+    logger.info(
+        "key_detected project_id=%s key=%s source=%s confidence=%.3f low_confidence=%s "
+        "modulated=%s stems=%s elapsed_sec=%.3f skipped_manual=%s",
+        project.project_id,
+        result.key,
+        project.musical_key_source,
+        result.confidence,
+        result.low_confidence,
+        result.modulation_detected,
+        ",".join(result.stems_used),
+        result.elapsed_sec,
+        skipped_manual,
+    )
+    return changed
+
+
+def commit_detected_key(
+    project: ProjectMap,
+    result: Optional[KeyDetectionResult],
+    force: bool = False,
+) -> bool:
+    """Public wrapper used by server POST /analyze-key under project lock."""
+    return _apply_detected_key(project, result, force=force)
+
+
 def _resolve_click_stop_sample(
     click_settings: ClickSettings,
     quantized_stems: Dict[str, np.ndarray],
@@ -451,14 +529,15 @@ def _resolve_click_stop_sample(
 ) -> Optional[int]:
     if click_settings.manual_stop_bar is not None:
         beat = float(click_settings.manual_stop_beat or 1.0)
+        stop_bar = int(click_settings.manual_stop_bar)
         stop_sec = bar_beat_to_quant_time(
-            bar=int(click_settings.manual_stop_bar),
+            bar=stop_bar,
             beat=beat,
             regions=tempo_res.regions,
             count_in_duration_sec=tempo_res.count_in_duration_sec,
         )
-        # Allow the downbeat/beat hit itself to trigger cleanly
-        return max(0, min(total_target_samples, int(round(stop_sec * sr)) + int(0.06 * sr)))
+        tol_sec = _effective_click_stop_tolerance_sec(tempo_res.regions, stop_bar)
+        return max(0, min(total_target_samples, int(round(stop_sec * sr)) + int(round(tol_sec * sr))))
     if click_settings.stop_before_tail:
         return detect_tail_click_stop_sample(
             quantized_stems=quantized_stems,
@@ -1109,6 +1188,11 @@ def run_full_pipeline(
         lufs_val, peak_val = measure_project_vs_loudness(pdir, project)
         project.loudness_lufs = lufs_val
         project.true_peak_db = peak_val
+        try:
+            key_res = detect_key_from_stems_dict(raw_stems, sr=sr, start_sample=eff_trim_start, end_sample=eff_trim_end)
+            _apply_detected_key(project, key_res, force=False)
+        except Exception as exc:
+            logger.warning("Key detection failed on import project_id=%s: %s", project_id, exc)
         save_project_map(project, base_dir=base_dir)
         committed = True
         logger.info(
@@ -1404,6 +1488,11 @@ def run_multitrack_pipeline(
         lufs_mt, peak_mt = measure_project_vs_loudness(pdir, project)
         project.loudness_lufs = lufs_mt
         project.true_peak_db = peak_mt
+        try:
+            key_res_mt = detect_key_from_stems_dict(raw_stems, sr=sr, start_sample=eff_trim_start, end_sample=eff_trim_end)
+            _apply_detected_key(project, key_res_mt, force=False)
+        except Exception as exc:
+            logger.warning("Key detection failed on multitrack import project_id=%s: %s", project_id, exc)
         save_project_map(project, base_dir=base_dir)
         committed = True
         emit(100.0, "Concluído", "VS Multipista pronto no estúdio!")
@@ -1559,6 +1648,69 @@ def _apply_render_metadata(
     project.total_bars = max(1, len(clipped_bars))
 
 
+def _regions_only_click_multiplier_changed(
+    prev_regions: List[TempoRegion],
+    next_regions: List[TempoRegion],
+) -> bool:
+    if len(prev_regions) != len(next_regions) or not prev_regions:
+        return False
+    any_mult_diff = False
+    for a, b in zip(sorted(prev_regions, key=lambda r: r.start_bar), sorted(next_regions, key=lambda r: r.start_bar)):
+        if (
+            a.id != b.id
+            or a.name != b.name
+            or a.start_bar != b.start_bar
+            or a.end_bar != b.end_bar
+            or abs(float(a.target_bpm) - float(b.target_bpm)) > 1e-6
+            or int(a.time_signature_num) != int(b.time_signature_num)
+            or int(a.time_signature_den) != int(b.time_signature_den)
+            or a.color != b.color
+            or a.section_type != b.section_type
+        ):
+            return False
+        if float(getattr(a, "click_multiplier", 1.0) or 1.0) != float(getattr(b, "click_multiplier", 1.0) or 1.0):
+            any_mult_diff = True
+    return any_mult_diff
+
+
+def update_region_click_multipliers(
+    project_id: str,
+    region_multipliers: Dict[str, float],
+    base_dir: Path = WORKSPACE_PROJECTS_DIR,
+) -> ProjectMap:
+    """
+    Fast click-only update for per-region click_multiplier (0.5 / 1.0 / 2.0).
+    Skips stem re-quantization, skips Regência WAV rebuild, and preserves cached_transpositions.
+    """
+    for rid, val in region_multipliers.items():
+        fv = float(val)
+        if fv not in (0.5, 1.0, 2.0):
+            raise ValueError(f"Multiplicador de click inválido ({val}) para região '{rid}'. Use 0.5, 1.0 ou 2.0.")
+
+    project = load_project_map(project_id, base_dir=base_dir)
+    updated_any = False
+    for reg in project.regions:
+        if reg.id in region_multipliers:
+            new_m = float(region_multipliers[reg.id])
+            if float(getattr(reg, "click_multiplier", 1.0) or 1.0) != new_m:
+                reg.click_multiplier = new_m
+                updated_any = True
+
+    if updated_any:
+        save_project_map(project, base_dir=base_dir)
+    logger.info(
+        "click_multipliers_updated project_id=%s multipliers=%s",
+        project_id,
+        {r.id: float(getattr(r, "click_multiplier", 1.0) or 1.0) for r in project.regions},
+    )
+    return rerender_guides_only(
+        project_id=project_id,
+        click_settings=project.config.click,
+        base_dir=base_dir,
+        skip_regencia=True,
+    )
+
+
 def rerender_regions_and_quantization(
     project_id: str,
     new_regions: List[TempoRegion],
@@ -1570,9 +1722,21 @@ def rerender_regions_and_quantization(
     """
     Re-quantize all stems from immutable raw_stems whenever tempo regions, BPM, meter,
     count-in, Track Name announcement, or TrimSettings change — preserving all user cue edits
-    and committing via atomic staging swap.
+    and committing via atomic staging swap. Click-multiplier-only diffs take the fast
+    click-only path without clearing cached transpositions.
     """
     project = load_project_map(project_id, base_dir=base_dir)
+    if (
+        click_settings is None
+        and regencia_settings is None
+        and trim_settings is None
+        and _regions_only_click_multiplier_changed(project.regions, new_regions)
+    ):
+        return update_region_click_multipliers(
+            project_id=project_id,
+            region_multipliers={r.id: float(getattr(r, "click_multiplier", 1.0) or 1.0) for r in new_regions},
+            base_dir=base_dir,
+        )
     pdir = get_project_dir(project_id, base_dir)
     raw_stems_dir = pdir / "raw_stems"
     tracks_dir = pdir / "tracks"
@@ -1872,6 +2036,11 @@ def reseparate_project(
             lufs_rs, peak_rs = measure_project_vs_loudness(pdir, project)
             project.loudness_lufs = lufs_rs
             project.true_peak_db = peak_rs
+            try:
+                key_res_rs = detect_key_from_stems_dict(raw_stems, sr=sr, start_sample=eff_trim_start, end_sample=eff_trim_end)
+                _apply_detected_key(project, key_res_rs, force=False)
+            except Exception as exc:
+                logger.warning("Key detection failed on reseparate project_id=%s: %s", project_id, exc)
             save_project_map(project, base_dir=base_dir)
 
         if project_lock is not None:
@@ -2031,6 +2200,11 @@ def reanalyze_project_from_raw_stems(
     lufs_ra, peak_ra = measure_project_vs_loudness(pdir, project)
     project.loudness_lufs = lufs_ra
     project.true_peak_db = peak_ra
+    try:
+        key_res_ra = detect_key_from_stems_dict(raw_stems, sr=sr, start_sample=eff_trim_start, end_sample=eff_trim_end)
+        _apply_detected_key(project, key_res_ra, force=False)
+    except Exception as exc:
+        logger.warning("Key detection failed on reanalyze project_id=%s: %s", project_id, exc)
 
     save_project_map(project, base_dir=base_dir)
     emit(100.0, "Concluído", "Projeto reanalisado com sucesso!")
@@ -2125,6 +2299,7 @@ def rerender_guides_only(
     regencia_settings: Optional[RegenciaSettings] = None,
     base_dir: Path = WORKSPACE_PROJECTS_DIR,
     defer_regencia_wav: bool = False,
+    skip_regencia: bool = False,
 ) -> ProjectMap:
     """
     Fast re-render of Click and/or Regência tracks. Skips regenerating click.wav when only
@@ -2165,7 +2340,7 @@ def rerender_guides_only(
         or abs(new_plan.lead_in_samples - prev_lead_in_samples) > lead_in_tol_samples
     )
 
-    if needs_full_realign:
+    if needs_full_realign and not skip_regencia:
         if cues is not None:
             project.cues = cues
             save_project_map(project, base_dir=base_dir)
@@ -2178,7 +2353,7 @@ def rerender_guides_only(
         )
 
     update_click = click_settings is not None
-    update_regencia = (
+    update_regencia = (not skip_regencia) and (
         (cues is not None)
         or (regencia_settings is not None)
         or (click_settings is not None and click_settings.count_in_bars != prev_click.count_in_bars)
@@ -2210,13 +2385,15 @@ def rerender_guides_only(
         lead_in_samples_g = int(new_plan.lead_in_samples)
         if eff_click.manual_stop_bar is not None:
             stop_beat = float(eff_click.manual_stop_beat or 1.0)
+            stop_bar_g = int(eff_click.manual_stop_bar)
             stop_sec = bar_beat_to_quant_time(
-                bar=int(eff_click.manual_stop_bar),
+                bar=stop_bar_g,
                 beat=stop_beat,
                 regions=active_regs_g,
                 count_in_duration_sec=lead_in_samples_g / float(sr),
             )
-            click_stop_sample = max(0, min(total_target_samples, int(round(stop_sec * sr)) + int(0.06 * sr)))
+            tol_sec_g = _effective_click_stop_tolerance_sec(active_regs_g, stop_bar_g)
+            click_stop_sample = max(0, min(total_target_samples, int(round(stop_sec * sr)) + int(round(tol_sec_g * sr))))
         elif eff_click.stop_before_tail:
             present_musical = {}
             for tr in project.tracks:

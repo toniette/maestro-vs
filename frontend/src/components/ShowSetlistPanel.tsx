@@ -19,6 +19,7 @@ import {
 import type { ProjectMap, ShowItem, ShowSongItem } from "../types";
 import type { ShowMixScope, UseShowModeResult } from "../hooks/useShowMode";
 import { computeShowTrimDb, formatLufsBadge } from "../utils/loudness";
+import { resolveDisplayKey } from "../utils/musicalKey";
 
 interface ShowSetlistPanelProps {
   showMode: UseShowModeResult;
@@ -532,7 +533,14 @@ export const ShowSetlistPanel: React.FC<ShowSetlistPanelProps> = ({
                         <span style={{ color: "#fda4af" }}>Música indisponível</span>
                       ) : (
                         <>
-                          {item.key && <span className="show-chip key">{item.key}</span>}
+                          {(() => {
+                            const rowKey = resolveDisplayKey(
+                              proj?.musical_key,
+                              item.key,
+                              item.transpose_semitones ?? proj?.transpose_semitones ?? 0
+                            );
+                            return rowKey ? <span className="show-chip key">{rowKey}</span> : null;
+                          })()}
                           {bpm !== null && <span className="show-chip">{Math.round(bpm)} BPM</span>}
                           {proj && <span className="show-chip">{formatDurationShort(proj.total_duration_sec)}</span>}
                           {itemHasOverride && <span className="show-chip ov">Mix próprio</span>}

@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Download, Layers, Mic, PanelLeft, PanelRight, RefreshCw, VolumeX } from "lucide-react";
 import {
+  analyzeProjectKey,
   createDemoProject,
   deleteProject,
   exportMultitrack,
@@ -21,6 +22,7 @@ import {
   trackWavUrl,
   transposeProject,
   updateClick,
+  updateClickMultipliers,
   updateProjectKey,
   updateRegions,
   updateTrim,
@@ -356,6 +358,9 @@ export const App: React.FC = () => {
 
   const [isSavingRegions, setIsSavingRegions] = useState(false);
   const [isSavingClick, setIsSavingClick] = useState(false);
+  const [isSavingClickMultiplier, setIsSavingClickMultiplier] = useState(false);
+  const [isDetectingKey, setIsDetectingKey] = useState(false);
+  const autoKeyTriedRef = useRef<Set<string>>(new Set());
   const [isSavingTrim, setIsSavingTrim] = useState(false);
   const [isExporting, setIsExporting] = useState(false);
   const [lastExport, setLastExport] = useState<ExportResponse | null>(null);
@@ -1465,6 +1470,90 @@ export const App: React.FC = () => {
     },
     [showToast]
   );
+
+  const handleDetectProjectKey = useCallback(
+    async (force = true) => {
+      const proj = activeProjectRef.current;
+      if (!proj) return;
+      setIsDetectingKey(true);
+      try {
+        const updated = await analyzeProjectKey(proj.project_id, force);
+        projectCacheRef.current.set(updated.project_id, updated);
+        if (activeProjectRef.current?.project_id === updated.project_id) {
+          setActiveProject(updated);
+        }
+        setProjects((prev) => prev.map((p) => (p.project_id === updated.project_id ? updated : p)));
+        if (force) {
+          showToast(
+            updated.musical_key
+              ? `Tom detectado: ${updated.musical_key}${updated.processing_telemetry?.key_modulation_detected ? " (tom inicial)" : ""}.`
+              : "Não foi possível detectar o tom."
+          );
+        }
+      } catch (err) {
+        if (force) {
+          showToast(err instanceof Error ? err.message : getFriendlyErrorMessage(err), true);
+        }
+      } finally {
+        setIsDetectingKey(false);
+      }
+    },
+    [showToast]
+  );
+
+  const handleChangeClickMultiplier = useCallback(
+    async (regionId: string, mult: 0.5 | 1.0 | 2.0) => {
+      const proj = activeProjectRef.current;
+      if (!proj) return;
+      const beforeRegs = draftRegionsRef.current;
+      const optimisticRegs = beforeRegs.map((r) =>
+        r.id === regionId ? { ...r, click_multiplier: mult } : r
+      );
+      setDraftRegions(optimisticRegs);
+      setIsSavingClickMultiplier(true);
+      try {
+        const updated = await updateClickMultipliers(proj.project_id, { [regionId]: mult });
+        const nextVer = bumpProjectVersion(updated.project_id);
+        projectCacheRef.current.set(updated.project_id, updated);
+        setActiveProject(updated);
+        setProjects((prev) => prev.map((p) => (p.project_id === updated.project_id ? updated : p)));
+        setDraftRegions((cur) =>
+          cur.map((r) => {
+            const srv = updated.regions.find((x) => x.id === r.id);
+            return srv ? { ...r, click_multiplier: srv.click_multiplier ?? 1.0 } : r;
+          })
+        );
+        await engineRef.current?.hotSwapTrack(updated.project_id, "click", nextVer, nextVer);
+        const label = mult === 0.5 ? "÷2" : mult === 2.0 ? "×2" : "1×";
+        showToast(`Pulso do Click ajustado para ${label}.`);
+      } catch (err) {
+        setDraftRegions(beforeRegs);
+        showToast(getFriendlyErrorMessage(err), true);
+      } finally {
+        setIsSavingClickMultiplier(false);
+      }
+    },
+    [bumpProjectVersion, showToast]
+  );
+
+  // Lazy auto-detect key on Studio open for never-analyzed library songs
+  useEffect(() => {
+    if (appMode !== "studio" || isPlaying || isLoadingAudio || isDetectingKey) return;
+    if (!activeProject) return;
+    if (activeProject.musical_key != null || activeProject.musical_key_source != null) return;
+    if (backgroundJobs.isProjectBusy(activeProject.project_id)) return;
+    if (autoKeyTriedRef.current.has(activeProject.project_id)) return;
+    autoKeyTriedRef.current.add(activeProject.project_id);
+    void handleDetectProjectKey(false);
+  }, [
+    appMode,
+    isPlaying,
+    isLoadingAudio,
+    isDetectingKey,
+    activeProject,
+    backgroundJobs,
+    handleDetectProjectKey,
+  ]);
 
   const handleChangeTranspose = useCallback(
     async (semitones: number, transposeDrums: boolean) => {
@@ -3758,8 +3847,13 @@ export const App: React.FC = () => {
                     telemetry={activeProject!.processing_telemetry}
                     dirty={regionsDirty}
                     isSaving={isSavingRegions}
+                    isSavingClickMultiplier={isSavingClickMultiplier}
                     readOnly={isActiveProjectLocked}
                     musicalKey={activeProject!.musical_key ?? null}
+                    musicalKeySource={activeProject!.musical_key_source ?? null}
+                    keyLowConfidence={Boolean(activeProject!.processing_telemetry?.key_low_confidence)}
+                    keyModulationDetected={Boolean(activeProject!.processing_telemetry?.key_modulation_detected)}
+                    isDetectingKey={isDetectingKey}
                     transposeSemitones={activeProject!.transpose_semitones ?? 0}
                     transposeDrums={Boolean(activeProject!.transpose_drums)}
                     isTransposing={backgroundJobs.jobs.some(
@@ -3770,7 +3864,9 @@ export const App: React.FC = () => {
                     )}
                     transposeUnavailableReason={transposeUnavailableReason}
                     onChangeMusicalKey={(k) => void handleChangeMusicalKey(k)}
+                    onDetectKey={() => void handleDetectProjectKey(true)}
                     onChangeTranspose={(st, td) => void handleChangeTranspose(st, td)}
+                    onChangeClickMultiplier={(rid, mult) => void handleChangeClickMultiplier(rid, mult)}
                     onSelectRegion={setSelectedRegionId}
                     onChangeRegions={(regs) => {
                       const before = draftRegionsRef.current;

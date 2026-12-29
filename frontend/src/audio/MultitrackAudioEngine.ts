@@ -150,6 +150,7 @@ interface LoadedTrack {
   meterTap?: MeterTap;
   source?: AudioBufferSourceNode;
   fadeGain?: GainNode;
+  isSparsePlaceholder?: boolean;
 }
 
 interface PreloadedSlot {
@@ -929,10 +930,28 @@ export class MultitrackAudioEngine {
     }
   }
 
+  private ensureRegenciaTrackNode(ctx: AudioContext): LoadedTrack {
+    const existing = this.tracks.get("regencia");
+    if (existing) return existing;
+    const placeholder = ctx.createBuffer(1, 1, ctx.sampleRate || 44100);
+    const gainNode = ctx.createGain();
+    const pan = this.createPanMatrix(ctx, gainNode, "regencia");
+    const meterTap = this.createMeterTap(ctx, gainNode, false);
+    const created: LoadedTrack = {
+      buffer: placeholder,
+      gainNode,
+      pan,
+      meterTap,
+      isSparsePlaceholder: true,
+    };
+    this.tracks.set("regencia", created);
+    this.applyAllMixStates();
+    return created;
+  }
+
   private applyActiveRegenciaSourceLive(): void {
     if (!this.ctx) return;
-    const regTrack = this.tracks.get("regencia");
-    if (!regTrack) return;
+    const regTrack = this.ensureRegenciaTrackNode(this.ctx);
 
     const now = this.ctx.currentTime;
     const swapAt = Math.max(now + 0.005, this.startCtxTime);
@@ -980,7 +999,7 @@ export class MultitrackAudioEngine {
     } else if (this.regenciaSparseEnabled) {
       this.scheduleSparseRegenciaFrom(this.ctx, swapAt, offsetAtSwap);
     } else {
-      if (offsetAtSwap >= regTrack.buffer.duration) return;
+      if (regTrack.isSparsePlaceholder || offsetAtSwap >= regTrack.buffer.duration) return;
       const src = this.ctx.createBufferSource();
       src.buffer = regTrack.buffer;
       const fadeGain = this.ctx.createGain();
@@ -1003,10 +1022,21 @@ export class MultitrackAudioEngine {
     this.regenciaVolumeScale = Math.max(0, volumeScale);
     this.regenciaSparseEnabled = enabled;
 
-    if (!this.isPlaying || !this.ctx || !enabled) return;
+    if (!enabled) {
+      const regTrack = this.tracks.get("regencia");
+      if (regTrack?.isSparsePlaceholder && this.activeProjectId) {
+        void this.hotSwapTrack(
+          this.activeProjectId,
+          "regencia",
+          this.activeVersionKey || Date.now()
+        ).catch(() => {});
+      }
+      return;
+    }
+
+    if (!this.isPlaying || !this.ctx) return;
     if (this.regenciaSourceMode === "original") return;
-    const regTrack = this.tracks.get("regencia");
-    if (!regTrack) return;
+    const regTrack = this.ensureRegenciaTrackNode(this.ctx);
 
     const now = this.ctx.currentTime;
     const swapAt = Math.max(now + 0.005, this.startCtxTime);
@@ -1077,8 +1107,7 @@ export class MultitrackAudioEngine {
     offset: number,
     windowEndOffset?: number
   ): void {
-    const regTrack = this.tracks.get("regencia");
-    if (!regTrack) return;
+    const regTrack = this.ensureRegenciaTrackNode(ctx);
     const endLimit = windowEndOffset !== undefined ? windowEndOffset : Number.POSITIVE_INFINITY;
     const loopCap = this.loopEnabled && !this.loopExiting && this.loopEndSec > this.loopStartSec
       ? this.loopEndSec - 0.01
@@ -1299,7 +1328,8 @@ export class MultitrackAudioEngine {
       const gainNode = ctx.createGain();
       const pan = this.createPanMatrix(ctx, gainNode, id);
       const meterTap = this.createMeterTap(ctx, gainNode, false);
-      this.tracks.set(id, { buffer: audioBuf, gainNode, pan, meterTap });
+      const isSparsePlaceholder = id === "regencia" && audioBuf.length <= 1;
+      this.tracks.set(id, { buffer: audioBuf, gainNode, pan, meterTap, isSparsePlaceholder });
       totalBytes += estimateBufferBytes(audioBuf);
     }
     if (this.regenciaOriginalBuffer) {
@@ -1392,7 +1422,10 @@ export class MultitrackAudioEngine {
 
     try {
       for (const info of trackInfos) {
-        if (info.id === "regencia" && this.regenciaSparseEnabled) continue;
+        if (info.id === "regencia" && this.regenciaSparseEnabled) {
+          buffers.set("regencia", ctx.createBuffer(1, 1, ctx.sampleRate || 44100));
+          continue;
+        }
         if (myGen !== this.preloadGen || abort.signal.aborted) {
           buffers.clear();
           return;
@@ -1459,6 +1492,7 @@ export class MultitrackAudioEngine {
     try {
       for (const info of trackInfos) {
         if (info.id === "regencia" && this.regenciaSparseEnabled) {
+          buffers.set("regencia", ctx.createBuffer(1, 1, ctx.sampleRate || 44100));
           loadedCount += 1;
           onProgress?.(loadedCount, trackInfos.length);
           continue;
@@ -1567,6 +1601,7 @@ export class MultitrackAudioEngine {
     let existing = this.tracks.get(trackId);
     if (existing) {
       existing.buffer = audioBuf;
+      existing.isSparsePlaceholder = false;
     } else {
       const gainNode = ctx.createGain();
       const pan = this.createPanMatrix(ctx, gainNode, trackId);
@@ -1934,6 +1969,9 @@ export class MultitrackAudioEngine {
           this.scheduleSparseRegenciaFrom(ctx, spliceAt, targetOffsetSec, targetOffsetSec + LOOKAHEAD_SEC);
           continue;
         }
+        if (tr.isSparsePlaceholder) {
+          continue;
+        }
       }
       if (targetOffsetSec < tr.buffer.duration) {
         const src = ctx.createBufferSource();
@@ -2078,6 +2116,9 @@ export class MultitrackAudioEngine {
         }
         if (this.regenciaSparseEnabled) {
           this.scheduleSparseRegenciaFrom(ctx, scheduleAt, offset, offset + LOOKAHEAD_SEC);
+          continue;
+        }
+        if (tr.isSparsePlaceholder) {
           continue;
         }
       }

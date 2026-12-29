@@ -21,6 +21,31 @@ export const MUSICAL_KEY_OPTIONS: string[] = [
   "Cm", "C#m", "Dm", "Ebm", "Em", "Fm", "F#m", "Gm", "G#m", "Am", "Bbm", "Bm",
 ];
 
+// Exact 24-key canonical subset emitted by engine/maestro_engine/key_detector.py
+export const CANONICAL_DETECTED_KEYS: readonly string[] = [
+  "C", "Db", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B",
+  "Cm", "C#m", "Dm", "Ebm", "Em", "Fm", "F#m", "Gm", "G#m", "Am", "Bbm", "Bm",
+];
+
+/**
+ * Unified key display resolver across ShowSetlistPanel and StageHud:
+ * - Manual show item key override wins when present.
+ * - Otherwise inherits project original musical_key and applies active transpose_semitones.
+ */
+export function resolveDisplayKey(
+  originalKey: string | null | undefined,
+  showItemKey: string | null | undefined,
+  transposeSemitones?: number | null
+): string | null {
+  const override = (showItemKey ?? "").trim();
+  if (override) return override;
+  if (!originalKey || !originalKey.trim()) return null;
+  const st = typeof transposeSemitones === "number" && Number.isFinite(transposeSemitones)
+    ? Math.trunc(transposeSemitones)
+    : 0;
+  return st === 0 ? originalKey.trim() : transposeKeyLabel(originalKey.trim(), st);
+}
+
 /**
  * Mirror of engine/maestro_engine/pitch_transposer.py transpose_key_label.
  */

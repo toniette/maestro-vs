@@ -315,9 +315,32 @@ describe("MultitrackAudioEngine live safety & memory hygiene", () => {
     engine.dispose();
   });
 
-  it("downmixes click to mono, skips regencia.wav in sparse mode, and preserves active tracks on decode failure", async () => {
+  it("downmixes click to mono, skips regencia.wav fetch in sparse mode while playing sparse clips, and preserves active tracks on decode failure", async () => {
+    const fetchMock = vi.fn(async () => ({
+      ok: true,
+      arrayBuffer: async () => new ArrayBuffer(16),
+    }));
+    globalThis.fetch = fetchMock as unknown as typeof fetch;
+
     const engine = new MultitrackAudioEngine();
-    engine.setRegenciaSchedule([], 1.0, true);
+    const clipBuf = new MockAudioBuffer(1, 44100 / 2, 44100) as unknown as AudioBuffer;
+    engine.setRegenciaClipBuffer("+12%|um", clipBuf);
+    engine.setRegenciaSchedule(
+      [
+        {
+          phrase_key: "+12%|um",
+          text: "Um",
+          rate: "+12%",
+          start_sec: 0.05,
+          max_duration_sec: 0.4,
+          gain: 0.95,
+          cue_id: "cue_1",
+          cue_kind: "count_in",
+        },
+      ],
+      1.0,
+      true
+    );
 
     decodeQueue.push(new MockAudioBuffer(2, 44100 * 2, 44100)); // click (stereo -> downmixed mono)
     decodeQueue.push(new MockAudioBuffer(2, 44100 * 2, 44100)); // drums
@@ -331,10 +354,32 @@ describe("MultitrackAudioEngine live safety & memory hygiene", () => {
       "v1"
     );
 
-    const internalTracks = (engine as unknown as { tracks: Map<string, { buffer: MockAudioBuffer }> }).tracks;
+    // Must NOT fetch bulky regencia.wav in sparse mode
+    const fetchedUrls = fetchMock.mock.calls.map((c) => String((c as unknown[])[0]));
+    expect(fetchedUrls.some((u) => u.includes("/regencia.wav"))).toBe(false);
+
+    const internalTracks = (
+      engine as unknown as {
+        tracks: Map<string, { buffer: MockAudioBuffer; gainNode: MockGainNode; isSparsePlaceholder?: boolean }>;
+      }
+    ).tracks;
     expect(internalTracks.get("click")!.buffer.numberOfChannels).toBe(1);
-    expect(internalTracks.has("regencia")).toBe(false);
+    expect(internalTracks.has("regencia")).toBe(true);
+    expect(internalTracks.get("regencia")!.buffer.length).toBe(1);
+    expect(internalTracks.get("regencia")!.isSparsePlaceholder).toBe(true);
     expect(internalTracks.get("drums")!.buffer.numberOfChannels).toBe(2);
+
+    // Play and advance through lookahead: sparse Regência clip source must start & route to regencia.gainNode
+    const sourcesBeforePlay = lastCtx!.sources.length;
+    await engine.play(0);
+    vi.advanceTimersByTime(30);
+    const createdSources = lastCtx!.sources.slice(sourcesBeforePlay);
+    const sparseClipSrc = createdSources.find((s) => s.buffer === (clipBuf as unknown as MockAudioBuffer));
+    expect(sparseClipSrc).toBeDefined();
+    expect(sparseClipSrc!.startedAt).not.toBeNull();
+    const clipGainNode = sparseClipSrc!.connections[0]?.target as MockGainNode;
+    expect(clipGainNode?.connections[0]?.target).toBe(internalTracks.get("regencia")!.gainNode);
+    engine.stop();
 
     // Failed incoming load must NOT dispose currently installed tracks (decode-before-dispose)
     shouldFailDecode = true;

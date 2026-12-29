@@ -11,6 +11,7 @@ import {
   X,
 } from "lucide-react";
 import type { CueEvent, ProjectMap, ShowSongItem, TempoRegion, TrackMixState } from "../types";
+import { resolveDisplayKey } from "../utils/musicalKey";
 
 interface StageHudProps {
   project: ProjectMap;
@@ -129,7 +130,11 @@ export const StageHud: React.FC<StageHudProps> = ({
     project.total_duration_sec > 0
       ? Math.max(0, Math.min(100, (currentTime / project.total_duration_sec) * 100))
       : 0;
-  const displayKey = activeSongItem?.key || project.musical_key || null;
+  const displayKey = resolveDisplayKey(
+    project.musical_key,
+    activeSongItem?.key,
+    activeSongItem?.transpose_semitones ?? project.transpose_semitones ?? 0
+  );
 
   const clickMuted = Boolean(mixStates.click?.muted);
   const regMuted = Boolean(mixStates.regencia?.muted);

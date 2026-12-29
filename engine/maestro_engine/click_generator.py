@@ -56,6 +56,23 @@ def _synth_click_sample(sr: int, preset: ClickPreset, accent: bool, sub: bool = 
     return (wave * gain).astype(np.float32)
 
 
+def _active_main_beats(num: int, den: int, mult: float) -> set[int]:
+    """Return 0-indexed beat positions inside a bar that emit main click pulses."""
+    n = max(1, int(num))
+    if mult != 0.5:
+        return set(range(n))
+    # Meter-aware musical pulse for half-time (÷2)
+    if n == 4 and den == 4:
+        return {0, 2}
+    if n == 6 and den == 8:
+        return {0, 3}
+    if n in (2, 3, 5):
+        return {0}
+    if n % 2 == 0:
+        return {b for b in range(n) if b % 2 == 0}
+    return {0}
+
+
 def generate_click_track(
     regions: List[TempoRegion],
     total_duration_sec: float,
@@ -68,10 +85,12 @@ def generate_click_track(
 ) -> np.ndarray:
     """
     Generate a zero-drift stereo click track following every tempo region & time signature,
-    running continuously from t=0 across the full beat-accurate lead-in (downbeat accents
-    anchored backwards from Bar 1 Beat 1 so partial leading bars stay strictly phase-locked)
-    and optionally stopping cleanly at click_stop_sample before a reverb decay tail while
-    padding digital silence to exact total_target_samples.
+    running continuously from t=0 across the full beat-accurate lead-in (always 1x, downbeat
+    accents anchored backwards from Bar 1 Beat 1 so partial leading bars stay strictly
+    phase-locked), applying per-region click_multiplier (0.5 / 1.0 / 2.0) strictly to main
+    pulses while keeping subdivisions (1/8, 1/16) anchored to the base 1x beat, and optionally
+    stopping cleanly at click_stop_sample before a reverb decay tail while padding digital
+    silence to exact total_target_samples.
     """
     total_samples = (
         max(1, int(total_target_samples))
@@ -104,7 +123,7 @@ def generate_click_track(
     if not regions:
         return np.stack([mono, mono], axis=0)
 
-    # 1) Full beat-accurate lead-in at first region's BPM & meter (continuous from t=0),
+    # 1) Full beat-accurate lead-in at first region's BPM & meter (continuous from t=0, always 1x),
     # downbeat accents anchored backwards from Bar 1 Beat 1 so partial leading bars stay phase-locked.
     first_reg = regions[0]
     first_beat_dur = 60.0 / max(30.0, first_reg.target_bpm)
@@ -129,12 +148,24 @@ def generate_click_track(
         beat_dur = 60.0 / max(30.0, reg.target_bpm)
         n_bars = max(1, reg.end_bar - reg.start_bar)
         t_reg = reg.start_time_quant
+        raw_mult = float(getattr(reg, "click_multiplier", 1.0) or 1.0)
+        mult = raw_mult if raw_mult in (0.5, 1.0, 2.0) else 1.0
+        main_beats = _active_main_beats(reg.time_signature_num, reg.time_signature_den, mult)
         for bar_idx in range(n_bars):
             for b in range(reg.time_signature_num):
                 t_beat = t_reg + (bar_idx * reg.time_signature_num + b) * beat_dur
-                place_hit(int(round(t_beat * sr)), hi_hit if b == 0 else lo_hit)
+                emitted_offsets = set()
+                if b in main_beats:
+                    place_hit(int(round(t_beat * sr)), hi_hit if b == 0 else lo_hit)
+                    emitted_offsets.add(0.0)
+                if mult == 2.0:
+                    place_hit(int(round((t_beat + 0.5 * beat_dur) * sr)), lo_hit)
+                    emitted_offsets.add(0.5)
                 for s in range(1, sub_div):
-                    st = t_beat + (s / sub_div) * beat_dur
+                    frac = s / float(sub_div)
+                    if any(abs(frac - eo) < 1e-6 for eo in emitted_offsets):
+                        continue
+                    st = t_beat + frac * beat_dur
                     place_hit(int(round(st * sr)), sub_hit)
 
     mono = np.clip(mono * settings.volume, -0.96, 0.96).astype(np.float32)

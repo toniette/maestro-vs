@@ -63,6 +63,13 @@ class ProcessingTelemetry(BaseModel):
     has_original_regencia: bool = False
     discarded_files: List[str] = Field(default_factory=list)
     imported_file_map: Dict[str, str] = Field(default_factory=dict)
+    detected_key: Optional[str] = None
+    key_confidence: Optional[float] = None
+    key_low_confidence: bool = False
+    key_modulation_detected: bool = False
+    key_second_candidate: Optional[str] = None
+    key_tuning_cents: Optional[float] = None
+    key_stems_used: List[str] = Field(default_factory=list)
 
 
 class TrimSettings(BaseModel):
@@ -124,6 +131,15 @@ class TempoRegion(BaseModel):
     end_time_quant: float = 0.0
     color: str = "#d97706"
     section_type: str = "parte"
+    click_multiplier: float = 1.0
+
+    @field_validator("click_multiplier")
+    @classmethod
+    def _validate_click_multiplier(cls, v: float) -> float:
+        fv = float(v)
+        if fv not in (0.5, 1.0, 2.0):
+            raise ValueError(f"Multiplicador de click inválido ({v}). Use 0.5, 1.0 ou 2.0.")
+        return fv
 
 
 class CueEvent(BaseModel):
@@ -278,6 +294,7 @@ class ProjectMap(BaseModel):
     loudness_lufs: Optional[float] = None
     true_peak_db: Optional[float] = None
     musical_key: Optional[str] = Field(default=None, max_length=16)
+    musical_key_source: Optional[Literal["auto", "manual"]] = None
     # Wave 3 additive optional fields (schema_version=5)
     transpose_semitones: int = Field(default=0, ge=-6, le=6)
     transpose_drums: bool = False
@@ -348,6 +365,16 @@ def migrate_project_map(raw: Dict[str, Any]) -> Dict[str, Any]:
         data.setdefault("has_original_regencia", False)
         data.setdefault("active_regencia_source", "generated")
         data.setdefault("original_regencia_peaks", [])
+    raw_key_mig = data.get("musical_key")
+    if isinstance(raw_key_mig, str) and raw_key_mig.strip():
+        data.setdefault("musical_key_source", "manual")
+    else:
+        data.setdefault("musical_key_source", None)
+    raw_regions_mig = data.get("regions")
+    if isinstance(raw_regions_mig, list):
+        for r_mig in raw_regions_mig:
+            if isinstance(r_mig, dict):
+                r_mig.setdefault("click_multiplier", 1.0)
         version = 4
 
     if version < 5:
@@ -423,6 +450,16 @@ def migrate_project_map(raw: Dict[str, Any]) -> Dict[str, Any]:
     data.setdefault("has_original_regencia", False)
     data.setdefault("active_regencia_source", "generated")
     data.setdefault("original_regencia_peaks", [])
+    raw_key_mig = data.get("musical_key")
+    if isinstance(raw_key_mig, str) and raw_key_mig.strip():
+        data.setdefault("musical_key_source", "manual")
+    else:
+        data.setdefault("musical_key_source", None)
+    raw_regions_mig = data.get("regions")
+    if isinstance(raw_regions_mig, list):
+        for r_mig in raw_regions_mig:
+            if isinstance(r_mig, dict):
+                r_mig.setdefault("click_multiplier", 1.0)
 
     raw_tracks = data.get("tracks")
     if isinstance(raw_tracks, list):

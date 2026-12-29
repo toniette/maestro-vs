@@ -3,6 +3,7 @@ import { GitMerge, RefreshCw, Scissors } from "lucide-react";
 import type { ProcessingTelemetry, TempoRegion } from "../types";
 import { getQuantizationLabel } from "../uiLabels";
 import { changeRegionMeterPreservingBeats } from "../utils/timelineGrid";
+import { formatEffectiveClickPulseLabel, type ClickMultiplier } from "../utils/clickPulse";
 import { KeyTransposeControl } from "./KeyTransposeControl";
 import { NumericInput } from "./NumericInput";
 
@@ -14,14 +15,21 @@ interface RegionInspectorProps {
   telemetry?: ProcessingTelemetry | null;
   dirty: boolean;
   isSaving: boolean;
+  isSavingClickMultiplier?: boolean;
   readOnly?: boolean;
   musicalKey?: string | null;
+  musicalKeySource?: "auto" | "manual" | null;
+  keyLowConfidence?: boolean;
+  keyModulationDetected?: boolean;
+  isDetectingKey?: boolean;
   transposeSemitones?: number;
   transposeDrums?: boolean;
   isTransposing?: boolean;
   transposeUnavailableReason?: string | null;
   onChangeMusicalKey?: (key: string | null) => void;
+  onDetectKey?: () => void;
   onChangeTranspose?: (semitones: number, transposeDrums: boolean) => void;
+  onChangeClickMultiplier?: (regionId: string, mult: ClickMultiplier) => void;
   onSelectRegion: (id: string) => void;
   onChangeRegions: (regions: TempoRegion[]) => void;
   onApplyQuantization: () => void;
@@ -41,14 +49,21 @@ export const RegionInspector: React.FC<RegionInspectorProps> = ({
   telemetry,
   dirty,
   isSaving,
+  isSavingClickMultiplier = false,
   readOnly = false,
   musicalKey = null,
+  musicalKeySource = null,
+  keyLowConfidence = false,
+  keyModulationDetected = false,
+  isDetectingKey = false,
   transposeSemitones = 0,
   transposeDrums = false,
   isTransposing = false,
   transposeUnavailableReason = null,
   onChangeMusicalKey,
+  onDetectKey,
   onChangeTranspose,
+  onChangeClickMultiplier,
   onSelectRegion,
   onChangeRegions,
   onApplyQuantization,
@@ -75,6 +90,7 @@ export const RegionInspector: React.FC<RegionInspectorProps> = ({
       end_bar: splitBar,
       end_time_orig: Number(midOrig.toFixed(4)),
       end_time_quant: Number(midQuant.toFixed(4)),
+      click_multiplier: selected.click_multiplier ?? 1.0,
     };
     const secondHalf: TempoRegion = {
       ...selected,
@@ -84,6 +100,7 @@ export const RegionInspector: React.FC<RegionInspectorProps> = ({
       start_time_orig: Number(midOrig.toFixed(4)),
       start_time_quant: Number(midQuant.toFixed(4)),
       color: COLORS[(selectedIdx + 1) % COLORS.length],
+      click_multiplier: selected.click_multiplier ?? 1.0,
     };
 
     const next = [...regions];
@@ -200,6 +217,50 @@ export const RegionInspector: React.FC<RegionInspectorProps> = ({
             </div>
           </div>
 
+          {onChangeClickMultiplier && (
+            <div className="field">
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+                <label title="Altera apenas o pulso do Click desta região (mantém BPM, compassos, pré-contagem e regência)">
+                  Pulso do Click
+                </label>
+                <span className="input-mono" style={{ fontSize: 10.5, color: "var(--text-secondary)" }}>
+                  {formatEffectiveClickPulseLabel(
+                    selected.target_bpm,
+                    selected.time_signature_num,
+                    selected.time_signature_den,
+                    selected.click_multiplier ?? 1.0
+                  )}
+                </span>
+              </div>
+              <div style={{ display: "flex", gap: 6 }}>
+                {([
+                  { value: 0.5 as ClickMultiplier, label: "÷2", title: "Metade do pulso apenas no Click" },
+                  { value: 1.0 as ClickMultiplier, label: "1×", title: "Pulso normal no Click" },
+                  { value: 2.0 as ClickMultiplier, label: "×2", title: "Dobro do pulso apenas no Click" },
+                ]).map((opt) => {
+                  const active = (selected.click_multiplier ?? 1.0) === opt.value;
+                  return (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      id={`btn-click-mult-${opt.value === 0.5 ? "half" : opt.value === 2.0 ? "double" : "normal"}`}
+                      className={`btn btn-sm ${active ? "btn-primary" : "btn-secondary"}`}
+                      style={{ flex: 1, fontFamily: "var(--font-mono)", fontWeight: 700 }}
+                      disabled={readOnly || isSavingClickMultiplier}
+                      title={opt.title}
+                      onClick={(e) => {
+                        e.currentTarget.blur();
+                        if (!active) onChangeClickMultiplier(selected.id, opt.value);
+                      }}
+                    >
+                      {opt.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
           <div style={{ display: "flex", gap: 8 }}>
             <button
               className="btn btn-secondary btn-sm"
@@ -228,12 +289,17 @@ export const RegionInspector: React.FC<RegionInspectorProps> = ({
       {onChangeMusicalKey && onChangeTranspose && (
         <KeyTransposeControl
           musicalKey={musicalKey}
+          musicalKeySource={musicalKeySource}
+          keyLowConfidence={keyLowConfidence}
+          keyModulationDetected={keyModulationDetected}
+          isDetectingKey={isDetectingKey}
           transposeSemitones={transposeSemitones}
           transposeDrums={transposeDrums}
           isBusy={isTransposing}
           unavailableReason={transposeUnavailableReason}
           disabled={readOnly}
           onChangeMusicalKey={onChangeMusicalKey}
+          onDetectKey={onDetectKey}
           onChangeTranspose={onChangeTranspose}
         />
       )}

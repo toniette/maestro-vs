@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { formatSemitoneShift, transposeKeyLabel } from "../musicalKey";
+import {
+  CANONICAL_DETECTED_KEYS,
+  MUSICAL_KEY_OPTIONS,
+  formatSemitoneShift,
+  resolveDisplayKey,
+  transposeKeyLabel,
+} from "../musicalKey";
 
 describe("musicalKey", () => {
   it("transposes major and minor keys with sharp/flat preference", () => {
@@ -19,5 +25,20 @@ describe("musicalKey", () => {
     expect(formatSemitoneShift(0)).toBe("0 st");
     expect(formatSemitoneShift(-2)).toBe("-2 st");
     expect(formatSemitoneShift(3)).toBe("+3 st");
+  });
+
+  it("keeps CANONICAL_DETECTED_KEYS a strict 24-key subset of MUSICAL_KEY_OPTIONS", () => {
+    expect(CANONICAL_DETECTED_KEYS.length).toBe(24);
+    const optSet = new Set(MUSICAL_KEY_OPTIONS);
+    for (const k of CANONICAL_DETECTED_KEYS) {
+      expect(optSet.has(k)).toBe(true);
+    }
+  });
+
+  it("resolves unified display key precedence with transposition", () => {
+    expect(resolveDisplayKey("G", null, 0)).toBe("G");
+    expect(resolveDisplayKey("G", null, -2)).toBe("F");
+    expect(resolveDisplayKey("G", "A", -2)).toBe("A");
+    expect(resolveDisplayKey(null, null, 2)).toBeNull();
   });
 });

@@ -1,9 +1,13 @@
 import React from "react";
-import { Minus, Plus, Music2 } from "lucide-react";
+import { Minus, Plus, Music2, Sparkles } from "lucide-react";
 import { formatSemitoneShift, MUSICAL_KEY_OPTIONS, transposeKeyLabel } from "../utils/musicalKey";
 
 interface KeyTransposeControlProps {
   musicalKey: string | null | undefined;
+  musicalKeySource?: "auto" | "manual" | null;
+  keyLowConfidence?: boolean;
+  keyModulationDetected?: boolean;
+  isDetectingKey?: boolean;
   transposeSemitones: number;
   transposeDrums: boolean;
   isBusy?: boolean;
@@ -11,11 +15,16 @@ interface KeyTransposeControlProps {
   unavailableReason?: string | null;
   disabled?: boolean;
   onChangeMusicalKey: (key: string | null) => void;
+  onDetectKey?: () => void;
   onChangeTranspose: (semitones: number, transposeDrums: boolean) => void;
 }
 
 export const KeyTransposeControl: React.FC<KeyTransposeControlProps> = ({
   musicalKey,
+  musicalKeySource = null,
+  keyLowConfidence = false,
+  keyModulationDetected = false,
+  isDetectingKey = false,
   transposeSemitones,
   transposeDrums,
   isBusy = false,
@@ -23,6 +32,7 @@ export const KeyTransposeControl: React.FC<KeyTransposeControlProps> = ({
   unavailableReason = null,
   disabled = false,
   onChangeMusicalKey,
+  onDetectKey,
   onChangeTranspose,
 }) => {
   const targetKey = transposeKeyLabel(musicalKey, transposeSemitones);
@@ -49,12 +59,31 @@ export const KeyTransposeControl: React.FC<KeyTransposeControlProps> = ({
 
       <div className="field-grid">
         <div className="field">
-          <label htmlFor="select-original-key">Tom original</label>
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 4 }}>
+            <label htmlFor="select-original-key">Tom original</label>
+            {onDetectKey && (
+              <button
+                type="button"
+                id="btn-detect-key"
+                className="btn btn-secondary btn-sm"
+                style={{ padding: "2px 6px", fontSize: 10.5, height: 22 }}
+                disabled={disabled || isBusy || isDetectingKey}
+                onClick={(e) => {
+                  e.currentTarget.blur();
+                  onDetectKey();
+                }}
+                title="Detectar o tom inicial da música automaticamente"
+              >
+                <Sparkles size={11} />
+                {isDetectingKey ? "Detectando..." : "Detectar tom"}
+              </button>
+            )}
+          </div>
           <select
             id="select-original-key"
             className="select input-mono"
             value={musicalKey ?? ""}
-            disabled={disabled || isBusy}
+            disabled={disabled || isBusy || isDetectingKey}
             onChange={(e) => onChangeMusicalKey(e.target.value ? e.target.value : null)}
           >
             <option value="">Não definido</option>
@@ -108,6 +137,21 @@ export const KeyTransposeControl: React.FC<KeyTransposeControlProps> = ({
       <div style={{ fontSize: 11.5, color: "var(--text-secondary)", fontFamily: "var(--font-mono)" }}>
         {keyPreview}
       </div>
+
+      {((musicalKeySource === "auto" && keyLowConfidence) || keyModulationDetected) && (
+        <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginTop: 2 }}>
+          {musicalKeySource === "auto" && keyLowConfidence && (
+            <span className="status-pill warn" style={{ fontSize: 10.5 }}>
+              Estimado — confira
+            </span>
+          )}
+          {keyModulationDetected && (
+            <span className="status-pill ok" style={{ fontSize: 10.5 }}>
+              Tom inicial · música muda de tom
+            </span>
+          )}
+        </div>
+      )}
 
       <label className="checkbox-row" style={{ marginTop: 2 }}>
         <span>Incluir bateria</span>
