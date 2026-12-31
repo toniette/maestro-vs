@@ -97,7 +97,6 @@ export const TrackTreatmentDrawer: React.FC<TrackTreatmentDrawerProps> = ({
   onClose,
 }) => {
   const [viewMode, setViewMode] = useState<RackViewMode>("simple");
-  const [compareOriginal, setCompareOriginal] = useState(false);
   const [clipboardEntry, setClipboardEntry] = useState(() => getTrackDspClipboard());
   const [copiedFlash, setCopiedFlash] = useState(false);
 
@@ -111,8 +110,6 @@ export const TrackTreatmentDrawer: React.FC<TrackTreatmentDrawerProps> = ({
   const cfg = liveCfg;
   const cfgRef = useRef(cfg);
   cfgRef.current = cfg;
-  const compareRef = useRef(false);
-  compareRef.current = compareOriginal;
   const activeGestureRef = useRef(false);
   const preGestureCfgRef = useRef<TrackDspSettings | null>(null);
   const dirtyDuringGestureRef = useRef(false);
@@ -142,19 +139,11 @@ export const TrackTreatmentDrawer: React.FC<TrackTreatmentDrawerProps> = ({
       if (activeGestureRef.current && dirtyDuringGestureRef.current) {
         onChangeRef.current(trackId, cfgRef.current);
       }
-      if (compareRef.current && engine) {
-        engine.setTrackDsp(trackId, cfgRef.current);
-      }
     };
-  }, [engine, trackId]);
-
-  useEffect(() => {
-    setCompareOriginal(false);
   }, [trackId]);
 
   const applyPatch = (next: TrackDspSettings, coalesceKey?: string) => {
     if (readOnly) return;
-    if (compareRef.current) setCompareOriginal(false);
     cfgRef.current = next;
     setLiveCfg(next);
     if (engine) {
@@ -175,25 +164,6 @@ export const TrackTreatmentDrawer: React.FC<TrackTreatmentDrawerProps> = ({
       isTrackSectionCustomized(next, s)
     );
     applyPatch(next, coalesceKey);
-  };
-
-  const toggleCompareOriginal = () => {
-    if (!engine) return;
-    const nextState = !compareOriginal;
-    setCompareOriginal(nextState);
-    if (nextState) {
-      engine.setTrackDsp(trackId, { ...cfgRef.current, enabled: false });
-    } else {
-      engine.setTrackDsp(trackId, cfgRef.current);
-    }
-  };
-
-  const handleClose = () => {
-    if (compareOriginal && engine) {
-      engine.setTrackDsp(trackId, cfgRef.current);
-      setCompareOriginal(false);
-    }
-    onClose();
   };
 
   const gestureProps = (label: string) => ({
@@ -221,7 +191,7 @@ export const TrackTreatmentDrawer: React.FC<TrackTreatmentDrawerProps> = ({
       if (pre) {
         cfgRef.current = pre;
         setLiveCfg(pre);
-        if (engine && !compareRef.current) {
+        if (engine) {
           engine.setTrackDsp(trackId, pre);
         }
       }
@@ -349,16 +319,13 @@ export const TrackTreatmentDrawer: React.FC<TrackTreatmentDrawerProps> = ({
         applyPatch({ ...cfg, enabled: !cfg.enabled });
         onGestureEnd?.(trackId, `${cfg.enabled ? "Desligar" : "Ligar"} tratamento (${displayName})`);
       }}
-      compareOriginal={compareOriginal}
-      canCompareOriginal={Boolean(engine)}
-      onToggleCompareOriginal={toggleCompareOriginal}
       onResetOrder={handleResetOrder}
       isDefaultOrder={isDefaultOrder}
       customized={hasAnyCustom}
       readOnly={readOnly}
       readOnlyMessage={readOnlyMessage}
       extraHeaderActions={extraHeaderActions}
-      onClose={handleClose}
+      onClose={onClose}
     >
       <InsertRackChain
         order={order}

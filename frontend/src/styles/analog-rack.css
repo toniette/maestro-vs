@@ -111,7 +111,7 @@
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  padding: 8px 26px 8px 22px;
+  padding: 8px 30px 8px 32px;
   background:
     var(--rack-grime-svg),
     linear-gradient(180deg, rgba(118, 72, 36, 0.14) 0%, transparent 55%),
@@ -270,7 +270,7 @@
   align-items: center;
   justify-content: space-between;
   gap: 16px;
-  padding: 7px 26px;
+  padding: 7px 30px 7px 32px;
   background: var(--rack-grime-svg), linear-gradient(180deg, #1b1712 0%, #14110e 100%);
   border-bottom: 2px solid #0a0806;
   flex-shrink: 0;
@@ -974,10 +974,6 @@
   width: auto;
   gap: 4px;
 }
-.rack-master .rack-col-stack .rack-mb-row + .rack-mb-row {
-  padding-left: 7px;
-  border-left: 1px solid rgba(242, 207, 98, 0.25);
-}
 .rack-master .rack-col-stack .rack-controls-row {
   flex-wrap: nowrap;
   justify-content: space-evenly;
@@ -1096,16 +1092,16 @@
   justify-content: center;
   flex-shrink: 0;
 }
-.rack-limiter-divider {
+.rack-deck-divider {
   width: 1px;
   align-self: stretch;
   min-height: 44px;
-  margin: 4px 2px;
+  margin: 4px 0;
   background: linear-gradient(
     180deg,
     transparent 0%,
-    rgba(201, 151, 70, 0.36) 22%,
-    rgba(201, 151, 70, 0.36) 78%,
+    color-mix(in srgb, var(--unit-accent) 42%, transparent) 22%,
+    color-mix(in srgb, var(--unit-accent) 42%, transparent) 78%,
     transparent 100%
   );
   flex-shrink: 0;
@@ -1773,28 +1769,16 @@
   text-shadow: 0 0 6px rgba(240, 72, 50, 0.65);
 }
 
-.rack-vintage-select.wide {
-  box-sizing: border-box;
-  min-width: 215px;
-  max-width: 100%;
-  height: 28px;
-  line-height: 26px;
+.rack-io-group .rack-stepped-btn.variant-preset {
+  width: 242px;
+  height: 26px;
   padding: 0 10px;
-  vertical-align: middle;
-  font-family: var(--font-mono);
-  font-size: 11px;
-  font-weight: 700;
-  color: #eadbc0;
-  background: linear-gradient(180deg, #1a1510 0%, #0f0c09 100%);
-  border: 1px solid #5c4b37;
-  border-radius: 2px;
-  cursor: pointer;
+  gap: 8px;
 }
-.rack-vintage-select:focus-visible {
-  outline: none;
-  box-shadow: 0 0 0 2px #14120e, 0 0 0 4px #f59e0b;
+.rack-io-group .rack-stepped-btn.variant-preset .rack-stepped-label {
+  font-size: 10px;
+  letter-spacing: 0.04em;
 }
-.rack-vintage-select.wide option { background: #1b1611; color: #e6d7b9; }
 
 /* Rotary Knob */
 .rotary-knob-wrap {
@@ -2580,7 +2564,7 @@
     --rack-knob-xl: 68px;
   }
   .rack-chassis { width: min(1260px, 98vw); height: min(98vh, 960px); max-height: 98vh; }
-  .rack-header { padding: 6px 24px 6px 18px; gap: 6px 10px; }
+  .rack-header { padding: 6px 28px 6px 32px; gap: 6px 10px; }
   .rack-body { padding: 6px 10px; }
   .rack-signal-ribbon { padding: 4px 10px; }
   .rack-footer { padding: 4px 28px; }
@@ -2626,8 +2610,7 @@
   contain: layout style paint; width: 44px; height: 44px; }
   .rack-col-stack .la2a-bat-toggle { height: 26px; }
   /* Master 1+4 zero-scroll tuning at 1280x720 */
-  .rack-chassis.rack-master .rack-header { padding: 6px 24px 6px 18px; }
-  .rack-chassis.rack-master .rack-io-strip { padding: 5px 20px; gap: 10px; }
+  .rack-chassis.rack-master .rack-io-strip { padding: 5px 28px 5px 32px; gap: 10px; }
   .rack-chassis.rack-master .rack-body { padding: 6px 10px; }
   .rack-chassis.rack-master .rack-chain-2col { gap: 5px; }
   .rack-chassis.rack-master .rack-signal-ribbon { padding: 4px 10px; gap: 5px; }
@@ -2665,7 +2648,6 @@
   .rack-master .rack-col-stack .rack-mb-grid .rotary-knob-dial {
   contain: layout style paint; width: 38px; height: 38px; }
   .rack-master .rack-col-stack .rack-mb-row { gap: 3px; }
-  .rack-master .rack-col-stack .rack-mb-row + .rack-mb-row { padding-left: 5px; }
   .rack-master .rack-col-stack .rack-controls-row { gap: 8px; }
   .rack-master .rack-col-stack .rack-controls-row.wide-gap { gap: 28px; }
   .rack-master .rack-col-stack .rack-limiter-deck { gap: 10px; }
@@ -2691,7 +2673,7 @@
     width: min(1248px, 99vw);
   }
   .rack-header {
-    padding: 5px 24px 5px 12px;
+    padding: 5px 26px 5px 30px;
     gap: 4px 6px;
     flex-wrap: wrap;
   }
@@ -2773,9 +2755,8 @@
     flex-wrap: wrap;
     gap: 4px 8px;
   }
-  .rack-master .rack-col-stack .rack-mb-row + .rack-mb-row {
-    border-left: none;
-    padding-left: 0;
+  .rack-master .rack-col-stack .rack-mb-grid .rack-deck-divider {
+    display: none;
   }
   .rack-unit-eq .rack-unit-header {
     flex-wrap: wrap;

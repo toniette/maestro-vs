@@ -48,7 +48,7 @@ import { RackFaceplateIllustration } from "./rack/RackFaceplateIllustration";
 import { AnalogLedMeter, MasterBandGrMeter, MasterTruePeakMeter } from "./rack/RackMeters";
 import { RackModuleBay } from "./rack/RackModuleBay";
 import { RotaryKnob } from "./rack/RotaryKnob";
-import { SteppedSwitchButton } from "./rack/SteppedSwitchButton";
+import { SteppedSwitchButton, type SteppedSwitchOption } from "./rack/SteppedSwitchButton";
 import {
   editDec1,
   editInt,
@@ -99,6 +99,12 @@ const MB_PRESET_OPTIONS = toPresetOptions(MULTIBAND_PRESETS);
 
 const LIMITER_PRESET_OPTIONS = toPresetOptions(LIMITER_PRESETS);
 
+const STAGE_OUTPUT_OPTIONS: readonly SteppedSwitchOption<StageOutputMode>[] = [
+  { value: "stereo", label: "Estéreo" },
+  { value: "split_lr_guides_left", label: "Palco E/D (Guias E · VS D)" },
+  { value: "split_lr_guides_right", label: "Palco E/D (VS E · Guias D)" },
+];
+
 export const ShowMasterModal: React.FC<ShowMasterModalProps> = ({
   show,
   engine = null,
@@ -114,7 +120,6 @@ export const ShowMasterModal: React.FC<ShowMasterModalProps> = ({
   onClose,
 }) => {
   const [viewMode, setViewMode] = useState<RackViewMode>("simple");
-  const [compareOriginal, setCompareOriginal] = useState(false);
 
   const [liveCfg, setLiveCfg] = useState<MasterChainSettings>(() =>
     normalizeMasterChain(show.master_chain)
@@ -134,8 +139,6 @@ export const ShowMasterModal: React.FC<ShowMasterModalProps> = ({
   liveTargetLufsRef.current = liveTargetLufs;
   const liveSavedTargetLufsRef = useRef(liveSavedTargetLufs);
   liveSavedTargetLufsRef.current = liveSavedTargetLufs;
-  const compareRef = useRef(false);
-  compareRef.current = compareOriginal;
   const activeGestureRef = useRef<string | null>(null);
   const preGestureRef = useRef<{
     cfg: MasterChainSettings;
@@ -168,14 +171,9 @@ export const ShowMasterModal: React.FC<ShowMasterModalProps> = ({
 
   const syncLiveLoudnessTrim = (
     targetLufs: number | null,
-    chain: MasterChainSettings,
-    compareBypass = false
+    chain: MasterChainSettings
   ) => {
     if (!engine) return;
-    if (compareBypass) {
-      engine.setSongLoudnessTrimDb(0);
-      return;
-    }
     engine.setSongLoudnessTrimDb(computeLiveTrimDb(targetLufs, chain));
   };
 
@@ -221,12 +219,8 @@ export const ShowMasterModal: React.FC<ShowMasterModalProps> = ({
         }
         onUpdateShowRef.current(patch, "Ajustar Master do Show", activeGestureRef.current, true);
       }
-      if (compareRef.current && engine) {
-        engine.setMasterChain(cfgRef.current);
-        syncLiveLoudnessTrim(liveTargetLufsRef.current, cfgRef.current, false);
-      }
     };
-  }, [engine]);
+  }, []);
 
   const applyChain = (
     next: MasterChainSettings,
@@ -235,7 +229,6 @@ export const ShowMasterModal: React.FC<ShowMasterModalProps> = ({
     skipHistory = false
   ) => {
     if (locked) return;
-    if (compareRef.current) setCompareOriginal(false);
     const enforced: MasterChainSettings = {
       ...next,
       limiter_enabled: next.enabled ? true : next.limiter_enabled,
@@ -244,7 +237,7 @@ export const ShowMasterModal: React.FC<ShowMasterModalProps> = ({
     setLiveCfg(enforced);
     if (engine) {
       engine.setMasterChain(enforced);
-      syncLiveLoudnessTrim(liveTargetLufsRef.current, enforced, false);
+      syncLiveLoudnessTrim(liveTargetLufsRef.current, enforced);
     }
     if (activeGestureRef.current !== null) {
       dirtyDuringGestureRef.current.chain = true;
@@ -273,28 +266,6 @@ export const ShowMasterModal: React.FC<ShowMasterModalProps> = ({
       isMasterSectionCustomized(next, s)
     );
     applyChain(next, label, coalesceKey, skipHistory);
-  };
-
-  const toggleCompareOriginal = () => {
-    if (!engine) return;
-    const nextState = !compareOriginal;
-    setCompareOriginal(nextState);
-    if (nextState) {
-      engine.setMasterChain({ ...cfgRef.current, enabled: false });
-      syncLiveLoudnessTrim(liveTargetLufsRef.current, cfgRef.current, true);
-    } else {
-      engine.setMasterChain(cfgRef.current);
-      syncLiveLoudnessTrim(liveTargetLufsRef.current, cfgRef.current, false);
-    }
-  };
-
-  const handleClose = () => {
-    if (compareOriginal && engine) {
-      engine.setMasterChain(cfgRef.current);
-      syncLiveLoudnessTrim(liveTargetLufsRef.current, cfgRef.current, false);
-      setCompareOriginal(false);
-    }
-    onClose();
   };
 
   const gestureProps = (key: string, label: string) => ({
@@ -337,9 +308,9 @@ export const ShowMasterModal: React.FC<ShowMasterModalProps> = ({
         setLiveCfg(pre.cfg);
         setLiveTargetLufs(pre.targetLufs);
         setLiveSavedTargetLufs(pre.savedTargetLufs);
-        if (engine && !compareRef.current) {
+        if (engine) {
           engine.setMasterChain(pre.cfg);
-          syncLiveLoudnessTrim(pre.targetLufs, pre.cfg, false);
+          syncLiveLoudnessTrim(pre.targetLufs, pre.cfg);
         }
       }
       onGestureCancel?.(key);
@@ -395,19 +366,17 @@ export const ShowMasterModal: React.FC<ShowMasterModalProps> = ({
 
       <div className="rack-io-group">
         <span className="rack-io-label">Saída de Palco</span>
-        <select
-          className="rack-vintage-select wide"
-          aria-label="Saída de Palco"
-          disabled={locked}
+        <SteppedSwitchButton
+          variant="preset"
+          options={STAGE_OUTPUT_OPTIONS}
           value={stageMode}
-          onChange={(e) =>
-            onUpdateShow({ stage_output_mode: e.target.value as StageOutputMode }, "Saída de Palco")
+          accentColor="#dfa046"
+          disabled={locked}
+          ariaLabel="Saída de Palco"
+          onChange={(nextMode) =>
+            onUpdateShow({ stage_output_mode: nextMode }, "Saída de Palco")
           }
-        >
-          <option value="stereo">Estéreo</option>
-          <option value="split_lr_guides_left">Palco E/D (Guias E · VS D)</option>
-          <option value="split_lr_guides_right">Palco E/D (VS E · Guias D)</option>
-        </select>
+        />
       </div>
     </>
   );
@@ -457,9 +426,6 @@ export const ShowMasterModal: React.FC<ShowMasterModalProps> = ({
           `${cfg.enabled ? "Desligar" : "Ligar"} Master do Show`
         )
       }
-      compareOriginal={compareOriginal}
-      canCompareOriginal={Boolean(engine)}
-      onToggleCompareOriginal={toggleCompareOriginal}
       onResetOrder={() =>
         applyChain({ ...cfg, master_order: [...DEFAULT_MASTER_ORDER] }, "Ordem padrão Master")
       }
@@ -469,7 +435,7 @@ export const ShowMasterModal: React.FC<ShowMasterModalProps> = ({
       readOnlyMessage="Palco travado — destrave para editar o Master do Show."
       extraHeaderActions={extraHeaderActions}
       ioStrip={ioStrip}
-      onClose={handleClose}
+      onClose={onClose}
     >
       <InsertRackChain
         order={order}
@@ -1136,6 +1102,7 @@ export const ShowMasterModal: React.FC<ShowMasterModalProps> = ({
                       {...gestureProps("show:f2", "High Xover")}
                     />
                   </div>
+                  <span className="rack-deck-divider" aria-hidden="true" />
                   <div className="rack-mb-row">
                     {(
                       [
@@ -1237,7 +1204,6 @@ export const ShowMasterModal: React.FC<ShowMasterModalProps> = ({
                     checked={lufsEnabled}
                     aria-label="Auto Levelling (LUFS)"
                     onChange={(e) => {
-                      if (compareRef.current) setCompareOriginal(false);
                       if (e.target.checked) {
                         const restored = liveSavedTargetLufsRef.current;
                         liveTargetLufsRef.current = restored;
@@ -1251,7 +1217,7 @@ export const ShowMasterModal: React.FC<ShowMasterModalProps> = ({
                           cfgRef.current = enforced;
                           setLiveCfg(enforced);
                           engine?.setMasterChain(enforced);
-                          syncLiveLoudnessTrim(restored, enforced, false);
+                          syncLiveLoudnessTrim(restored, enforced);
                           onUpdateShow(
                             {
                               target_lufs: restored,
@@ -1261,7 +1227,7 @@ export const ShowMasterModal: React.FC<ShowMasterModalProps> = ({
                             "Nivelar Volume do Show"
                           );
                         } else {
-                          syncLiveLoudnessTrim(restored, cfgRef.current, false);
+                          syncLiveLoudnessTrim(restored, cfgRef.current);
                           onUpdateShow(
                             { target_lufs: restored, target_lufs_saved: restored },
                             "Nivelar Volume do Show"
@@ -1273,7 +1239,7 @@ export const ShowMasterModal: React.FC<ShowMasterModalProps> = ({
                         setLiveSavedTargetLufs(saved);
                         liveTargetLufsRef.current = null;
                         setLiveTargetLufs(null);
-                        syncLiveLoudnessTrim(null, cfgRef.current, false);
+                        syncLiveLoudnessTrim(null, cfgRef.current);
                         onUpdateShow(
                           { target_lufs: null, target_lufs_saved: saved },
                           "Nivelar Volume do Show"
@@ -1314,7 +1280,6 @@ export const ShowMasterModal: React.FC<ShowMasterModalProps> = ({
                   formatDisplay={(v) => `${v.toFixed(1).replace(".", ",")} LUFS`}
                   formatEditInitial={editDec1}
                   onChange={(v) => {
-                    if (compareRef.current) setCompareOriginal(false);
                     liveTargetLufsRef.current = v;
                     liveSavedTargetLufsRef.current = v;
                     setLiveTargetLufs(v);
@@ -1334,7 +1299,7 @@ export const ShowMasterModal: React.FC<ShowMasterModalProps> = ({
                         dirtyDuringGestureRef.current.chain = true;
                       }
                     }
-                    syncLiveLoudnessTrim(v, cfgRef.current, false);
+                    syncLiveLoudnessTrim(v, cfgRef.current);
                     if (activeGestureRef.current !== null) {
                       dirtyDuringGestureRef.current.lufs = true;
                       return;
@@ -1386,7 +1351,7 @@ export const ShowMasterModal: React.FC<ShowMasterModalProps> = ({
                 )}
               </div>
 
-              <span className="rack-limiter-divider" aria-hidden="true" />
+              <span className="rack-deck-divider" aria-hidden="true" />
 
               <div className="rack-limiter-ceiling">
                 <RotaryKnob

@@ -12,9 +12,6 @@ interface AnalogRackModalProps {
   onChangeViewMode: (m: RackViewMode) => void;
   globalEnabled: boolean;
   onToggleGlobalEnabled: () => void;
-  compareOriginal: boolean;
-  canCompareOriginal?: boolean;
-  onToggleCompareOriginal: () => void;
   onResetOrder: () => void;
   isDefaultOrder: boolean;
   customized?: boolean;
@@ -34,9 +31,6 @@ export const AnalogRackModal: React.FC<AnalogRackModalProps> = ({
   onChangeViewMode,
   globalEnabled,
   onToggleGlobalEnabled,
-  compareOriginal,
-  canCompareOriginal = true,
-  onToggleCompareOriginal,
   onResetOrder,
   isDefaultOrder,
   customized = false,
@@ -125,21 +119,6 @@ export const AnalogRackModal: React.FC<AnalogRackModalProps> = ({
                 title="Restaurar ordem padrão dos módulos"
               >
                 <RotateCcw size={12} /> Ordem padrão
-              </button>
-
-              <button
-                type="button"
-                className={`btn btn-sm ${compareOriginal ? "btn-primary" : "btn-secondary"}`}
-                disabled={!canCompareOriginal}
-                aria-pressed={compareOriginal}
-                onClick={onToggleCompareOriginal}
-                title={
-                  canCompareOriginal
-                    ? "Ouvir temporariamente o áudio original"
-                    : "Motor de áudio indisponível para comparação"
-                }
-              >
-                Comparar original
               </button>
 
               <button
