@@ -179,6 +179,11 @@ export function isMusicalDspTrack(trackId: string): trackId is DspStemType {
   return (MUSICAL_DSP_TRACK_IDS as readonly string[]).includes(trackId);
 }
 
+export function getDefaultPolishTuneHz(stemId: string): number {
+  const key = isMusicalDspTrack(stemId) ? stemId : "music";
+  return STEM_POLISH_CURVES[key].presence_hz;
+}
+
 export function createDefaultEqBands(): EqBandSettings[] {
   return EQ_BAND_META.map((m) => ({ hz: m.hz, gain_db: 0, q: m.q, filter_type: "bell" }));
 }
@@ -219,6 +224,10 @@ export function createDefaultTrackDsp(): TrackDspSettings {
     polish: {
       enabled: false,
       amount: 0,
+      tune_hz: 0,
+      body: 0,
+      punch: 0,
+      de_harsh: 0,
       reverb_send_override: 0,
       auto_makeup: true,
     },
@@ -421,6 +430,8 @@ export function normalizeTrackDsp(raw?: TrackDspSettings | null): TrackDspSettin
   if (!raw || typeof raw !== "object") return def;
   const rawPol = raw.polish ?? def.polish;
   const ov = Number(rawPol.reverb_send_override ?? 0);
+  const rawTune = Number(rawPol.tune_hz ?? 0);
+  const tuneHz = rawTune >= 800 ? clamp(rawTune, 1000, 8000) : 0;
   const rawComp = raw.comp ?? def.comp;
   return {
     enabled: Boolean(raw.enabled),
@@ -429,6 +440,10 @@ export function normalizeTrackDsp(raw?: TrackDspSettings | null): TrackDspSettin
     polish: {
       ...def.polish,
       ...rawPol,
+      tune_hz: tuneHz,
+      body: clamp(Number(rawPol.body ?? 0), 0, 1),
+      punch: clamp(Number(rawPol.punch ?? 0), -1, 1),
+      de_harsh: clamp(Number(rawPol.de_harsh ?? 0), 0, 1),
       reverb_send_override: ov < 0 ? 0 : clamp(ov, 0, 0.5),
       auto_makeup: rawPol.auto_makeup === undefined ? true : Boolean(rawPol.auto_makeup),
     },
@@ -492,7 +507,11 @@ export function isTrackDspActive(cfg?: TrackDspSettings | null): boolean {
   if (!cfg || !cfg.enabled) return false;
   return Boolean(
     (cfg.polish.enabled &&
-      (cfg.polish.amount > 1e-4 || (cfg.polish.reverb_send_override ?? 0) > 1e-4)) ||
+      (cfg.polish.amount > 1e-4 ||
+        (cfg.polish.body ?? 0) > 1e-4 ||
+        Math.abs(cfg.polish.punch ?? 0) > 1e-4 ||
+        (cfg.polish.de_harsh ?? 0) > 1e-4 ||
+        (cfg.polish.reverb_send_override ?? 0) > 1e-4)) ||
       cfg.eq.enabled ||
       cfg.gate.enabled ||
       cfg.comp.enabled
@@ -551,6 +570,11 @@ export function trackDspToFloat64Array(
   out[STRIP_IDX.COMP_PEAK_CLAMP] = c.comp.peak_clamp ? 1 : 0;
   out[STRIP_IDX.POLISH_REVERB_SEND_OVERRIDE] = clamp(c.polish.reverb_send_override ?? 0, 0, 0.5);
   out[STRIP_IDX.POLISH_AUTO_MAKEUP] = c.polish.auto_makeup !== false ? 1 : 0;
+  out[STRIP_IDX.POLISH_BODY] = clamp(Number(c.polish.body ?? 0), 0, 1);
+  out[STRIP_IDX.POLISH_PUNCH] = clamp(Number(c.polish.punch ?? 0), -1, 1);
+  out[STRIP_IDX.POLISH_DEHARSH] = clamp(Number(c.polish.de_harsh ?? 0), 0, 1);
+  out[STRIP_IDX.POLISH_TUNE_HZ] =
+    c.polish.tune_hz && c.polish.tune_hz >= 800 ? clamp(c.polish.tune_hz, 1000, 8000) : 0;
   out[STRIP_IDX.EQ_AUTO_MAKEUP] = c.eq.auto_makeup !== false ? 1 : 0;
   out[STRIP_IDX.COMP_AUTO_MAKEUP] = c.comp.auto_makeup !== false ? 1 : 0;
   const order = normalizeTrackInsertOrder(c.insert_order);
@@ -700,7 +724,12 @@ export function isTrackSectionCustomized(
   const c = normalizeTrackDsp(cfg);
   const m = EASY_TO_PRO_MACROS.track;
   if (section === "polish") {
-    return false;
+    return (
+      (c.polish.body ?? 0) > 0.005 ||
+      Math.abs(c.polish.punch ?? 0) > 0.005 ||
+      (c.polish.de_harsh ?? 0) > 0.005 ||
+      (c.polish.tune_hz ?? 0) >= 800
+    );
   }
   if (section === "eq") {
     if (c.eq.hpf_hz > 20.5 || c.eq.lpf_hz < 19900 || (c.eq.sat_drive ?? 0) > 0.005) return true;
@@ -951,7 +980,12 @@ export function applySimpleTrackMacro(
   if (patch.polish !== undefined) {
     const amt = clamp(patch.polish, 0, 1);
     next.polish.amount = Math.round(amt * 100) / 100;
-    next.polish.enabled = amt > 1e-4 || (next.polish.reverb_send_override ?? 0) > 1e-4;
+    next.polish.enabled =
+      amt > 1e-4 ||
+      (next.polish.body ?? 0) > 1e-4 ||
+      Math.abs(next.polish.punch ?? 0) > 1e-4 ||
+      (next.polish.de_harsh ?? 0) > 1e-4 ||
+      (next.polish.reverb_send_override ?? 0) > 1e-4;
   }
   if (patch.leakClean !== undefined) {
     const t = clamp(patch.leakClean, 0, 1);

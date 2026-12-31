@@ -5,9 +5,9 @@ import { getShortTrackName } from "../uiLabels";
 import {
   DEFAULT_TRACK_INSERT_ORDER,
   EQ_BAND_META,
-  applySimpleTrackEqBandGain,
   applySimpleTrackMacro,
   deriveSimpleTrackValues,
+  getDefaultPolishTuneHz,
   isTrackSectionCustomized,
   normalizeTrackDsp,
   resetTrackDspSection,
@@ -25,6 +25,7 @@ import {
 } from "../utils/rackPresets";
 import { parsePercentInput } from "./EditableSlider";
 import { AnalogRackModal, type RackViewMode } from "./rack/AnalogRackModal";
+import { CoaxialKnob } from "./rack/CoaxialKnob";
 import { FilterCurveIcon } from "./rack/FilterCurveIcon";
 import { InsertRackChain } from "./rack/InsertRackChain";
 import { AnalogLedMeter, TrackGrMeter } from "./rack/RackMeters";
@@ -48,6 +49,8 @@ interface TrackTreatmentDrawerProps {
 
 const fmtDb = (v: number) => `${v > 0 ? "+" : ""}${v.toFixed(1).replace(".", ",")} dB`;
 const fmtPct = (v: number) => `${Math.round(v * 100)}%`;
+const fmtSignedPct = (v: number) =>
+  Math.abs(v) < 0.01 ? "0%" : `${v > 0 ? "+" : ""}${Math.round(v * 100)}%`;
 const fmtHz = (v: number) =>
   v >= 1000 ? `${(v / 1000).toFixed(v >= 10000 ? 1 : 2).replace(".", ",")} kHz` : `${Math.round(v)} Hz`;
 const fmtMs = (v: number) => (v >= 100 ? `${Math.round(v)} ms` : `${v.toFixed(1).replace(".", ",")} ms`);
@@ -268,6 +271,18 @@ export const TrackTreatmentDrawer: React.FC<TrackTreatmentDrawerProps> = ({
 
           if (id === "polish") {
             const amountVal = viewMode === "simple" ? simpleVals.polish : cfg.polish.amount;
+            const defaultTuneHz = getDefaultPolishTuneHz(trackId);
+            const tuneHz =
+              cfg.polish.tune_hz && cfg.polish.tune_hz >= 800 ? cfg.polish.tune_hz : defaultTuneHz;
+            const bodyVal = cfg.polish.body ?? 0;
+            const punchVal = cfg.polish.punch ?? 0;
+            const deHarshVal = cfg.polish.de_harsh ?? 0;
+            const hasPolishActive = (p: TrackDspSettings["polish"]) =>
+              p.amount > 1e-4 ||
+              (p.body ?? 0) > 1e-4 ||
+              Math.abs(p.punch ?? 0) > 1e-4 ||
+              (p.de_harsh ?? 0) > 1e-4 ||
+              (p.reverb_send_override ?? 0) > 1e-4;
             return (
               <RackModuleBay
                 slotIndex={slotIdx}
@@ -295,7 +310,7 @@ export const TrackTreatmentDrawer: React.FC<TrackTreatmentDrawerProps> = ({
                       mode="drive"
                       driveTone="copper"
                       value={amountVal * 100}
-                      label="Presence"
+                      label="Exciter"
                       readout={`${Math.round(amountVal * 100)}%`}
                       compact
                     />
@@ -310,27 +325,124 @@ export const TrackTreatmentDrawer: React.FC<TrackTreatmentDrawerProps> = ({
                   </div>
                 }
               >
-                <div className="rack-controls-row wide-gap">
+                <div className="rack-controls-row rack-polish-row">
+                  <CoaxialKnob
+                    knobStyle="aphex"
+                    plateTone="dark"
+                    size="md"
+                    disabled={readOnly}
+                    outer={{
+                      label: "Tune",
+                      value: tuneHz,
+                      min: 1000,
+                      max: 8000,
+                      step: 50,
+                      defaultValue: defaultTuneHz,
+                      scale: "log",
+                      accent: "brass",
+                      inactive: amountVal <= 1e-4,
+                      ariaLabel: `Exciter Tune (${displayName})`,
+                      formatDisplay: fmtHz,
+                      formatEditInitial: (v) => String(Math.round(v)),
+                      onChange: (v) =>
+                        applySection((c) => {
+                          c.polish.tune_hz = Math.abs(v - defaultTuneHz) < 1 ? 0 : v;
+                          c.polish.enabled = hasPolishActive(c.polish);
+                        }, `${trackId}:pol_tune`),
+                      ...gestureProps(`Exciter Tune (${displayName})`),
+                    }}
+                    inner={{
+                      label: "Exciter",
+                      value: amountVal,
+                      min: 0,
+                      max: 1,
+                      step: 0.01,
+                      defaultValue: 0,
+                      accent: "copper",
+                      ariaLabel: `Exciter (${displayName})`,
+                      formatDisplay: fmtPct,
+                      formatEditInitial: (v) => String(Math.round(v * 100)),
+                      parseInput: (raw) => parsePercentInput(raw, 0, 1),
+                      onChange: (v) =>
+                        applySection((c) => {
+                          c.polish.amount = v;
+                          c.polish.enabled = hasPolishActive(c.polish);
+                        }, `${trackId}:polish`),
+                      ...gestureProps(`Exciter (${displayName})`),
+                    }}
+                  />
                   <RotaryKnob
-                    label="Amount"
-                    value={amountVal}
+                    label="Body"
+                    value={bodyVal}
                     min={0}
                     max={1}
                     step={0.01}
                     defaultValue={0}
                     knobStyle="aphex"
                     plateTone="dark"
-                    accent="copper"
-                    size="xl"
+                    accent="amber"
+                    size="md"
                     disabled={readOnly}
-                    ariaLabel={`Amount (${displayName})`}
+                    ariaLabel={`Body (${displayName})`}
                     formatDisplay={fmtPct}
                     formatEditInitial={(v) => String(Math.round(v * 100))}
                     parseInput={(raw) => parsePercentInput(raw, 0, 1)}
                     onChange={(v) =>
-                      applyPatch(applySimpleTrackMacro(cfg, { polish: v }), `${trackId}:polish`)
+                      applySection((c) => {
+                        c.polish.body = v;
+                        c.polish.enabled = hasPolishActive(c.polish);
+                      }, `${trackId}:pol_body`)
                     }
-                    {...gestureProps(`Polimento (${displayName})`)}
+                    {...gestureProps(`Body (${displayName})`)}
+                  />
+                  <RotaryKnob
+                    label="Punch"
+                    value={punchVal}
+                    min={-1}
+                    max={1}
+                    step={0.02}
+                    defaultValue={0}
+                    bipolar
+                    knobStyle="aphex"
+                    plateTone="dark"
+                    accent="coral"
+                    size="md"
+                    disabled={readOnly}
+                    ariaLabel={`Punch (${displayName})`}
+                    formatDisplay={fmtSignedPct}
+                    formatEditInitial={(v) => String(Math.round(v * 100))}
+                    parseInput={(raw) => parsePercentInput(raw, -1, 1)}
+                    onChange={(v) =>
+                      applySection((c) => {
+                        c.polish.punch = v;
+                        c.polish.enabled = hasPolishActive(c.polish);
+                      }, `${trackId}:pol_punch`)
+                    }
+                    {...gestureProps(`Punch (${displayName})`)}
+                  />
+                  <RotaryKnob
+                    label="De-Harsh"
+                    value={deHarshVal}
+                    min={0}
+                    max={1}
+                    step={0.01}
+                    defaultValue={0}
+                    knobStyle="aphex"
+                    plateTone="dark"
+                    accent="teal"
+                    size="md"
+                    disabled={readOnly}
+                    ariaLabel={`De-Harsh (${displayName})`}
+                    formatDisplay={fmtPct}
+                    formatEditInitial={(v) => String(Math.round(v * 100))}
+                    parseInput={(raw) => parsePercentInput(raw, 0, 1)}
+                    onChange={(v) =>
+                      applySection((c) => {
+                        c.polish.de_harsh = v;
+                        c.polish.enabled = hasPolishActive(c.polish);
+                      }, `${trackId}:pol_deharsh`)
+                    }
+                    {...gestureProps(`De-Harsh (${displayName})`)}
                   />
                   <RotaryKnob
                     label="Room"
@@ -342,7 +454,7 @@ export const TrackTreatmentDrawer: React.FC<TrackTreatmentDrawerProps> = ({
                     knobStyle="aphex"
                     plateTone="dark"
                     accent="olive"
-                    size="xl"
+                    size="md"
                     disabled={readOnly}
                     ariaLabel={`Room (${displayName})`}
                     formatDisplay={fmtPct}
@@ -351,7 +463,7 @@ export const TrackTreatmentDrawer: React.FC<TrackTreatmentDrawerProps> = ({
                     onChange={(v) =>
                       applySection((c) => {
                         c.polish.reverb_send_override = v;
-                        c.polish.enabled = c.polish.amount > 1e-4 || v > 1e-4;
+                        c.polish.enabled = hasPolishActive(c.polish);
                       }, `${trackId}:pol_rev`)
                     }
                     {...gestureProps(`Room (${displayName})`)}
@@ -414,7 +526,8 @@ export const TrackTreatmentDrawer: React.FC<TrackTreatmentDrawerProps> = ({
                   <div className="rack-eq-ssl-simple">
                     {SSL_EQ_DISPLAY_INDICES.map((bi, dispIdx) => {
                       const meta = EQ_BAND_META[bi];
-                      const bType: EqBandFilterType = cfg.eq.bands[bi].filter_type ?? "bell";
+                      const band = cfg.eq.bands[bi];
+                      const bType: EqBandFilterType = band.filter_type ?? "bell";
                       const isNotch = bType === "notch";
                       return (
                         <div
@@ -426,37 +539,60 @@ export const TrackTreatmentDrawer: React.FC<TrackTreatmentDrawerProps> = ({
                             <span className="rack-eq-band-label">{meta.label}</span>
                             <FilterCurveIcon kind={bType} color={meta.color} />
                           </div>
-                          <RotaryKnob
-                            label="Gain"
-                            value={simpleVals.bandGains[bi]}
-                            min={-18}
-                            max={18}
-                            step={0.5}
-                            defaultValue={0}
-                            bipolar
+                          <CoaxialKnob
                             knobStyle="ssl"
-                            accent={meta.accent}
+                            plateTone="light"
                             size="xl"
-                            disabled={readOnly || isNotch}
-                            ariaLabel={`${meta.label} Gain (${displayName})`}
-                            formatDisplay={isNotch ? () => "Cut" : fmtDb}
-                            formatEditInitial={(v) => v.toFixed(1).replace(".", ",")}
-                            onChange={(v) =>
-                              applyPatch(
-                                applySimpleTrackEqBandGain(cfg, bi, v),
-                                `${trackId}:eq_b${bi + 1}`
-                              )
-                            }
-                            {...gestureProps(`Equalizador ${meta.label} (${displayName})`)}
+                            disabled={readOnly}
+                            outer={{
+                              label: "Freq",
+                              value: band.hz,
+                              min: meta.minHz,
+                              max: meta.maxHz,
+                              step: 1,
+                              defaultValue: meta.hz,
+                              scale: "log",
+                              accent: "steel",
+                              ariaLabel: `${meta.label} Freq (${displayName})`,
+                              formatDisplay: fmtHz,
+                              formatEditInitial: (v) => String(Math.round(v)),
+                              onChange: (v) =>
+                                applySection((c) => {
+                                  c.eq.enabled = true;
+                                  c.eq.bands[bi].hz = v;
+                                }, `${trackId}:eq_b${bi + 1}f`),
+                              ...gestureProps(`EQ ${meta.label} Freq (${displayName})`),
+                            }}
+                            inner={{
+                              label: "Gain",
+                              value: simpleVals.bandGains[bi],
+                              min: -18,
+                              max: 18,
+                              step: 0.5,
+                              defaultValue: 0,
+                              bipolar: true,
+                              accent: meta.accent,
+                              inactive: isNotch,
+                              disabled: readOnly || isNotch,
+                              title: isNotch ? "Notch possui corte profundo fixo" : undefined,
+                              ariaLabel: `${meta.label} Gain (${displayName})`,
+                              formatDisplay: isNotch ? () => "Cut" : fmtDb,
+                              formatEditInitial: (v) => v.toFixed(1).replace(".", ","),
+                              onChange: (v) =>
+                                applySection((c) => {
+                                  c.eq.enabled = true;
+                                  c.eq.bands[bi].gain_db = v;
+                                }, `${trackId}:eq_b${bi + 1}`),
+                              ...gestureProps(`Equalizador ${meta.label} (${displayName})`),
+                            }}
                           />
-                          <div className="rack-eq-band-foot">
-                            <span className="rack-eq-band-sub">{fmtHz(cfg.eq.bands[bi].hz)}</span>
-                            {bType !== "bell" && (
+                          {bType !== "bell" && (
+                            <div className="rack-eq-band-foot">
                               <span className="rack-eq-type-badge" style={{ color: meta.color }}>
                                 {BAND_TYPE_BADGE[bType]}
                               </span>
-                            )}
-                          </div>
+                            </div>
+                          )}
                         </div>
                       );
                     })}
@@ -488,60 +624,56 @@ export const TrackTreatmentDrawer: React.FC<TrackTreatmentDrawerProps> = ({
                       </div>
 
                       <div className="rack-eq-ssl-cluster">
-                        <div className="ssl-pos-freq">
-                          <RotaryKnob
-                            label="HPF"
-                            value={cfg.eq.hpf_hz}
-                            min={20}
-                            max={400}
-                            step={1}
-                            defaultValue={20}
-                            scale="log"
+                        <div className="ssl-pos-coax">
+                          <CoaxialKnob
                             knobStyle="ssl"
-                            accent="steel"
-                            inactive={hpfOff}
-                            size="md"
+                            plateTone="light"
+                            size="lg"
                             disabled={readOnly}
-                            ariaLabel={`HPF (${displayName})`}
-                            formatDisplay={(v) => (v <= 20.5 ? "Off" : fmtHz(v))}
-                            formatEditInitial={(v) => String(Math.round(v))}
-                            onChange={(v) =>
-                              applySection((c) => {
-                                c.eq.enabled = true;
-                                c.eq.hpf_hz = v;
-                              }, `${trackId}:hpf`)
-                            }
-                            {...gestureProps(`HPF (${displayName})`)}
+                            outer={{
+                              label: "LPF",
+                              value: cfg.eq.lpf_hz,
+                              min: 1500,
+                              max: 20000,
+                              step: 10,
+                              defaultValue: 20000,
+                              scale: "log",
+                              accent: "steel",
+                              invertedArc: true,
+                              inactive: lpfOff,
+                              ariaLabel: `LPF (${displayName})`,
+                              formatDisplay: (v) => (v >= 19900 ? "Off" : fmtHz(v)),
+                              formatEditInitial: (v) => String(Math.round(v)),
+                              onChange: (v) =>
+                                applySection((c) => {
+                                  c.eq.enabled = true;
+                                  c.eq.lpf_hz = v;
+                                }, `${trackId}:lpf`),
+                              ...gestureProps(`LPF (${displayName})`),
+                            }}
+                            inner={{
+                              label: "HPF",
+                              value: cfg.eq.hpf_hz,
+                              min: 20,
+                              max: 400,
+                              step: 1,
+                              defaultValue: 20,
+                              scale: "log",
+                              accent: "steel",
+                              inactive: hpfOff,
+                              ariaLabel: `HPF (${displayName})`,
+                              formatDisplay: (v) => (v <= 20.5 ? "Off" : fmtHz(v)),
+                              formatEditInitial: (v) => String(Math.round(v)),
+                              onChange: (v) =>
+                                applySection((c) => {
+                                  c.eq.enabled = true;
+                                  c.eq.hpf_hz = v;
+                                }, `${trackId}:hpf`),
+                              ...gestureProps(`HPF (${displayName})`),
+                            }}
                           />
                         </div>
-                        <div className="ssl-pos-q">
-                          <RotaryKnob
-                            label="LPF"
-                            value={cfg.eq.lpf_hz}
-                            min={1500}
-                            max={20000}
-                            step={10}
-                            defaultValue={20000}
-                            scale="log"
-                            knobStyle="ssl"
-                            accent="steel"
-                            invertedArc
-                            inactive={lpfOff}
-                            size="md"
-                            disabled={readOnly}
-                            ariaLabel={`LPF (${displayName})`}
-                            formatDisplay={(v) => (v >= 19900 ? "Off" : fmtHz(v))}
-                            formatEditInitial={(v) => String(Math.round(v))}
-                            onChange={(v) =>
-                              applySection((c) => {
-                                c.eq.enabled = true;
-                                c.eq.lpf_hz = v;
-                              }, `${trackId}:lpf`)
-                            }
-                            {...gestureProps(`LPF (${displayName})`)}
-                          />
-                        </div>
-                        <div className="ssl-pos-gain">
+                        <div className="ssl-pos-aux">
                           <RotaryKnob
                             label="Drive"
                             value={satDrive}
@@ -552,7 +684,7 @@ export const TrackTreatmentDrawer: React.FC<TrackTreatmentDrawerProps> = ({
                             knobStyle="ssl"
                             accent={satMode === "tube" ? "copper" : "steel"}
                             inactive={satDrive <= 0.005}
-                            size="md"
+                            size="lg"
                             disabled={readOnly}
                             ariaLabel={`Drive (${displayName})`}
                             formatDisplay={(v) => (v <= 0.005 ? "Off" : fmtPct(v))}
@@ -605,32 +737,56 @@ export const TrackTreatmentDrawer: React.FC<TrackTreatmentDrawerProps> = ({
                               />
                             </div>
                             <div className="rack-eq-ssl-cluster">
-                              <div className="ssl-pos-freq">
-                                <RotaryKnob
-                                  label="Freq"
-                                  value={band.hz}
-                                  min={meta.minHz}
-                                  max={meta.maxHz}
-                                  step={1}
-                                  defaultValue={meta.hz}
-                                  scale="log"
+                              <div className="ssl-pos-coax">
+                                <CoaxialKnob
                                   knobStyle="ssl"
-                                  accent={meta.accent}
-                                  size="md"
+                                  plateTone="light"
+                                  size="lg"
                                   disabled={readOnly}
-                                  ariaLabel={`${meta.label} Freq`}
-                                  formatDisplay={fmtHz}
-                                  formatEditInitial={(v) => String(Math.round(v))}
-                                  onChange={(v) =>
-                                    applySection((c) => {
-                                      c.eq.enabled = true;
-                                      c.eq.bands[idx].hz = v;
-                                    }, `${trackId}:b${idx + 1}f`)
-                                  }
-                                  {...gestureProps(`EQ ${meta.label} Freq (${displayName})`)}
+                                  outer={{
+                                    label: "Freq",
+                                    value: band.hz,
+                                    min: meta.minHz,
+                                    max: meta.maxHz,
+                                    step: 1,
+                                    defaultValue: meta.hz,
+                                    scale: "log",
+                                    accent: "steel",
+                                    ariaLabel: `${meta.label} Freq`,
+                                    formatDisplay: fmtHz,
+                                    formatEditInitial: (v) => String(Math.round(v)),
+                                    onChange: (v) =>
+                                      applySection((c) => {
+                                        c.eq.enabled = true;
+                                        c.eq.bands[idx].hz = v;
+                                      }, `${trackId}:b${idx + 1}f`),
+                                    ...gestureProps(`EQ ${meta.label} Freq (${displayName})`),
+                                  }}
+                                  inner={{
+                                    label: "Gain",
+                                    value: band.gain_db,
+                                    min: -18,
+                                    max: 18,
+                                    step: 0.5,
+                                    defaultValue: 0,
+                                    bipolar: true,
+                                    accent: meta.accent,
+                                    inactive: isNotch,
+                                    disabled: readOnly || isNotch,
+                                    title: isNotch ? "Notch possui corte profundo fixo" : undefined,
+                                    ariaLabel: `${meta.label} Gain`,
+                                    formatDisplay: isNotch ? () => "Cut" : fmtDb,
+                                    formatEditInitial: (v) => v.toFixed(1).replace(".", ","),
+                                    onChange: (v) =>
+                                      applySection((c) => {
+                                        c.eq.enabled = true;
+                                        c.eq.bands[idx].gain_db = v;
+                                      }, `${trackId}:b${idx + 1}g`),
+                                    ...gestureProps(`EQ ${meta.label} Gain (${displayName})`),
+                                  }}
                                 />
                               </div>
-                              <div className="ssl-pos-q">
+                              <div className="ssl-pos-aux">
                                 <RotaryKnob
                                   label="Q"
                                   value={band.q}
@@ -641,7 +797,7 @@ export const TrackTreatmentDrawer: React.FC<TrackTreatmentDrawerProps> = ({
                                   scale="log"
                                   knobStyle="ssl"
                                   accent={meta.accent}
-                                  size="md"
+                                  size="lg"
                                   disabled={readOnly}
                                   ariaLabel={`${meta.label} Q`}
                                   formatDisplay={(v) => v.toFixed(1).replace(".", ",")}
@@ -653,33 +809,6 @@ export const TrackTreatmentDrawer: React.FC<TrackTreatmentDrawerProps> = ({
                                     }, `${trackId}:b${idx + 1}q`)
                                   }
                                   {...gestureProps(`EQ ${meta.label} Q (${displayName})`)}
-                                />
-                              </div>
-                              <div className="ssl-pos-gain">
-                                <RotaryKnob
-                                  label="Gain"
-                                  value={band.gain_db}
-                                  min={-18}
-                                  max={18}
-                                  step={0.5}
-                                  defaultValue={0}
-                                  bipolar
-                                  knobStyle="ssl"
-                                  accent={meta.accent}
-                                  inactive={isNotch}
-                                  size="md"
-                                  disabled={readOnly || isNotch}
-                                  title={isNotch ? "Notch possui corte profundo fixo" : undefined}
-                                  ariaLabel={`${meta.label} Gain`}
-                                  formatDisplay={isNotch ? () => "Cut" : fmtDb}
-                                  formatEditInitial={(v) => v.toFixed(1).replace(".", ",")}
-                                  onChange={(v) =>
-                                    applySection((c) => {
-                                      c.eq.enabled = true;
-                                      c.eq.bands[idx].gain_db = v;
-                                    }, `${trackId}:b${idx + 1}g`)
-                                  }
-                                  {...gestureProps(`EQ ${meta.label} Gain (${displayName})`)}
                                 />
                               </div>
                             </div>

@@ -893,3 +893,122 @@ fn polish_aggressive_harmonics_and_independent_room_send() {
         .sqrt();
     assert!(diff_rms > 0.12, "Polimento at Amount=1.0 not aggressive enough: diff_rms={diff_rms:.4}");
 }
+
+#[test]
+fn polish_body_punch_and_deharsh_behavior() {
+    let sr = 48000_u32;
+
+    // 1) Body = 0.8 boosts 80 Hz significantly (> +3.5 dB) while leaving 5 kHz nearly flat (< 1.0 dB)
+    let mut s_body_lo = ChannelStripCore::new(sr);
+    let mut pb = STRIP_PARAM_DEFAULTS;
+    pb[strip_idx::ENABLED] = 1.0;
+    pb[strip_idx::STEM_TYPE] = 2.0; // guitar
+    pb[strip_idx::POLISH_ENABLED] = 1.0;
+    pb[strip_idx::POLISH_AMOUNT] = 0.0;
+    pb[strip_idx::POLISH_BODY] = 0.8;
+    pb[strip_idx::POLISH_AUTO_MAKEUP] = 0.0;
+    assert_eq!(s_body_lo.set_params(&pb), 0);
+    let g_lo = measure_sine_gain_db(&mut s_body_lo, sr, 80.0);
+
+    let mut s_body_hi = ChannelStripCore::new(sr);
+    assert_eq!(s_body_hi.set_params(&pb), 0);
+    let g_hi = measure_sine_gain_db(&mut s_body_hi, sr, 5000.0);
+    assert!(g_lo > 3.5, "Body=0.8 did not boost 80 Hz enough: {g_lo:.2} dB");
+    assert!(g_hi.abs() < 1.0, "Body=0.8 altered 5 kHz unexpectedly: {g_hi:.2} dB");
+
+    // 2) Punch +1.0 boosts attack peak while Punch -1.0 softens attack peak on a percussive burst
+    let n = 16384_usize;
+    let mut burst = vec![0.0_f32; n];
+    for i in 4096..n {
+        let dt = (i - 4096) as f64 / sr as f64;
+        let env = (-dt / 0.025).exp();
+        burst[i] = (0.35 * env * (2.0 * PI * 220.0 * dt).sin()) as f32;
+    }
+    let peak_of = |punch_val: f64| -> f32 {
+        let mut s = ChannelStripCore::new(sr);
+        let mut p = STRIP_PARAM_DEFAULTS;
+        p[strip_idx::ENABLED] = 1.0;
+        p[strip_idx::POLISH_ENABLED] = 1.0;
+        p[strip_idx::POLISH_PUNCH] = punch_val;
+        p[strip_idx::POLISH_AUTO_MAKEUP] = 0.0;
+        assert_eq!(s.set_params(&p), 0);
+        // Warm up bypass->on ramp before burst
+        let z = vec![0.0_f32; 2048];
+        let mut tzl = vec![0.0_f32; 2048];
+        let mut tzr = vec![0.0_f32; 2048];
+        s.process(&z, &z, &mut tzl, &mut tzr);
+        let mut ol = vec![0.0_f32; n];
+        let mut or_ = vec![0.0_f32; n];
+        s.process(&burst, &burst, &mut ol, &mut or_);
+        ol[4096..4600].iter().fold(0.0_f32, |m, &v| m.max(v.abs()))
+    };
+    let pk_zero = peak_of(0.0);
+    let pk_pos = peak_of(1.0);
+    let pk_neg = peak_of(-1.0);
+    assert!(
+        pk_pos > pk_zero * 1.15 && pk_neg < pk_zero * 0.85,
+        "Punch failed to shape attack: neg={pk_neg:.4} zero={pk_zero:.4} pos={pk_pos:.4}"
+    );
+
+    // 3) De-Harsh = 0.9 attenuates harsh 5800 Hz tone (< -4.0 dB) while leaving 400 Hz untouched
+    let mut s_dh_hi = ChannelStripCore::new(sr);
+    let mut pd = STRIP_PARAM_DEFAULTS;
+    pd[strip_idx::ENABLED] = 1.0;
+    pd[strip_idx::STEM_TYPE] = 2.0; // harsh_hz = 5800 Hz
+    pd[strip_idx::POLISH_ENABLED] = 1.0;
+    pd[strip_idx::POLISH_DEHARSH] = 0.9;
+    pd[strip_idx::POLISH_AUTO_MAKEUP] = 0.0;
+    assert_eq!(s_dh_hi.set_params(&pd), 0);
+    let dh_hi = measure_sine_gain_db(&mut s_dh_hi, sr, 5800.0);
+
+    let mut s_dh_lo = ChannelStripCore::new(sr);
+    assert_eq!(s_dh_lo.set_params(&pd), 0);
+    let dh_lo = measure_sine_gain_db(&mut s_dh_lo, sr, 400.0);
+    assert!(dh_hi < -4.0, "De-Harsh=0.9 failed to attenuate 5800 Hz: {dh_hi:.2} dB");
+    assert!(dh_lo.abs() < 0.5, "De-Harsh=0.9 altered 400 Hz unexpectedly: {dh_lo:.2} dB");
+}
+
+#[test]
+fn polish_exciter_tune_shifts_presence_band() {
+    let sr = 48000_u32;
+
+    // 1) POLISH_TUNE_HZ = 0.0 matches stem curve default (guitar = 3200 Hz)
+    let mut s_auto = ChannelStripCore::new(sr);
+    let mut pa = STRIP_PARAM_DEFAULTS;
+    pa[strip_idx::ENABLED] = 1.0;
+    pa[strip_idx::STEM_TYPE] = 2.0; // guitar
+    pa[strip_idx::POLISH_ENABLED] = 1.0;
+    pa[strip_idx::POLISH_AMOUNT] = 0.8;
+    pa[strip_idx::POLISH_AUTO_MAKEUP] = 0.0;
+    pa[strip_idx::POLISH_TUNE_HZ] = 0.0;
+    assert_eq!(s_auto.set_params(&pa), 0);
+    let g_auto = measure_sine_gain_db(&mut s_auto, sr, 2000.0);
+
+    let mut s_def = ChannelStripCore::new(sr);
+    let mut pd = pa;
+    pd[strip_idx::POLISH_TUNE_HZ] = 3200.0;
+    assert_eq!(s_def.set_params(&pd), 0);
+    let g_def = measure_sine_gain_db(&mut s_def, sr, 2000.0);
+    assert!(
+        (g_auto - g_def).abs() < 0.3,
+        "Auto tune (0 Hz) should sit near stem default 3200 Hz: auto={g_auto:.2} dB def={g_def:.2} dB"
+    );
+
+    // 2) POLISH_TUNE_HZ = 1500 Hz boosts a 2.0 kHz tone noticeably more than 7000 Hz
+    let mut s_lo = ChannelStripCore::new(sr);
+    let mut plo = pa;
+    plo[strip_idx::POLISH_TUNE_HZ] = 1500.0;
+    assert_eq!(s_lo.set_params(&plo), 0);
+    let g_2k_at_1500 = measure_sine_gain_db(&mut s_lo, sr, 2000.0);
+
+    let mut s_hi = ChannelStripCore::new(sr);
+    let mut phi = pa;
+    phi[strip_idx::POLISH_TUNE_HZ] = 7000.0;
+    assert_eq!(s_hi.set_params(&phi), 0);
+    let g_2k_at_7000 = measure_sine_gain_db(&mut s_hi, sr, 2000.0);
+
+    assert!(
+        g_2k_at_1500 > g_2k_at_7000 + 2.0,
+        "Exciter Tune=1500 Hz must boost 2 kHz more than Tune=7000 Hz: 1500={g_2k_at_1500:.2} dB, 7000={g_2k_at_7000:.2} dB"
+    );
+}

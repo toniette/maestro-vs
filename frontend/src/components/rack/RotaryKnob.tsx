@@ -33,7 +33,7 @@ export type KnobAccent =
   | "manley-brass"
   | "gbus-white";
 
-const KNOB_THEMES: Record<
+export const KNOB_THEMES: Record<
   KnobAccent,
   { arc: string; capLight: string; capMid: string; capDark: string; ring?: string; pointer?: string }
 > = {
@@ -97,12 +97,12 @@ export function normToAngleDeg(norm: number): number {
   return START_ANGLE_DEG + n * SWEEP_DEG;
 }
 
-function polarToCartesian(cx: number, cy: number, r: number, angleDeg: number): [number, number] {
+export function polarToCartesian(cx: number, cy: number, r: number, angleDeg: number): [number, number] {
   const rad = ((angleDeg - 90) * Math.PI) / 180;
   return [cx + r * Math.cos(rad), cy + r * Math.sin(rad)];
 }
 
-function describeArc(cx: number, cy: number, r: number, startDeg: number, endDeg: number): string {
+export function describeArc(cx: number, cy: number, r: number, startDeg: number, endDeg: number): string {
   const [sx, sy] = polarToCartesian(cx, cy, r, startDeg);
   const [ex, ey] = polarToCartesian(cx, cy, r, endDeg);
   const sweep = endDeg >= startDeg ? 1 : 0;

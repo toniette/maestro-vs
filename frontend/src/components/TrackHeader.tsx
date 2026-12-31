@@ -55,6 +55,12 @@ export const TrackHeader: React.FC<TrackHeaderProps> = ({
   const disableInlineEdit = false;
   const displayName = getShortTrackName(track.id, track.name);
   const volumeDb = linearToTrackDb(mix.volume);
+  const isGuide =
+    track.category === "guide" ||
+    track.id === "click" ||
+    track.id === "regencia" ||
+    track.id === "regencia_original";
+  const isMono = !isGuide && Boolean(mix.mono);
 
   return (
     <div className={`track-header-card ${isShow ? "show-mode" : ""}`}>
@@ -178,6 +184,28 @@ export const TrackHeader: React.FC<TrackHeaderProps> = ({
             onGestureEnd={() => onMixGestureEnd?.(`${track.id}:pan`, `Ajustar balanço (${displayName})`)}
             onChange={(val) => onChangeMix(track.id, { pan: val })}
           />
+
+          {!isGuide ? (
+            <button
+              type="button"
+              className={`track-mono-btn ${isMono ? "mono-on" : ""}`}
+              aria-pressed={isMono}
+              aria-label={`Canal de ${displayName}: ${isMono ? "Mono" : "Estéreo"}`}
+              title={
+                isMono
+                  ? "Faixa em Mono — clique para voltar para Estéreo"
+                  : "Faixa em Estéreo — clique para somar em Mono"
+              }
+              onClick={(e) => {
+                e.currentTarget.blur();
+                onChangeMix(track.id, { mono: !isMono });
+              }}
+            >
+              {isMono ? "MONO" : "ST"}
+            </button>
+          ) : (
+            <span className="track-mono-spacer" aria-hidden="true" />
+          )}
         </div>
       </div>
 

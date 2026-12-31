@@ -297,6 +297,10 @@ export interface EqBandSettings {
 export interface PolimentoParams {
   enabled: boolean;
   amount: number;
+  tune_hz?: number;
+  body?: number;
+  punch?: number;
+  de_harsh?: number;
   reverb_send_override?: number;
   auto_makeup?: boolean;
 }
@@ -470,6 +474,7 @@ export interface TrackMixState {
   pan: number; // -1..+1
   muted: boolean;
   solo: boolean;
+  mono?: boolean;
 }
 
 export type AppMode = "studio" | "show";
@@ -478,12 +483,14 @@ export interface PartialTrackMixOverride {
   volume?: number;
   pan?: number;
   muted?: boolean;
+  mono?: boolean;
 }
 
 export interface ShowTrackMixDefaults {
   volume: number;
   pan: number;
   muted: boolean;
+  mono?: boolean;
 }
 
 export interface ShowSongItem {

@@ -31,12 +31,14 @@ class PartialTrackMixOverride(BaseModel):
     volume: Optional[float] = Field(default=None, ge=0.0, le=1.35)
     pan: Optional[float] = Field(default=None, ge=-1.0, le=1.0)
     muted: Optional[bool] = None
+    mono: Optional[bool] = None
 
 
 class ShowTrackMixDefaults(BaseModel):
     volume: float = Field(default=0.85, ge=0.0, le=1.35)
     pan: float = Field(default=0.0, ge=-1.0, le=1.0)
     muted: bool = False
+    mono: bool = False
 
 
 class ShowSongItem(BaseModel):
@@ -87,12 +89,14 @@ class ShowPlan(BaseModel):
 def _strip_solo_fields(raw: Dict[str, Any]) -> Dict[str, Any]:
     """Ensure transient solo flags are never persisted in Show Plans."""
     data = dict(raw)
+    guide_ids = {"click", "regencia", "regencia_original"}
     def_mix = data.get("default_mix")
     if isinstance(def_mix, dict):
         cleaned_def: Dict[str, Any] = {}
         for k, v in def_mix.items():
             if k in ALL_KNOWN_TRACK_IDS and isinstance(v, dict):
-                cleaned_def[k] = {fk: fv for fk, fv in v.items() if fk in {"volume", "pan", "muted"}}
+                allowed = {"volume", "pan", "muted"} if k in guide_ids else {"volume", "pan", "muted", "mono"}
+                cleaned_def[k] = {fk: fv for fk, fv in v.items() if fk in allowed}
         data["default_mix"] = cleaned_def
 
     items = data.get("items")
@@ -103,7 +107,8 @@ def _strip_solo_fields(raw: Dict[str, Any]) -> Dict[str, Any]:
                 ov: Dict[str, Any] = {}
                 for k, v in item["mix_overrides"].items():
                     if k in ALL_KNOWN_TRACK_IDS and isinstance(v, dict):
-                        sparse = {fk: fv for fk, fv in v.items() if fk in {"volume", "pan", "muted"} and fv is not None}
+                        allowed = {"volume", "pan", "muted"} if k in guide_ids else {"volume", "pan", "muted", "mono"}
+                        sparse = {fk: fv for fk, fv in v.items() if fk in allowed and fv is not None}
                         if sparse:
                             ov[k] = sparse
                 new_item = dict(item)

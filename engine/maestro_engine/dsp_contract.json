@@ -1,5 +1,5 @@
 {
-  "abi_version": 6,
+  "abi_version": 8,
   "stem_types": [
     "drums",
     "bass",
@@ -58,7 +58,11 @@
     { "name": "EQ_SAT_MODE", "index": 45, "min": 0.0, "max": 1.0, "default": 1.0, "unit": "enum" },
     { "name": "POLISH_AUTO_MAKEUP", "index": 46, "min": 0.0, "max": 1.0, "default": 1.0, "unit": "bool" },
     { "name": "EQ_AUTO_MAKEUP", "index": 47, "min": 0.0, "max": 1.0, "default": 1.0, "unit": "bool" },
-    { "name": "COMP_AUTO_MAKEUP", "index": 48, "min": 0.0, "max": 1.0, "default": 1.0, "unit": "bool" }
+    { "name": "COMP_AUTO_MAKEUP", "index": 48, "min": 0.0, "max": 1.0, "default": 1.0, "unit": "bool" },
+    { "name": "POLISH_BODY", "index": 49, "min": 0.0, "max": 1.0, "default": 0.0, "unit": "ratio" },
+    { "name": "POLISH_PUNCH", "index": 50, "min": -1.0, "max": 1.0, "default": 0.0, "unit": "ratio" },
+    { "name": "POLISH_DEHARSH", "index": 51, "min": 0.0, "max": 1.0, "default": 0.0, "unit": "ratio" },
+    { "name": "POLISH_TUNE_HZ", "index": 52, "min": 0.0, "max": 8000.0, "default": 0.0, "unit": "Hz" }
   ],
   "master_params": [
     { "name": "ENABLED", "index": 0, "min": 0.0, "max": 1.0, "default": 0.0, "unit": "bool" },

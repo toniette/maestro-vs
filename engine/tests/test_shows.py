@@ -206,3 +206,39 @@ def test_duplicate_show_preserves_master_chain_and_stage_output_mode(tmp_path: P
     assert dup.master_chain.mb_enabled is True
     assert dup.master_chain.limiter_ceiling_dbtp == pytest.approx(-1.2)
     assert dup.master_chain.max_boost_db == pytest.approx(7.5)
+
+
+def test_show_plan_mono_persists_on_musical_tracks_and_strips_on_guides(tmp_path: Path):
+    raw = {
+        "name": "Show Mono",
+        "default_mix": {
+            "click": {"volume": 0.9, "pan": 0.0, "muted": False, "mono": True, "solo": True},
+            "drums": {"volume": 0.85, "pan": 0.0, "muted": False, "mono": True, "solo": True},
+        },
+        "items": [
+            {
+                "id": "s1",
+                "type": "song",
+                "project_id": "vs_1",
+                "cached_title": "Faixa 1",
+                "mix_overrides": {
+                    "click": {"mono": True},
+                    "guitar": {"mono": True, "solo": True},
+                },
+            }
+        ],
+    }
+    migrated = migrate_show_plan(raw)
+    assert "mono" not in migrated["default_mix"]["click"]
+    assert "solo" not in migrated["default_mix"]["click"]
+    assert migrated["default_mix"]["drums"]["mono"] is True
+    assert "solo" not in migrated["default_mix"]["drums"]
+    assert "click" not in migrated["items"][0]["mix_overrides"]
+    assert migrated["items"][0]["mix_overrides"]["guitar"] == {"mono": True}
+
+    plan = ShowPlan.model_validate(migrated)
+    show_plans.save_show_plan(plan, tmp_path)
+    loaded = show_plans.load_show_plan(plan.show_id, tmp_path)
+    assert loaded.default_mix["drums"].mono is True
+    assert loaded.default_mix["click"].mono is False
+    assert loaded.items[0].mix_overrides["guitar"].mono is True

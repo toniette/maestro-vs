@@ -55,30 +55,30 @@ export const KeyTransposeControl: React.FC<KeyTransposeControlProps> = ({
           <Music2 size={13} />
           Tom e Transposição
         </span>
+        {onDetectKey && (
+          <button
+            type="button"
+            id="btn-detect-key"
+            className="btn btn-secondary btn-sm"
+            style={{ padding: "2px 7px", fontSize: 10.5, height: 22 }}
+            disabled={disabled || isBusy || isDetectingKey}
+            onClick={(e) => {
+              e.currentTarget.blur();
+              onDetectKey();
+            }}
+            title="Detectar o tom inicial da música automaticamente"
+          >
+            <Sparkles size={11} />
+            {isDetectingKey ? "Detectando..." : "Detectar tom"}
+          </button>
+        )}
       </div>
 
       <div className="field-grid">
         <div className="field">
-          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 4 }}>
-            <label htmlFor="select-original-key">Tom original</label>
-            {onDetectKey && (
-              <button
-                type="button"
-                id="btn-detect-key"
-                className="btn btn-secondary btn-sm"
-                style={{ padding: "2px 6px", fontSize: 10.5, height: 22 }}
-                disabled={disabled || isBusy || isDetectingKey}
-                onClick={(e) => {
-                  e.currentTarget.blur();
-                  onDetectKey();
-                }}
-                title="Detectar o tom inicial da música automaticamente"
-              >
-                <Sparkles size={11} />
-                {isDetectingKey ? "Detectando..." : "Detectar tom"}
-              </button>
-            )}
-          </div>
+          <label htmlFor="select-original-key" style={{ whiteSpace: "nowrap" }}>
+            Tom original
+          </label>
           <select
             id="select-original-key"
             className="select input-mono"
@@ -96,12 +96,13 @@ export const KeyTransposeControl: React.FC<KeyTransposeControlProps> = ({
         </div>
 
         <div className="field">
-          <label>Transposição</label>
+          <label style={{ whiteSpace: "nowrap" }}>Transposição</label>
           <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
             <button
               type="button"
               id="btn-transpose-minus"
               className="btn btn-secondary btn-sm"
+              style={{ height: 34, width: 32, padding: 0, flexShrink: 0 }}
               disabled={disabled || isBusy || transposeSemitones <= -6}
               onClick={(e) => {
                 step(-1);
@@ -113,7 +114,7 @@ export const KeyTransposeControl: React.FC<KeyTransposeControlProps> = ({
             </button>
             <span
               className="input-mono"
-              style={{ minWidth: 52, textAlign: "center", fontWeight: 700, fontSize: 12 }}
+              style={{ flex: 1, minWidth: 44, textAlign: "center", fontWeight: 700, fontSize: 12 }}
             >
               {formatSemitoneShift(transposeSemitones)}
             </span>
@@ -121,6 +122,7 @@ export const KeyTransposeControl: React.FC<KeyTransposeControlProps> = ({
               type="button"
               id="btn-transpose-plus"
               className="btn btn-secondary btn-sm"
+              style={{ height: 34, width: 32, padding: 0, flexShrink: 0 }}
               disabled={disabled || isBusy || transposeSemitones >= 6}
               onClick={(e) => {
                 step(1);

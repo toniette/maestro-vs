@@ -261,11 +261,11 @@ export const App: React.FC = () => {
   const [trackHeaderWidth, setTrackHeaderWidth] = useState<number>(() => {
     try {
       const raw = Number(window.localStorage.getItem("maestro_vs_track_header_width"));
-      if (Number.isFinite(raw) && raw >= 180 && raw <= 420) return Math.round(raw);
+      if (Number.isFinite(raw) && raw >= 224 && raw <= 420) return Math.round(raw);
     } catch {
       // ignore
     }
-    return 248;
+    return 264;
   });
   const [inspectorWidth, setInspectorWidth] = useState<number>(() => {
     try {
@@ -1986,6 +1986,7 @@ export const App: React.FC = () => {
             volume: 1.0,
             pan: 0.0,
             muted: tr.muted ?? false,
+            mono: false,
           };
           const ov = matchedItem?.mix_overrides?.[tr.id];
           baseMix[tr.id] = {
@@ -1993,6 +1994,9 @@ export const App: React.FC = () => {
             pan: ov?.pan ?? def.pan,
             muted: ov?.muted ?? def.muted,
             solo: Boolean(snap.soloMap[tr.id]),
+            mono:
+              !["click", "regencia", "regencia_original"].includes(tr.id) &&
+              Boolean(ov?.mono ?? def.mono ?? false),
           };
         }
         mixStatesRef.current = baseMix;
@@ -2344,9 +2348,17 @@ export const App: React.FC = () => {
       engineRef.current?.setMixStates(next);
 
       if (!studioHistoryRef.current.hasActiveGesture()) {
-        if (patch.muted !== undefined || patch.solo !== undefined) {
+        if (patch.muted !== undefined || patch.solo !== undefined || patch.mono !== undefined) {
+          const histLabel =
+            patch.mono !== undefined
+              ? patch.mono
+                ? `Passar faixa para mono (${trName})`
+                : `Passar faixa para estéreo (${trName})`
+              : patch.muted !== undefined
+                ? `Alternar mute (${trName})`
+                : `Alternar solo (${trName})`;
           studioHistoryRef.current.pushMix(
-            patch.muted !== undefined ? `Alternar mute (${trName})` : `Alternar solo (${trName})`,
+            histLabel,
             { mixStates: beforeMix, masterVolume: beforeMaster },
             { mixStates: next, masterVolume: beforeMaster }
           );

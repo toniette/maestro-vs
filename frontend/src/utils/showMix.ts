@@ -25,6 +25,7 @@ export function resolveShowTrackMix(
       pan: ov?.pan ?? def?.pan ?? tr.default_pan,
       muted: ov?.muted ?? def?.muted ?? tr.muted ?? false,
       solo: false,
+      mono: !GUIDE_TRACK_IDS.has(tr.id) && Boolean(ov?.mono ?? def?.mono ?? false),
     };
   }
   return out;
@@ -59,6 +60,13 @@ export function computeTrackOverridePatch(
       delete next.muted;
     } else {
       next.muted = patch.muted;
+    }
+  }
+  if (patch.mono !== undefined) {
+    if (Boolean(patch.mono) === Boolean(baseDefault.mono)) {
+      delete next.mono;
+    } else {
+      next.mono = Boolean(patch.mono);
     }
   }
   return Object.keys(next).length > 0 ? next : undefined;

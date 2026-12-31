@@ -341,8 +341,8 @@ export const TopTransportBar: React.FC<TopTransportBarProps> = ({
                     : Math.round(activeProject.average_bpm).toFixed(0)}
               </span>
             </div>
-            <div className="lcd-divider" />
-            <div className="lcd-cell">
+            <div className="lcd-divider lcd-divider-timesig" />
+            <div className="lcd-cell lcd-cell-timesig">
               <span className="lcd-label">Fórmula</span>
               <span className="lcd-value sky">
                 {activeRegion

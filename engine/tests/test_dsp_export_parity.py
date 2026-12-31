@@ -83,7 +83,15 @@ def test_wasm_vs_native_ctypes_parity(tmp_path: Path):
     strip_cfg = TrackDspSettings(
         enabled=True,
         insert_order=["comp", "eq", "gate", "polish"],
-        polish=PolimentoParams(enabled=True, amount=0.65, reverb_send_override=0.22, auto_makeup=True),
+        polish=PolimentoParams(
+            enabled=True,
+            amount=0.65,
+            body=0.55,
+            punch=0.45,
+            de_harsh=0.5,
+            reverb_send_override=0.22,
+            auto_makeup=True,
+        ),
         eq=EqParams(
             enabled=True,
             hpf_hz=80.0,
@@ -185,7 +193,7 @@ const cfg = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
 const bytes = fs.readFileSync(cfg.wasmPath);
 const { instance } = await WebAssembly.instantiate(bytes, {});
 const ex = instance.exports;
-if (ex.maestro_dsp_abi_version() !== 6) throw new Error("ABI mismatch");
+if (ex.maestro_dsp_abi_version() !== 8) throw new Error("ABI mismatch");
 
 const inL = new Float32Array(fs.readFileSync(cfg.inL).buffer.slice(0));
 const inR = new Float32Array(fs.readFileSync(cfg.inR).buffer.slice(0));

@@ -168,8 +168,18 @@ export function computeStageRouterMatrix(mode: StageOutputMode): {
   };
 }
 
-export function computePanMatrix(pan: number): PanMatrixGains {
+export function computePanMatrix(pan: number, mono = false): PanMatrixGains {
   const p = Math.max(-1, Math.min(1, Number.isFinite(pan) ? pan : 0));
+  if (mono) {
+    const leftWeight = p > 0 ? 1 - p : 1;
+    const rightWeight = p < 0 ? 1 + p : 1;
+    return {
+      ll: 0.5 * leftWeight,
+      rl: 0.5 * leftWeight,
+      lr: 0.5 * rightWeight,
+      rr: 0.5 * rightWeight,
+    };
+  }
   if (p === 0) {
     return { ll: 1, rl: 0, lr: 0, rr: 1 };
   }
@@ -2475,7 +2485,8 @@ export class MultitrackAudioEngine {
       const st = this.mixStates[id] ?? { volume: 1.0, pan: 0, muted: false, solo: false };
       const audible = !st.muted && (!anySolo || st.solo);
       setParamSmooth(tr.gainNode.gain, audible ? st.volume : 0.0, ctx, 0.012);
-      const m = computePanMatrix(st.pan);
+      const isMono = !GUIDE_TRACK_IDS.has(id) && Boolean(st.mono);
+      const m = computePanMatrix(st.pan, isMono);
       setParamSmooth(tr.pan.gainLL.gain, m.ll, ctx, 0.012);
       setParamSmooth(tr.pan.gainRL.gain, m.rl, ctx, 0.012);
       setParamSmooth(tr.pan.gainLR.gain, m.lr, ctx, 0.012);

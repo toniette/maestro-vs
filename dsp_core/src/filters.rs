@@ -248,6 +248,13 @@ impl Biquad64 {
         self.set_normalized(1.0, -2.0 * cos_w, 1.0, 1.0 + alpha, -2.0 * cos_w, 1.0 - alpha);
     }
 
+    /// Constant 0 dB peak-gain Audio EQ Cookbook bandpass filter (0° phase at center frequency).
+    pub fn set_bandpass(&mut self, sr: f64, hz: f64, q: f64) {
+        let (sin_w, cos_w) = Self::clamped_omega(sr, hz);
+        let alpha = sin_w / (2.0 * q.max(0.1));
+        self.set_normalized(alpha, 0.0, -alpha, 1.0 + alpha, -2.0 * cos_w, 1.0 - alpha);
+    }
+
     pub fn set_low_shelf_q(&mut self, sr: f64, hz: f64, q: f64, gain_db: f64) {
         if gain_db.abs() < 1e-4 {
             self.set_identity();

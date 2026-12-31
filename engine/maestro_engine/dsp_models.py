@@ -100,6 +100,10 @@ class PolimentoParams(BaseModel):
 
     enabled: bool = False
     amount: float = Field(default=0.0, ge=0.0, le=1.0)
+    tune_hz: float = Field(default=0.0, ge=0.0, le=8000.0)
+    body: float = Field(default=0.0, ge=0.0, le=1.0)
+    punch: float = Field(default=0.0, ge=-1.0, le=1.0)
+    de_harsh: float = Field(default=0.0, ge=0.0, le=1.0)
     reverb_send_override: float = Field(default=0.0, ge=0.0, le=0.5)
     auto_makeup: bool = True
 
@@ -228,7 +232,16 @@ class TrackDspSettings(BaseModel):
         return bool(
             self.enabled
             and (
-                (self.polish.enabled and (self.polish.amount > 1e-4 or self.polish.reverb_send_override > 1e-4))
+                (
+                    self.polish.enabled
+                    and (
+                        self.polish.amount > 1e-4
+                        or self.polish.body > 1e-4
+                        or abs(self.polish.punch) > 1e-4
+                        or self.polish.de_harsh > 1e-4
+                        or self.polish.reverb_send_override > 1e-4
+                    )
+                )
                 or self.eq.enabled
                 or self.gate.enabled
                 or self.comp.enabled
@@ -271,6 +284,10 @@ class TrackDspSettings(BaseModel):
         arr[STRIP_IDX["COMP_PEAK_CLAMP"]] = 1.0 if self.comp.peak_clamp else 0.0
         arr[STRIP_IDX["POLISH_REVERB_SEND_OVERRIDE"]] = float(self.polish.reverb_send_override)
         arr[STRIP_IDX["POLISH_AUTO_MAKEUP"]] = 1.0 if self.polish.auto_makeup else 0.0
+        arr[STRIP_IDX["POLISH_BODY"]] = float(self.polish.body)
+        arr[STRIP_IDX["POLISH_PUNCH"]] = float(self.polish.punch)
+        arr[STRIP_IDX["POLISH_DEHARSH"]] = float(self.polish.de_harsh)
+        arr[STRIP_IDX["POLISH_TUNE_HZ"]] = float(self.polish.tune_hz)
         arr[STRIP_IDX["EQ_AUTO_MAKEUP"]] = 1.0 if self.eq.auto_makeup else 0.0
         arr[STRIP_IDX["COMP_AUTO_MAKEUP"]] = 1.0 if self.comp.auto_makeup else 0.0
         for slot_i, mod_id in enumerate(self.insert_order):

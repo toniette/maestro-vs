@@ -38,7 +38,7 @@ function clonePlan(plan: ShowPlan): ShowPlan {
 function clearShowOverrideKeys(
   items: ShowItem[],
   trackIds: string[],
-  keys: Array<"volume" | "pan" | "muted">
+  keys: Array<"volume" | "pan" | "muted" | "mono">
 ): ShowItem[] {
   if (!trackIds.length || !keys.length) return items;
   const idSet = new Set(trackIds);
@@ -763,6 +763,7 @@ export function useShowMode(
         volume: 1.0,
         pan: 0,
         muted: tr?.muted ?? false,
+        mono: false,
       };
       const resolvedBefore = resolveShowTrackMix(
         currentProject.tracks,
@@ -782,23 +783,39 @@ export function useShowMode(
       }
 
       // Solo is strictly ephemeral; never persist it into Show Plans
-      const persistable = patch.volume !== undefined || patch.pan !== undefined || patch.muted !== undefined;
+      const persistable =
+        patch.volume !== undefined ||
+        patch.pan !== undefined ||
+        patch.muted !== undefined ||
+        patch.mono !== undefined;
       if (curShow && persistable) {
         const isSlider = patch.volume !== undefined || patch.pan !== undefined;
-        const field = patch.muted !== undefined ? "mute" : patch.volume !== undefined ? "volume" : "pan";
+        const field =
+          patch.mono !== undefined
+            ? "mono"
+            : patch.muted !== undefined
+              ? "mute"
+              : patch.volume !== undefined
+                ? "volume"
+                : "pan";
         const label =
           opts?.label ??
-          (patch.muted !== undefined
-            ? "Alternar mute no show"
-            : patch.volume !== undefined
-              ? `Ajustar volume (${tr?.name ?? trackId})`
-              : `Ajustar balanço (${tr?.name ?? trackId})`);
+          (patch.mono !== undefined
+            ? patch.mono
+              ? `Passar faixa para mono (${tr?.name ?? trackId})`
+              : `Passar faixa para estéreo (${tr?.name ?? trackId})`
+            : patch.muted !== undefined
+              ? "Alternar mute no show"
+              : patch.volume !== undefined
+                ? `Ajustar volume (${tr?.name ?? trackId})`
+                : `Ajustar balanço (${tr?.name ?? trackId})`);
 
         if (mixScope === "show" || !curItem) {
-          const clearedKeys: Array<"volume" | "pan" | "muted"> = [];
+          const clearedKeys: Array<"volume" | "pan" | "muted" | "mono"> = [];
           if (patch.volume !== undefined) clearedKeys.push("volume");
           if (patch.pan !== undefined) clearedKeys.push("pan");
           if (patch.muted !== undefined) clearedKeys.push("muted");
+          if (patch.mono !== undefined) clearedKeys.push("mono");
           mutateActiveShow(
             (plan) => ({
               ...plan,
@@ -808,6 +825,7 @@ export function useShowMode(
                   volume: patch.volume ?? plan.default_mix[trackId]?.volume ?? baseDef.volume,
                   pan: patch.pan ?? plan.default_mix[trackId]?.pan ?? baseDef.pan,
                   muted: patch.muted ?? plan.default_mix[trackId]?.muted ?? baseDef.muted,
+                  mono: patch.mono ?? plan.default_mix[trackId]?.mono ?? baseDef.mono ?? false,
                 },
               },
               items: clearShowOverrideKeys(plan.items, [trackId], clearedKeys),
@@ -895,6 +913,7 @@ export function useShowMode(
                 volume: existing.volume,
                 pan: existing.pan,
                 muted: Boolean(mutesByTrackId[tid]),
+                mono: Boolean(existing.mono),
               };
             }
             return {
@@ -960,7 +979,12 @@ export function useShowMode(
             for (const tr of currentProject.tracks) {
               const st = nextMix[tr.id];
               if (st) {
-                def[tr.id] = { volume: st.volume, pan: st.pan, muted: st.muted };
+                def[tr.id] = {
+                  volume: st.volume,
+                  pan: st.pan,
+                  muted: st.muted,
+                  mono: Boolean(st.mono),
+                };
                 touchedIds.push(tr.id);
               }
             }
@@ -1031,7 +1055,14 @@ export function useShowMode(
           const nextDef = { ...plan.default_mix };
           for (const tr of currentProject.tracks) {
             const st = currentMix[tr.id];
-            if (st) nextDef[tr.id] = { volume: st.volume, pan: st.pan, muted: st.muted };
+            if (st) {
+              nextDef[tr.id] = {
+                volume: st.volume,
+                pan: st.pan,
+                muted: st.muted,
+                mono: Boolean(st.mono),
+              };
+            }
           }
           return {
             ...plan,

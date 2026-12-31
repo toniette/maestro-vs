@@ -15,7 +15,9 @@ import {
   computeTrackReverbSendLinear,
   createDefaultMasterChain,
   createDefaultTrackDsp,
+  getDefaultPolishTuneHz,
   isMasterSectionCustomized,
+  isTrackDspActive,
   isTrackSectionCustomized,
   masterChainToFloat64Array,
   normalizeMasterChain,
@@ -92,9 +94,9 @@ describe("dspParams v2 (4-band EQ, insert reordering, section reset, legacy migr
     expect(reversedMaster.master_order).toEqual(["tape", "multiband", "buscomp", "eq"]);
   });
 
-  it("serializes exact v6 wire arrays for Track (49) and Master (65) with fixed 18dB/oct slopes, EQ saturation, and per-stage auto makeup", () => {
-    expect(DSP_ABI_VERSION).toBe(6);
-    expect(STRIP_PARAM_COUNT).toBe(49);
+  it("serializes exact v8 wire arrays for Track (53) and Master (65) with fixed 18dB/oct slopes, EQ saturation, Polimento controls + Tune, and per-stage auto makeup", () => {
+    expect(DSP_ABI_VERSION).toBe(8);
+    expect(STRIP_PARAM_COUNT).toBe(53);
     expect(MASTER_PARAM_COUNT).toBe(65);
 
     const track = createDefaultTrackDsp();
@@ -110,9 +112,13 @@ describe("dspParams v2 (4-band EQ, insert reordering, section reset, legacy migr
     track.eq.bands[1].filter_type = "notch";
     track.eq.bands[3].filter_type = "high_shelf";
     track.polish.auto_makeup = false;
+    track.polish.tune_hz = 2400;
+    track.polish.body = 0.6;
+    track.polish.punch = -0.4;
+    track.polish.de_harsh = 0.5;
     track.comp.auto_makeup = false;
     const tArr = trackDspToFloat64Array(track, "guitar");
-    expect(tArr.length).toBe(49);
+    expect(tArr.length).toBe(53);
     expect(tArr[STRIP_IDX.EQ_LPF_HZ]).toBe(12000);
     expect(tArr[STRIP_IDX.EQ_HPF_SLOPE]).toBe(3); // fixed 18 dB/oct
     expect(tArr[STRIP_IDX.EQ_LPF_SLOPE]).toBe(3); // fixed 18 dB/oct
@@ -125,12 +131,27 @@ describe("dspParams v2 (4-band EQ, insert reordering, section reset, legacy migr
     expect(tArr[STRIP_IDX.EQ_B3_TYPE]).toBe(0);
     expect(tArr[STRIP_IDX.EQ_B4_TYPE]).toBe(2);
     expect(tArr[STRIP_IDX.POLISH_AUTO_MAKEUP]).toBe(0);
+    expect(tArr[STRIP_IDX.POLISH_BODY]).toBe(0.6);
+    expect(tArr[STRIP_IDX.POLISH_PUNCH]).toBe(-0.4);
+    expect(tArr[STRIP_IDX.POLISH_DEHARSH]).toBe(0.5);
+    expect(tArr[STRIP_IDX.POLISH_TUNE_HZ]).toBe(2400);
+    expect(getDefaultPolishTuneHz("vocals")).toBe(4000);
+    expect(trackDspToFloat64Array(createDefaultTrackDsp(), "vocals")[STRIP_IDX.POLISH_TUNE_HZ]).toBe(0);
     expect(tArr[STRIP_IDX.EQ_AUTO_MAKEUP]).toBe(1);
     expect(tArr[STRIP_IDX.COMP_AUTO_MAKEUP]).toBe(0);
     expect(tArr[STRIP_IDX.ORDER_SLOT_0]).toBe(3);
     expect(tArr[STRIP_IDX.ORDER_SLOT_1]).toBe(2);
     expect(tArr[STRIP_IDX.ORDER_SLOT_2]).toBe(1);
     expect(tArr[STRIP_IDX.ORDER_SLOT_3]).toBe(0);
+
+    // Body / Punch / De-Harsh activate DSP & mark Polimento customized independently
+    const bodyOnly = createDefaultTrackDsp();
+    bodyOnly.enabled = true;
+    bodyOnly.polish.enabled = true;
+    bodyOnly.polish.body = 0.5;
+    expect(isTrackDspActive(bodyOnly)).toBe(true);
+    expect(isTrackSectionCustomized(bodyOnly, "polish")).toBe(true);
+    expect(isTrackSectionCustomized(createDefaultTrackDsp(), "polish")).toBe(false);
 
     // Independent Room send works even when Amount = 0
     const roomOnly = createDefaultTrackDsp();

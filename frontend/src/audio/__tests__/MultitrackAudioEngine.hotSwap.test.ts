@@ -181,6 +181,11 @@ describe("MultitrackAudioEngine hotSwapTrack & authKey", () => {
     const hardRight = computePanMatrix(1);
     expect(hardRight.ll + hardRight.rl).toBeCloseTo(0.0, 6);
     expect(hardRight.lr + hardRight.rr).toBeCloseTo(1.0, 6);
+
+    // Mono folding preserves 0 dB unity across pan positions
+    expect(computePanMatrix(0, true)).toEqual({ ll: 0.5, rl: 0.5, lr: 0.5, rr: 0.5 });
+    expect(computePanMatrix(-1, true)).toEqual({ ll: 0.5, rl: 0.5, lr: 0, rr: 0 });
+    expect(computePanMatrix(1, true)).toEqual({ ll: 0, rl: 0, lr: 0.5, rr: 0.5 });
   });
 
   it("forces explicit 2-channel stereo upmix on track gainNodes and manages meter loop lifecycle", async () => {

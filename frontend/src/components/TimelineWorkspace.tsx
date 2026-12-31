@@ -545,7 +545,7 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
 
   const handleHeaderResizeMove = (e: React.PointerEvent<HTMLDivElement>) => {
     if (!headerResizing || e.pointerId !== headerResizing.pointerId || !onChangeTrackHeaderWidth) return;
-    const nextW = Math.max(180, Math.min(420, Math.round(headerResizing.startW + (e.clientX - headerResizing.startX))));
+    const nextW = Math.max(224, Math.min(420, Math.round(headerResizing.startW + (e.clientX - headerResizing.startX))));
     onChangeTrackHeaderWidth(nextW);
   };
 
@@ -1063,11 +1063,11 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
             Centro
           </button>
           {onChangeGlobalTrackTrimDb && (
-            <label
+            <div
               className="toolbar-trim-gain"
               title="Ganho global aplicado em cada faixa individual (não no Master)"
             >
-              <span>Ganho</span>
+              <label htmlFor="select-global-track-trim">Ganho</label>
               <select
                 id="select-global-track-trim"
                 className="select input-mono toolbar-trim-select"
@@ -1081,7 +1081,7 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
                   </option>
                 ))}
               </select>
-            </label>
+            </div>
           )}
           {!isShow && (
             <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
@@ -1170,7 +1170,7 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
           onPointerMove={handleHeaderResizeMove}
           onPointerUp={handleHeaderResizeUp}
           onPointerCancel={handleHeaderResizeUp}
-          onDoubleClick={() => onChangeTrackHeaderWidth?.(248)}
+          onDoubleClick={() => onChangeTrackHeaderWidth?.(264)}
         />
 
         <div className="timeline-scroll" ref={scrollRef} onScroll={handleTimelineScroll}>

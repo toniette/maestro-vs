@@ -64,9 +64,32 @@ describe("showMix", () => {
       }
     );
 
-    expect(resolved.click).toEqual({ volume: 0.9, pan: -1.0, muted: false, solo: false });
-    expect(resolved.drums).toEqual({ volume: 0.5, pan: 0.25, muted: false, solo: false });
-    expect(resolved.vocals).toEqual({ volume: 0.95, pan: 0.0, muted: true, solo: false });
+    expect(resolved.click).toEqual({ volume: 0.9, pan: -1.0, muted: false, solo: false, mono: false });
+    expect(resolved.drums).toEqual({ volume: 0.5, pan: 0.25, muted: false, solo: false, mono: false });
+    expect(resolved.vocals).toEqual({ volume: 0.95, pan: 0.0, muted: true, solo: false, mono: false });
+  });
+
+  it("handles mono 3-tier resolution, sparse override pruning, and keeps guides stereo/unfolded", () => {
+    const resolved = resolveShowTrackMix(
+      TRACKS,
+      {
+        click: { volume: 0.9, pan: 0, muted: false, mono: true },
+        drums: { volume: 0.85, pan: 0, muted: false, mono: true },
+        vocals: { volume: 0.8, pan: 0, muted: false, mono: false },
+      },
+      {
+        click: { mono: true },
+        vocals: { mono: true },
+      }
+    );
+    expect(resolved.click.mono).toBe(false);
+    expect(resolved.drums.mono).toBe(true);
+    expect(resolved.vocals.mono).toBe(true);
+
+    const base = { volume: 0.85, pan: 0, muted: false, mono: false };
+    const p1 = computeTrackOverridePatch(undefined, { mono: true }, base);
+    expect(p1).toEqual({ mono: true });
+    expect(computeTrackOverridePatch(p1, { mono: false }, base)).toBeUndefined();
   });
 
   it("computes sparse override patches, prunes values matching base default, and ignores solo", () => {

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { parseNumericUnitInput, parsePercentInput } from "../../EditableSlider";
+import { resolveCoaxialRing } from "../CoaxialKnob";
 import { normToAngleDeg, normToValue, valueToNorm } from "../RotaryKnob";
 
 describe("RotaryKnob & shared PT-BR unit parser helpers", () => {
@@ -32,5 +33,12 @@ describe("RotaryKnob & shared PT-BR unit parser helpers", () => {
     expect(parsePercentInput("130", 0, 2)).toBeCloseTo(1.3, 4);
     expect(parsePercentInput("-35", -1, 1)).toBeCloseTo(-0.35, 4);
     expect(parsePercentInput("65%", 0, 1)).toBeCloseTo(0.65, 4);
+  });
+
+  it("classifies inner cap vs outer collar hits in CoaxialKnob", () => {
+    expect(resolveCoaxialRing(0, 0, 40)).toBe("inner");
+    expect(resolveCoaxialRing(22, 0, 40)).toBe("inner");
+    expect(resolveCoaxialRing(23, 0, 40)).toBe("outer");
+    expect(resolveCoaxialRing(0, -34, 40)).toBe("outer");
   });
 });

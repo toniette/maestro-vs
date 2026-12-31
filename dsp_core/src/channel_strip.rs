@@ -60,6 +60,20 @@ struct StripFrameCtx {
     curve_exc_wet: f64,
     pol_dc_r: f64,
     pol_amt: f64,
+    pol_body: f64,
+    pol_body_drive: f64,
+    pol_body_inv_norm: f64,
+    pol_punch: f64,
+    pol_deharsh: f64,
+    pol_tr_fast_att: f64,
+    pol_tr_fast_rel: f64,
+    pol_tr_slow_att: f64,
+    pol_tr_slow_rel: f64,
+    pol_tr_smooth: f64,
+    pol_dh_att: f64,
+    pol_dh_rel: f64,
+    pol_dh_ref_att: f64,
+    pol_dh_ref_rel: f64,
     pol_auto_makeup: bool,
     eq_auto_makeup: bool,
     comp_auto_makeup: bool,
@@ -92,16 +106,25 @@ struct StripChainState {
     pol_hpf_r: Biquad64,
     pol_low_l: Biquad64,
     pol_low_r: Biquad64,
+    pol_body_lpf_l: Biquad64,
+    pol_body_lpf_r: Biquad64,
     pol_shelf_l: Biquad64,
     pol_shelf_r: Biquad64,
     pol_exc_hpf_l: Biquad64,
     pol_exc_hpf_r: Biquad64,
+    pol_dh_bpf_l: Biquad64,
+    pol_dh_bpf_r: Biquad64,
     pol_exc_prev_l: f64,
     pol_exc_prev_r: f64,
     pol_dc_x_l: f64,
     pol_dc_x_r: f64,
     pol_dc_y_l: f64,
     pol_dc_y_r: f64,
+    pol_tr_fast: f64,
+    pol_tr_slow: f64,
+    pol_tr_gain: f64,
+    pol_dh_env: f64,
+    pol_dh_ref: f64,
     pol_auto_makeup: AutoMakeupStage,
 
     // Pre-EQ Tube/Transistor saturation state
@@ -143,16 +166,25 @@ impl StripChainState {
             pol_hpf_r: Biquad64::identity(),
             pol_low_l: Biquad64::identity(),
             pol_low_r: Biquad64::identity(),
+            pol_body_lpf_l: Biquad64::identity(),
+            pol_body_lpf_r: Biquad64::identity(),
             pol_shelf_l: Biquad64::identity(),
             pol_shelf_r: Biquad64::identity(),
             pol_exc_hpf_l: Biquad64::identity(),
             pol_exc_hpf_r: Biquad64::identity(),
+            pol_dh_bpf_l: Biquad64::identity(),
+            pol_dh_bpf_r: Biquad64::identity(),
             pol_exc_prev_l: 0.0,
             pol_exc_prev_r: 0.0,
             pol_dc_x_l: 0.0,
             pol_dc_x_r: 0.0,
             pol_dc_y_l: 0.0,
             pol_dc_y_r: 0.0,
+            pol_tr_fast: 0.0,
+            pol_tr_slow: 0.0,
+            pol_tr_gain: 1.0,
+            pol_dh_env: 0.0,
+            pol_dh_ref: 0.0,
             pol_auto_makeup: AutoMakeupStage::new(),
             eq_sat_prev_l: 0.0,
             eq_sat_prev_r: 0.0,
@@ -184,16 +216,25 @@ impl StripChainState {
         self.pol_hpf_r.reset();
         self.pol_low_l.reset();
         self.pol_low_r.reset();
+        self.pol_body_lpf_l.reset();
+        self.pol_body_lpf_r.reset();
         self.pol_shelf_l.reset();
         self.pol_shelf_r.reset();
         self.pol_exc_hpf_l.reset();
         self.pol_exc_hpf_r.reset();
+        self.pol_dh_bpf_l.reset();
+        self.pol_dh_bpf_r.reset();
         self.pol_exc_prev_l = 0.0;
         self.pol_exc_prev_r = 0.0;
         self.pol_dc_x_l = 0.0;
         self.pol_dc_x_r = 0.0;
         self.pol_dc_y_l = 0.0;
         self.pol_dc_y_r = 0.0;
+        self.pol_tr_fast = 0.0;
+        self.pol_tr_slow = 0.0;
+        self.pol_tr_gain = 1.0;
+        self.pol_dh_env = 0.0;
+        self.pol_dh_ref = 0.0;
         self.pol_auto_makeup.reset();
         self.eq_sat_prev_l = 0.0;
         self.eq_sat_prev_r = 0.0;
@@ -226,31 +267,76 @@ impl StripChainState {
     fn sync_coeffs(&mut self, sr: f64, params: &[f64; STRIP_PARAM_COUNT], stem_index: usize) {
         let curve = STEM_POLISH_CURVES[stem_index];
         let amount = params[strip_idx::POLISH_AMOUNT].clamp(0.0, 1.0);
-        if amount > 1e-4 {
-            let hpf_hz = 20.0 + (curve.hpf_hz - 20.0) * amount.sqrt();
+        let body = params[strip_idx::POLISH_BODY].clamp(0.0, 1.0);
+        let deharsh = params[strip_idx::POLISH_DEHARSH].clamp(0.0, 1.0);
+        let raw_tune = params[strip_idx::POLISH_TUNE_HZ];
+
+        let amt_eff = amount.max(body * 0.6);
+        if amt_eff > 1e-4 {
+            let hpf_hz = 20.0 + (curve.hpf_hz - 20.0) * amt_eff.sqrt();
             self.pol_hpf_l.set_hpf(sr, hpf_hz, SQRT_2_INV);
             self.pol_hpf_r.set_hpf(sr, hpf_hz, SQRT_2_INV);
-            let low_db_max = match stem_index {
-                0 | 1 | 6 => 2.5, // drums, bass, music
-                _ => 1.5,
-            };
-            self.pol_low_l.set_low_shelf(sr, 110.0, low_db_max * amount);
-            self.pol_low_r.set_low_shelf(sr, 110.0, low_db_max * amount);
-            let pres_db = curve.presence_db_max * amount;
-            self.pol_shelf_l.set_high_shelf(sr, curve.presence_hz, pres_db);
-            self.pol_shelf_r.set_high_shelf(sr, curve.presence_hz, pres_db);
-            let exc_hpf_hz = if stem_index == 1 { 800.0 } else { 1200.0 };
-            self.pol_exc_hpf_l.set_hpf(sr, exc_hpf_hz, SQRT_2_INV);
-            self.pol_exc_hpf_r.set_hpf(sr, exc_hpf_hz, SQRT_2_INV);
         } else {
             self.pol_hpf_l.set_identity();
             self.pol_hpf_r.set_identity();
+        }
+
+        // Body (decoupled Big Bottom low contour + warm sub-harmonic LPF)
+        if body > 1e-4 {
+            let body_hz = match stem_index {
+                0 | 1 => 95.0,  // drums, bass
+                6 => 105.0,     // music
+                _ => 125.0,     // guitar, piano, vocals, other
+            };
+            self.pol_low_l.set_low_shelf(sr, body_hz, 6.0 * body);
+            self.pol_low_r.set_low_shelf(sr, body_hz, 6.0 * body);
+            self.pol_body_lpf_l.set_lpf_1st(sr, 160.0);
+            self.pol_body_lpf_r.set_lpf_1st(sr, 160.0);
+        } else {
             self.pol_low_l.set_identity();
             self.pol_low_r.set_identity();
+            self.pol_body_lpf_l.set_identity();
+            self.pol_body_lpf_r.set_identity();
+        }
+
+        if amount > 1e-4 {
+            let tune_hz = if raw_tune >= 800.0 {
+                raw_tune.clamp(1000.0, 8000.0)
+            } else {
+                curve.presence_hz
+            };
+            let pres_db = curve.presence_db_max * amount;
+            self.pol_shelf_l.set_high_shelf(sr, tune_hz, pres_db);
+            self.pol_shelf_r.set_high_shelf(sr, tune_hz, pres_db);
+            let use_custom_tune = raw_tune >= 800.0 && (raw_tune - curve.presence_hz).abs() > 1.0;
+            let exc_hpf_hz = if use_custom_tune {
+                (tune_hz * 0.42).clamp(450.0, 4200.0)
+            } else if stem_index == 1 {
+                800.0
+            } else {
+                1200.0
+            };
+            self.pol_exc_hpf_l.set_hpf(sr, exc_hpf_hz, SQRT_2_INV);
+            self.pol_exc_hpf_r.set_hpf(sr, exc_hpf_hz, SQRT_2_INV);
+        } else {
             self.pol_shelf_l.set_identity();
             self.pol_shelf_r.set_identity();
             self.pol_exc_hpf_l.set_identity();
             self.pol_exc_hpf_r.set_identity();
+        }
+
+        // De-Harsh (constant 0 dB-peak BPF centered on harshness band per stem)
+        if deharsh > 1e-4 {
+            let harsh_hz = match stem_index {
+                0 => 6500.0, // drums/cymbals
+                1 => 3200.0, // bass clank
+                _ => 5800.0, // guitar, piano, vocals, other, music
+            };
+            self.pol_dh_bpf_l.set_bandpass(sr, harsh_hz, 0.9);
+            self.pol_dh_bpf_r.set_bandpass(sr, harsh_hz, 0.9);
+        } else {
+            self.pol_dh_bpf_l.set_identity();
+            self.pol_dh_bpf_r.set_identity();
         }
 
         let eq_hpf = params[strip_idx::EQ_HPF_HZ];
@@ -288,10 +374,18 @@ impl StripChainState {
         self.pol_hpf_r.flush_denormals();
         self.pol_low_l.flush_denormals();
         self.pol_low_r.flush_denormals();
+        self.pol_body_lpf_l.flush_denormals();
+        self.pol_body_lpf_r.flush_denormals();
         self.pol_shelf_l.flush_denormals();
         self.pol_shelf_r.flush_denormals();
         self.pol_exc_hpf_l.flush_denormals();
         self.pol_exc_hpf_r.flush_denormals();
+        self.pol_dh_bpf_l.flush_denormals();
+        self.pol_dh_bpf_r.flush_denormals();
+        self.pol_tr_fast = ftz(self.pol_tr_fast);
+        self.pol_tr_slow = ftz(self.pol_tr_slow);
+        self.pol_dh_env = ftz(self.pol_dh_env);
+        self.pol_dh_ref = ftz(self.pol_dh_ref);
         self.pol_dc_x_l = ftz(self.pol_dc_x_l);
         self.pol_dc_x_r = ftz(self.pol_dc_x_r);
         self.pol_dc_y_l = ftz(self.pol_dc_y_l);
@@ -314,43 +408,99 @@ impl StripChainState {
 
     #[inline(always)]
     fn stage_polish(&mut self, l: f64, r: f64, pol_mix: f64, ctx: &StripFrameCtx) -> (f64, f64) {
-        if pol_mix <= 1e-6 || ctx.pol_amt <= 1e-4 {
+        let active = ctx.pol_amt > 1e-4
+            || ctx.pol_body > 1e-4
+            || ctx.pol_punch.abs() > 1e-4
+            || ctx.pol_deharsh > 1e-4;
+        if pol_mix <= 1e-6 || !active {
             return (l, r);
         }
+        // 1) Rumble HPF cleanup
         let mut pl = self.pol_hpf_l.process(l);
         let mut pr = self.pol_hpf_r.process(r);
-        pl = self.pol_low_l.process(pl);
-        pr = self.pol_low_r.process(pr);
-        pl = self.pol_shelf_l.process(pl);
-        pr = self.pol_shelf_r.process(pr);
-        if ctx.curve_exc_wet > 1e-6 {
-            let hi_l = self.pol_exc_hpf_l.process(pl);
-            let hi_r = self.pol_exc_hpf_r.process(pr);
-            let raw_el = soft_asymm_exciter_2x(
-                hi_l,
-                ctx.curve_exc_drive,
-                ctx.curve_exc_bias,
-                ctx.curve_exc_tanh_bias,
-                ctx.curve_exc_inv_norm,
-                &mut self.pol_exc_prev_l,
-            );
-            let raw_er = soft_asymm_exciter_2x(
-                hi_r,
-                ctx.curve_exc_drive,
-                ctx.curve_exc_bias,
-                ctx.curve_exc_tanh_bias,
-                ctx.curve_exc_inv_norm,
-                &mut self.pol_exc_prev_r,
-            );
-            let exc_l = raw_el - self.pol_dc_x_l + ctx.pol_dc_r * self.pol_dc_y_l;
-            self.pol_dc_x_l = raw_el;
-            self.pol_dc_y_l = exc_l;
-            let exc_r = raw_er - self.pol_dc_x_r + ctx.pol_dc_r * self.pol_dc_y_r;
-            self.pol_dc_x_r = raw_er;
-            self.pol_dc_y_r = exc_r;
-            pl += exc_l * ctx.curve_exc_wet;
-            pr += exc_r * ctx.curve_exc_wet;
+
+        // 2) Body (decoupled Big Bottom low shelf + warm parallel sub-harmonic saturation)
+        if ctx.pol_body > 1e-4 {
+            pl = self.pol_low_l.process(pl);
+            pr = self.pol_low_r.process(pr);
+            let lo_l = self.pol_body_lpf_l.process(pl);
+            let lo_r = self.pol_body_lpf_r.process(pr);
+            let body_wet = 0.28 * ctx.pol_body;
+            pl += fast_tanh(lo_l * ctx.pol_body_drive) * ctx.pol_body_inv_norm * body_wet;
+            pr += fast_tanh(lo_r * ctx.pol_body_drive) * ctx.pol_body_inv_norm * body_wet;
         }
+
+        // 3) Amount (Presence high shelf + high-band asymmetric 2x harmonic exciter)
+        if ctx.pol_amt > 1e-4 {
+            pl = self.pol_shelf_l.process(pl);
+            pr = self.pol_shelf_r.process(pr);
+            if ctx.curve_exc_wet > 1e-6 {
+                let hi_l = self.pol_exc_hpf_l.process(pl);
+                let hi_r = self.pol_exc_hpf_r.process(pr);
+                let raw_el = soft_asymm_exciter_2x(
+                    hi_l,
+                    ctx.curve_exc_drive,
+                    ctx.curve_exc_bias,
+                    ctx.curve_exc_tanh_bias,
+                    ctx.curve_exc_inv_norm,
+                    &mut self.pol_exc_prev_l,
+                );
+                let raw_er = soft_asymm_exciter_2x(
+                    hi_r,
+                    ctx.curve_exc_drive,
+                    ctx.curve_exc_bias,
+                    ctx.curve_exc_tanh_bias,
+                    ctx.curve_exc_inv_norm,
+                    &mut self.pol_exc_prev_r,
+                );
+                let exc_l = raw_el - self.pol_dc_x_l + ctx.pol_dc_r * self.pol_dc_y_l;
+                self.pol_dc_x_l = raw_el;
+                self.pol_dc_y_l = exc_l;
+                let exc_r = raw_er - self.pol_dc_x_r + ctx.pol_dc_r * self.pol_dc_y_r;
+                self.pol_dc_x_r = raw_er;
+                self.pol_dc_y_r = exc_r;
+                pl += exc_l * ctx.curve_exc_wet;
+                pr += exc_r * ctx.curve_exc_wet;
+            }
+        }
+
+        // 4) De-Harsh (dynamic zero-phase parallel attenuation of harsh upper-mid energy)
+        if ctx.pol_deharsh > 1e-4 {
+            let h_l = self.pol_dh_bpf_l.process(pl);
+            let h_r = self.pol_dh_bpf_r.process(pr);
+            let h_pk = h_l.abs().max(h_r.abs());
+            let f_pk = pl.abs().max(pr.abs());
+            let dh_c = if h_pk > self.pol_dh_env { ctx.pol_dh_att } else { ctx.pol_dh_rel };
+            let rf_c = if f_pk > self.pol_dh_ref { ctx.pol_dh_ref_att } else { ctx.pol_dh_ref_rel };
+            self.pol_dh_env = dh_c * self.pol_dh_env + (1.0 - dh_c) * h_pk;
+            self.pol_dh_ref = rf_c * self.pol_dh_ref + (1.0 - rf_c) * f_pk;
+            let ratio = self.pol_dh_env / (self.pol_dh_ref + 0.008);
+            let thresh = 0.35 - 0.25 * ctx.pol_deharsh;
+            let duck = ((ratio - thresh).max(0.0) * ctx.pol_deharsh * 2.2)
+                .clamp(0.0, 0.85 * ctx.pol_deharsh);
+            pl -= h_l * duck;
+            pr -= h_r * duck;
+        }
+
+        // 5) Punch (stereo-linked bipolar attack transient shaper)
+        if ctx.pol_punch.abs() > 1e-4 {
+            let peak = pl.abs().max(pr.abs());
+            let fc = if peak > self.pol_tr_fast { ctx.pol_tr_fast_att } else { ctx.pol_tr_fast_rel };
+            let sc = if peak > self.pol_tr_slow { ctx.pol_tr_slow_att } else { ctx.pol_tr_slow_rel };
+            self.pol_tr_fast = fc * self.pol_tr_fast + (1.0 - fc) * peak;
+            self.pol_tr_slow = sc * self.pol_tr_slow + (1.0 - sc) * peak;
+            let rel = ((self.pol_tr_fast - self.pol_tr_slow).max(0.0) / (self.pol_tr_slow + 0.015))
+                .min(1.5);
+            let target = if ctx.pol_punch > 0.0 {
+                (1.0 + ctx.pol_punch * 1.45 * rel).min(3.162)
+            } else {
+                (1.0 / (1.0 + (-ctx.pol_punch) * 1.8 * rel)).max(0.25)
+            };
+            self.pol_tr_gain = ctx.pol_tr_smooth * self.pol_tr_gain + (1.0 - ctx.pol_tr_smooth) * target;
+            pl *= self.pol_tr_gain;
+            pr *= self.pol_tr_gain;
+        }
+
         let (al, ar) = self.pol_auto_makeup.process(
             l, r, pl, pr, ctx.pol_auto_makeup, ctx.am_coeffs,
         );
@@ -645,8 +795,13 @@ impl ChannelStripCore {
         }
 
         let amount = self.params[strip_idx::POLISH_AMOUNT].clamp(0.0, 1.0);
+        let body = self.params[strip_idx::POLISH_BODY].clamp(0.0, 1.0);
+        let punch = self.params[strip_idx::POLISH_PUNCH].clamp(-1.0, 1.0);
+        let deharsh = self.params[strip_idx::POLISH_DEHARSH].clamp(0.0, 1.0);
+        let pol_audio_active =
+            amount > 1e-4 || body > 1e-4 || punch.abs() > 1e-4 || deharsh > 1e-4;
         let enabled = self.params[strip_idx::ENABLED] > 0.5;
-        let pol_on = enabled && self.params[strip_idx::POLISH_ENABLED] > 0.5 && amount > 1e-4;
+        let pol_on = enabled && self.params[strip_idx::POLISH_ENABLED] > 0.5 && pol_audio_active;
         let eq_on = enabled && self.params[strip_idx::EQ_ENABLED] > 0.5;
         let gate_on = enabled && self.params[strip_idx::GATE_ENABLED] > 0.5;
         let comp_on = enabled && self.params[strip_idx::COMP_ENABLED] > 0.5;
@@ -772,6 +927,11 @@ impl ChannelStripCore {
 
         let curve = STEM_POLISH_CURVES[self.stem_index()];
         let pol_amt = self.params[strip_idx::POLISH_AMOUNT].clamp(0.0, 1.0);
+        let pol_body = self.params[strip_idx::POLISH_BODY].clamp(0.0, 1.0);
+        let pol_punch = self.params[strip_idx::POLISH_PUNCH].clamp(-1.0, 1.0);
+        let pol_deharsh = self.params[strip_idx::POLISH_DEHARSH].clamp(0.0, 1.0);
+        let pol_body_drive = 1.0 + 2.5 * pol_body;
+        let pol_body_inv_norm = 1.0 / fast_tanh(pol_body_drive).max(1e-6);
         let exc_drive = 1.0 + (curve.exciter_drive_max.clamp(1.0, 6.0) - 1.0) * pol_amt;
         let exc_bias = 0.16 * pol_amt;
         let exc_tanh_bias = fast_tanh(exc_bias);
@@ -789,6 +949,20 @@ impl ChannelStripCore {
             curve_exc_wet: curve.exciter_wet_max * pol_amt,
             pol_dc_r,
             pol_amt,
+            pol_body,
+            pol_body_drive,
+            pol_body_inv_norm,
+            pol_punch,
+            pol_deharsh,
+            pol_tr_fast_att: (-1.0 / (self.sr * 0.0015).max(1.0)).exp(),
+            pol_tr_fast_rel: (-1.0 / (self.sr * 0.035).max(1.0)).exp(),
+            pol_tr_slow_att: (-1.0 / (self.sr * 0.025).max(1.0)).exp(),
+            pol_tr_slow_rel: (-1.0 / (self.sr * 0.120).max(1.0)).exp(),
+            pol_tr_smooth: (-1.0 / (self.sr * 0.002).max(1.0)).exp(),
+            pol_dh_att: (-1.0 / (self.sr * 0.002).max(1.0)).exp(),
+            pol_dh_rel: (-1.0 / (self.sr * 0.055).max(1.0)).exp(),
+            pol_dh_ref_att: (-1.0 / (self.sr * 0.008).max(1.0)).exp(),
+            pol_dh_ref_rel: (-1.0 / (self.sr * 0.080).max(1.0)).exp(),
             pol_auto_makeup: self.params[strip_idx::POLISH_AUTO_MAKEUP] > 0.5,
             eq_auto_makeup: self.params[strip_idx::EQ_AUTO_MAKEUP] > 0.5,
             comp_auto_makeup: self.params[strip_idx::COMP_AUTO_MAKEUP] > 0.5,

@@ -11,7 +11,6 @@ import type {
 import {
   DEFAULT_MASTER_ORDER,
   EQ_BAND_META,
-  applySimpleMasterEqBandGain,
   applySimpleMasterMacro,
   deriveSimpleMasterValues,
   isMasterSectionCustomized,
@@ -37,6 +36,7 @@ import {
 } from "../utils/rackPresets";
 import { parsePercentInput } from "./EditableSlider";
 import { AnalogRackModal, type RackViewMode } from "./rack/AnalogRackModal";
+import { CoaxialKnob } from "./rack/CoaxialKnob";
 import { FilterCurveIcon } from "./rack/FilterCurveIcon";
 import { InsertRackChain } from "./rack/InsertRackChain";
 import { AnalogLedMeter, MasterBandGrMeter, MasterTruePeakMeter } from "./rack/RackMeters";
@@ -688,7 +688,8 @@ export const ShowMasterModal: React.FC<ShowMasterModalProps> = ({
                   <div className="rack-eq-ssl-simple">
                     {SSL_EQ_DISPLAY_INDICES.map((bi, dispIdx) => {
                       const meta = EQ_BAND_META[bi];
-                      const bType: EqBandFilterType = cfg.eq.bands[bi].filter_type ?? "bell";
+                      const band = cfg.eq.bands[bi];
+                      const bType: EqBandFilterType = band.filter_type ?? "bell";
                       const isNotch = bType === "notch";
                       return (
                         <div
@@ -700,40 +701,70 @@ export const ShowMasterModal: React.FC<ShowMasterModalProps> = ({
                             <span className="rack-eq-band-label">{meta.label}</span>
                             <FilterCurveIcon kind={bType} color={meta.color} />
                           </div>
-                          <RotaryKnob
-                            label="Gain"
-                            value={simpleVals.bandGains[bi]}
-                            min={-18}
-                            max={18}
-                            step={0.5}
-                            defaultValue={0}
-                            bipolar
+                          <CoaxialKnob
                             knobStyle="manley"
                             plateTone="light"
-                            accent={MANLEY_BAND_ACCENTS[meta.key]}
                             size="xl"
-                            disabled={locked || isNotch}
-                            ariaLabel={`Master ${meta.label} Gain`}
-                            formatDisplay={isNotch ? () => "Cut" : fmtDb}
-                            formatEditInitial={(v) => v.toFixed(1).replace(".", ",")}
-                            onChange={(v) =>
-                              applyChain(
-                                applySimpleMasterEqBandGain(cfg, bi, v),
-                                `Master ${meta.label}`,
-                                `show:eq_b${bi + 1}`,
-                                true
-                              )
-                            }
-                            {...gestureProps(`show:eq_b${bi + 1}`, `Master ${meta.label}`)}
+                            disabled={locked}
+                            outer={{
+                              label: "Freq",
+                              value: band.hz,
+                              min: meta.minHz,
+                              max: meta.maxHz,
+                              step: 1,
+                              defaultValue: meta.hz,
+                              scale: "log",
+                              accent: "manley-brass",
+                              ariaLabel: `Master ${meta.label} Freq`,
+                              formatDisplay: fmtHz,
+                              formatEditInitial: (v) => String(Math.round(v)),
+                              onChange: (v) =>
+                                applySection(
+                                  (c) => {
+                                    c.eq.enabled = true;
+                                    c.eq.bands[bi].hz = v;
+                                  },
+                                  `Master Freq ${meta.label}`,
+                                  `show:eq_b${bi + 1}f`,
+                                  true
+                                ),
+                              ...gestureProps(`show:eq_b${bi + 1}f`, `Master Freq ${meta.label}`),
+                            }}
+                            inner={{
+                              label: "Gain",
+                              value: simpleVals.bandGains[bi],
+                              min: -18,
+                              max: 18,
+                              step: 0.5,
+                              defaultValue: 0,
+                              bipolar: true,
+                              accent: MANLEY_BAND_ACCENTS[meta.key],
+                              inactive: isNotch,
+                              disabled: locked || isNotch,
+                              title: isNotch ? "Notch possui corte profundo fixo" : undefined,
+                              ariaLabel: `Master ${meta.label} Gain`,
+                              formatDisplay: isNotch ? () => "Cut" : fmtDb,
+                              formatEditInitial: (v) => v.toFixed(1).replace(".", ","),
+                              onChange: (v) =>
+                                applySection(
+                                  (c) => {
+                                    c.eq.enabled = true;
+                                    c.eq.bands[bi].gain_db = v;
+                                  },
+                                  `Master ${meta.label}`,
+                                  `show:eq_b${bi + 1}`,
+                                  true
+                                ),
+                              ...gestureProps(`show:eq_b${bi + 1}`, `Master ${meta.label}`),
+                            }}
                           />
-                          <div className="rack-eq-band-foot">
-                            <span className="rack-eq-band-sub">{fmtHz(cfg.eq.bands[bi].hz)}</span>
-                            {bType !== "bell" && (
+                          {bType !== "bell" && (
+                            <div className="rack-eq-band-foot">
                               <span className="rack-eq-type-badge" style={{ color: meta.color }}>
                                 {BAND_TYPE_BADGE[bType]}
                               </span>
-                            )}
-                          </div>
+                            </div>
+                          )}
                         </div>
                       );
                     })}
@@ -763,72 +794,66 @@ export const ShowMasterModal: React.FC<ShowMasterModalProps> = ({
                       </div>
 
                       <div className="rack-eq-ssl-cluster">
-                        <div className="ssl-pos-freq">
-                          <RotaryKnob
-                            label="HPF"
-                            value={cfg.eq.hpf_hz}
-                            min={20}
-                            max={400}
-                            step={1}
-                            defaultValue={20}
-                            scale="log"
+                        <div className="ssl-pos-coax">
+                          <CoaxialKnob
                             knobStyle="manley"
                             plateTone="light"
-                            accent="manley-brass"
-                            inactive={hpfOff}
-                            size="md"
+                            size="lg"
                             disabled={locked}
-                            ariaLabel="Master HPF"
-                            formatDisplay={(v) => (v <= 20.5 ? "Off" : fmtHz(v))}
-                            formatEditInitial={(v) => String(Math.round(v))}
-                            onChange={(v) =>
-                              applySection(
-                                (c) => {
-                                  c.eq.enabled = true;
-                                  c.eq.hpf_hz = v;
-                                },
-                                "Master HPF",
-                                "show:hpf",
-                                true
-                              )
-                            }
-                            {...gestureProps("show:hpf", "Master HPF")}
+                            outer={{
+                              label: "LPF",
+                              value: cfg.eq.lpf_hz,
+                              min: 1500,
+                              max: 20000,
+                              step: 10,
+                              defaultValue: 20000,
+                              scale: "log",
+                              accent: "manley-brass",
+                              invertedArc: true,
+                              inactive: lpfOff,
+                              ariaLabel: "Master LPF",
+                              formatDisplay: (v) => (v >= 19900 ? "Off" : fmtHz(v)),
+                              formatEditInitial: (v) => String(Math.round(v)),
+                              onChange: (v) =>
+                                applySection(
+                                  (c) => {
+                                    c.eq.enabled = true;
+                                    c.eq.lpf_hz = v;
+                                  },
+                                  "Master LPF",
+                                  "show:lpf",
+                                  true
+                                ),
+                              ...gestureProps("show:lpf", "Master LPF"),
+                            }}
+                            inner={{
+                              label: "HPF",
+                              value: cfg.eq.hpf_hz,
+                              min: 20,
+                              max: 400,
+                              step: 1,
+                              defaultValue: 20,
+                              scale: "log",
+                              accent: "manley-brass",
+                              inactive: hpfOff,
+                              ariaLabel: "Master HPF",
+                              formatDisplay: (v) => (v <= 20.5 ? "Off" : fmtHz(v)),
+                              formatEditInitial: (v) => String(Math.round(v)),
+                              onChange: (v) =>
+                                applySection(
+                                  (c) => {
+                                    c.eq.enabled = true;
+                                    c.eq.hpf_hz = v;
+                                  },
+                                  "Master HPF",
+                                  "show:hpf",
+                                  true
+                                ),
+                              ...gestureProps("show:hpf", "Master HPF"),
+                            }}
                           />
                         </div>
-                        <div className="ssl-pos-q">
-                          <RotaryKnob
-                            label="LPF"
-                            value={cfg.eq.lpf_hz}
-                            min={1500}
-                            max={20000}
-                            step={10}
-                            defaultValue={20000}
-                            scale="log"
-                            knobStyle="manley"
-                            plateTone="light"
-                            accent="manley-brass"
-                            invertedArc
-                            inactive={lpfOff}
-                            size="md"
-                            disabled={locked}
-                            ariaLabel="Master LPF"
-                            formatDisplay={(v) => (v >= 19900 ? "Off" : fmtHz(v))}
-                            formatEditInitial={(v) => String(Math.round(v))}
-                            onChange={(v) =>
-                              applySection(
-                                (c) => {
-                                  c.eq.enabled = true;
-                                  c.eq.lpf_hz = v;
-                                },
-                                "Master LPF",
-                                "show:lpf",
-                                true
-                              )
-                            }
-                            {...gestureProps("show:lpf", "Master LPF")}
-                          />
-                        </div>
-                        <div className="ssl-pos-gain">
+                        <div className="ssl-pos-aux">
                           <RotaryKnob
                             label="Drive"
                             value={satDrive}
@@ -840,7 +865,7 @@ export const ShowMasterModal: React.FC<ShowMasterModalProps> = ({
                             plateTone="light"
                             accent={satMode === "tube" ? "manley-red" : "manley-brass"}
                             inactive={satDrive <= 0.005}
-                            size="md"
+                            size="lg"
                             disabled={locked}
                             ariaLabel="Master Drive"
                             formatDisplay={(v) => (v <= 0.005 ? "Off" : fmtPct(v))}
@@ -893,41 +918,72 @@ export const ShowMasterModal: React.FC<ShowMasterModalProps> = ({
                               />
                             </div>
                             <div className="rack-eq-ssl-cluster">
-                              <div className="ssl-pos-freq">
-                                <RotaryKnob
-                                  label="Freq"
-                                  value={band.hz}
-                                  min={meta.minHz}
-                                  max={meta.maxHz}
-                                  step={1}
-                                  defaultValue={meta.hz}
-                                  scale="log"
+                              <div className="ssl-pos-coax">
+                                <CoaxialKnob
                                   knobStyle="manley"
                                   plateTone="light"
-                                  accent={MANLEY_BAND_ACCENTS[meta.key]}
-                                  size="md"
+                                  size="lg"
                                   disabled={locked}
-                                  ariaLabel={`Master ${meta.label} Freq`}
-                                  formatDisplay={fmtHz}
-                                  formatEditInitial={(v) => String(Math.round(v))}
-                                  onChange={(v) =>
-                                    applySection(
-                                      (c) => {
-                                        c.eq.enabled = true;
-                                        c.eq.bands[idx].hz = v;
-                                      },
-                                      `Master Freq ${meta.label}`,
+                                  outer={{
+                                    label: "Freq",
+                                    value: band.hz,
+                                    min: meta.minHz,
+                                    max: meta.maxHz,
+                                    step: 1,
+                                    defaultValue: meta.hz,
+                                    scale: "log",
+                                    accent: "manley-brass",
+                                    ariaLabel: `Master ${meta.label} Freq`,
+                                    formatDisplay: fmtHz,
+                                    formatEditInitial: (v) => String(Math.round(v)),
+                                    onChange: (v) =>
+                                      applySection(
+                                        (c) => {
+                                          c.eq.enabled = true;
+                                          c.eq.bands[idx].hz = v;
+                                        },
+                                        `Master Freq ${meta.label}`,
+                                        `show:b${idx + 1}f`,
+                                        true
+                                      ),
+                                    ...gestureProps(
                                       `show:b${idx + 1}f`,
-                                      true
-                                    )
-                                  }
-                                  {...gestureProps(
-                                    `show:b${idx + 1}f`,
-                                    `Master EQ ${meta.label} Freq`
-                                  )}
+                                      `Master EQ ${meta.label} Freq`
+                                    ),
+                                  }}
+                                  inner={{
+                                    label: "Gain",
+                                    value: band.gain_db,
+                                    min: -18,
+                                    max: 18,
+                                    step: 0.5,
+                                    defaultValue: 0,
+                                    bipolar: true,
+                                    accent: MANLEY_BAND_ACCENTS[meta.key],
+                                    inactive: isNotch,
+                                    disabled: locked || isNotch,
+                                    title: isNotch ? "Notch possui corte profundo fixo" : undefined,
+                                    ariaLabel: `Master ${meta.label} Gain`,
+                                    formatDisplay: isNotch ? () => "Cut" : fmtDb,
+                                    formatEditInitial: (v) => v.toFixed(1).replace(".", ","),
+                                    onChange: (v) =>
+                                      applySection(
+                                        (c) => {
+                                          c.eq.enabled = true;
+                                          c.eq.bands[idx].gain_db = v;
+                                        },
+                                        `Master EQ ${meta.label}`,
+                                        `show:b${idx + 1}g`,
+                                        true
+                                      ),
+                                    ...gestureProps(
+                                      `show:b${idx + 1}g`,
+                                      `Master EQ ${meta.label} Gain`
+                                    ),
+                                  }}
                                 />
                               </div>
-                              <div className="ssl-pos-q">
+                              <div className="ssl-pos-aux">
                                 <RotaryKnob
                                   label="Q"
                                   value={band.q}
@@ -939,7 +995,7 @@ export const ShowMasterModal: React.FC<ShowMasterModalProps> = ({
                                   knobStyle="manley"
                                   plateTone="light"
                                   accent={MANLEY_BAND_ACCENTS[meta.key]}
-                                  size="md"
+                                  size="lg"
                                   disabled={locked}
                                   ariaLabel={`Master ${meta.label} Q`}
                                   formatDisplay={(v) => v.toFixed(1).replace(".", ",")}
@@ -956,39 +1012,6 @@ export const ShowMasterModal: React.FC<ShowMasterModalProps> = ({
                                     )
                                   }
                                   {...gestureProps(`show:b${idx + 1}q`, `Master EQ ${meta.label} Q`)}
-                                />
-                              </div>
-                              <div className="ssl-pos-gain">
-                                <RotaryKnob
-                                  label="Gain"
-                                  value={band.gain_db}
-                                  min={-18}
-                                  max={18}
-                                  step={0.5}
-                                  defaultValue={0}
-                                  bipolar
-                                  knobStyle="manley"
-                                  plateTone="light"
-                                  accent={MANLEY_BAND_ACCENTS[meta.key]}
-                                  inactive={isNotch}
-                                  size="md"
-                                  disabled={locked || isNotch}
-                                  title={isNotch ? "Notch possui corte profundo fixo" : undefined}
-                                  ariaLabel={`Master ${meta.label} Gain`}
-                                  formatDisplay={isNotch ? () => "Cut" : fmtDb}
-                                  formatEditInitial={(v) => v.toFixed(1).replace(".", ",")}
-                                  onChange={(v) =>
-                                    applySection(
-                                      (c) => {
-                                        c.eq.enabled = true;
-                                        c.eq.bands[idx].gain_db = v;
-                                      },
-                                      `Master EQ ${meta.label}`,
-                                      `show:b${idx + 1}g`,
-                                      true
-                                    )
-                                  }
-                                  {...gestureProps(`show:b${idx + 1}g`, `Master EQ ${meta.label} Gain`)}
                                 />
                               </div>
                             </div>

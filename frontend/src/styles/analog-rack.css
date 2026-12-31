@@ -1817,6 +1817,140 @@
   background: #0d0906; border: 1px solid var(--rack-brass); border-radius: 2px; padding: 1px 3px; outline: none;
 }
 
+/* Coaxial Dual-Concentric Knob */
+.coaxial-knob-wrap {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  user-select: none;
+  min-width: 84px;
+}
+.coaxial-knob-wrap.is-disabled { opacity: 0.48; }
+
+.coaxial-label-pair {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  line-height: 1.05;
+  white-space: nowrap;
+}
+.coaxial-lbl {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 8px;
+  font-weight: 800;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: #e4d9c4;
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.9);
+  transition: color 0.1s ease, opacity 0.1s ease;
+}
+.coaxial-knob-wrap.tone-light .coaxial-lbl {
+  color: #1c1f22;
+  text-shadow: 0 1px 0 rgba(255, 255, 255, 0.55);
+}
+.coaxial-lbl.is-ring-active {
+  color: #fff2d6;
+}
+.coaxial-knob-wrap.tone-light .coaxial-lbl.is-ring-active {
+  color: #090b0d;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.coaxial-lbl-sep {
+  font-size: 8px;
+  font-weight: 700;
+  opacity: 0.5;
+  color: inherit;
+}
+.coaxial-knob-wrap.tone-light .coaxial-lbl-sep {
+  color: #2c3136;
+}
+.coaxial-ring-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  box-shadow: 0 0 0 0.75px rgba(0, 0, 0, 0.45);
+}
+
+.coaxial-dial {
+  position: relative;
+  width: 72px;
+  height: 72px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: ns-resize;
+  touch-action: none;
+  border-radius: 50%;
+  outline: none;
+}
+.coaxial-knob-wrap.size-md .coaxial-dial { width: 64px; height: 64px; }
+.coaxial-knob-wrap.size-lg .coaxial-dial { width: 72px; height: 72px; }
+.coaxial-knob-wrap.size-xl .coaxial-dial { width: 92px; height: 92px; }
+.coaxial-knob-wrap.is-disabled .coaxial-dial { cursor: not-allowed; }
+
+.coaxial-readout-pair {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+}
+.coaxial-readout-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 8px;
+  font-variant-numeric: tabular-nums;
+  color: #f0d9ad;
+  background: linear-gradient(180deg, #0d0a07 0%, #15100b 100%);
+  border: 1px solid rgba(226, 214, 188, 0.28);
+  border-radius: 2px;
+  padding: 1px 4px;
+  min-width: 39px;
+  justify-content: center;
+  white-space: nowrap;
+  cursor: text;
+  outline: none;
+  transition: border-color 0.1s ease, box-shadow 0.1s ease;
+}
+.coaxial-readout-pill.is-ring-active,
+.coaxial-readout-pill:hover:not(.is-disabled),
+.coaxial-readout-pill:focus-visible {
+  border-color: #e6be6c;
+  box-shadow: 0 0 0 1px rgba(230, 190, 108, 0.45);
+}
+.coaxial-readout-pill.is-inactive {
+  color: #9e917b;
+}
+.coaxial-readout-pill.is-disabled {
+  cursor: not-allowed;
+  opacity: 0.6;
+}
+.coaxial-readout-input {
+  width: 48px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 8.5px;
+  text-align: center;
+  color: #fff2d6;
+  background: #0d0906;
+  border: 1px solid var(--rack-brass);
+  border-radius: 2px;
+  padding: 1px 2px;
+  outline: none;
+}
+
+.rack-polish-row {
+  gap: 10px;
+  flex-wrap: nowrap;
+}
+
 /* Sidebar Show Master Mini Meter fallback bar */
 .rack-gr-track {
   position: relative; height: 7px; width: 100%; background: #0a0806;
@@ -2106,18 +2240,18 @@
 .rack-eq-ssl-cluster {
   position: relative;
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   align-items: center;
   justify-items: center;
-  gap: 4px;
+  gap: 8px;
   min-width: 0;
 }
-/* Engraved silkscreen circuit trace linking FREQ — Q — GAIN along center axis */
+/* Engraved silkscreen circuit trace linking coaxial FREQ/GAIN — Q along center axis */
 .rack-eq-ssl-cluster::before {
   content: "";
   position: absolute;
-  left: 16%;
-  right: 16%;
+  left: 24%;
+  right: 24%;
   top: 50%;
   height: 1.5px;
   background: linear-gradient(
@@ -2129,6 +2263,8 @@
   opacity: 0.28;
   pointer-events: none;
 }
+.ssl-pos-coax,
+.ssl-pos-aux,
 .ssl-pos-freq,
 .ssl-pos-q,
 .ssl-pos-gain {
@@ -2190,9 +2326,13 @@
 }
 
 /* Uniform symmetrical EQ knob sizes inside dedicated left column (>= 1440px) */
-.rack-col-eq .rack-eq-ssl-cluster .rotary-knob-dial { width: 60px; height: 60px; }
-.rack-master .rack-col-eq .rack-eq-ssl-cluster .rotary-knob-dial { width: 56px; height: 56px; }
-.rack-col-eq .rack-eq-ssl-simple .rotary-knob-wrap.size-xl .rotary-knob-dial { width: 82px; height: 82px; }
+.rack-col-eq .rack-eq-ssl-cluster .coaxial-knob-wrap .coaxial-dial { width: 72px; height: 72px; }
+.rack-col-eq .rack-eq-ssl-cluster .rotary-knob-dial { width: 64px; height: 64px; }
+.rack-master .rack-col-eq .rack-eq-ssl-cluster .coaxial-knob-wrap .coaxial-dial { width: 66px; height: 66px; }
+.rack-master .rack-col-eq .rack-eq-ssl-cluster .rotary-knob-dial { width: 58px; height: 58px; }
+.rack-col-eq .rack-eq-ssl-simple .coaxial-knob-wrap .coaxial-dial { width: 92px; height: 92px; }
+.rack-master .rack-col-eq .rack-eq-ssl-simple .coaxial-knob-wrap .coaxial-dial { width: 84px; height: 84px; }
+.rack-col-stack .rack-polish-row .coaxial-knob-wrap .coaxial-dial { width: 66px; height: 66px; }
 
 /* Compact density for 1280x720 keeping large knobs and zero clipping */
 @media (max-width: 1439px) {
@@ -2219,13 +2359,19 @@
     padding: 3px 8px;
     gap: 4px;
   }
-  .rack-col-eq .rack-eq-ssl-cluster .rotary-knob-dial { width: 50px; height: 50px; }
-  .rack-col-eq .rack-eq-ssl-simple .rotary-knob-wrap.size-xl .rotary-knob-dial { width: 68px; height: 68px; }
-  .rack-eq-ssl-quad { gap: 5px; padding: 8px; }
+  .rack-col-eq .rack-eq-ssl-cluster .coaxial-knob-wrap .coaxial-dial { width: 62px; height: 62px; }
+  .rack-col-eq .rack-eq-ssl-cluster .rotary-knob-dial { width: 54px; height: 54px; }
+  .rack-col-eq .rack-eq-ssl-simple .coaxial-knob-wrap .coaxial-dial { width: 78px; height: 78px; }
+  .rack-eq-ssl-quad { gap: 4px; padding: 6px 8px; }
   .rack-col-stack { gap: 6px; }
   .rack-col-stack .rack-unit-deck { padding: 4px 10px; gap: 4px; min-height: 0; }
   .rack-col-stack .rack-card-basic-top { padding: 0 4px; }
-  .rack-col-stack .rack-unit-polish .rack-unit-deck { padding-top: 8px; }
+  .rack-col-stack .rack-unit-polish .rack-unit-deck { padding-top: 6px; padding-bottom: 4px; }
+  .rack-col-stack .rack-polish-row { gap: 7px; }
+  .rack-col-stack .rack-polish-row .coaxial-knob-wrap { min-width: 78px; }
+  .rack-col-stack .rack-polish-row .coaxial-knob-wrap .coaxial-dial { width: 54px; height: 54px; }
+  .rack-col-stack .rack-polish-row .rotary-knob-wrap { min-width: 48px; }
+  .rack-col-stack .rack-polish-row .rotary-knob-dial { width: 44px; height: 44px; }
   .rack-col-stack .rack-unit-meters { padding: 4px 6px; }
   .rack-col-stack .rack-led-meter.compact { padding: 2px 5px; }
   .rack-col-stack .rotary-knob-wrap.size-xl .rotary-knob-dial { width: 48px; height: 48px; }
@@ -2244,8 +2390,9 @@
     padding: 2px 6px;
     gap: 3px;
   }
-  .rack-master .rack-col-eq .rack-eq-ssl-cluster .rotary-knob-dial { width: 46px; height: 46px; }
-  .rack-master .rack-col-eq .rack-eq-ssl-simple .rotary-knob-wrap.size-xl .rotary-knob-dial { width: 64px; height: 64px; }
+  .rack-master .rack-col-eq .rack-eq-ssl-cluster .coaxial-knob-wrap .coaxial-dial { width: 54px; height: 54px; }
+  .rack-master .rack-col-eq .rack-eq-ssl-cluster .rotary-knob-dial { width: 48px; height: 48px; }
+  .rack-master .rack-col-eq .rack-eq-ssl-simple .coaxial-knob-wrap .coaxial-dial { width: 70px; height: 70px; }
   .rack-master .rack-col-stack { gap: 5px; }
   .rack-master .rack-col-stack > .rack-unit-slot { min-height: 110px; }
   .rack-master .rack-col-stack .rack-unit-header { padding: 3px 8px; min-height: 24px; }
