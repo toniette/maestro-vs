@@ -152,4 +152,98 @@ describe("regenciaScheduler (Wave 1 golden parity with Python)", () => {
     expect(peaks[60]).toBe(0.4);
     expect(peaks[99]).toBe(0);
   });
+
+  it("sorts Pass-2 by computed tSpeakRaw (ignoring stale speak_time_quant) and filters loop-straddling pre-roll cues", () => {
+    const regions: TempoRegion[] = [
+      {
+        id: "r1", name: "Parte", start_bar: 1, end_bar: 9,
+        original_bpm: 120, target_bpm: 120,
+        time_signature_num: 4, time_signature_den: 4,
+        start_time_orig: 0, end_time_orig: 16,
+        start_time_quant: 4, end_time_quant: 20,
+        color: "#d97706", section_type: "parte",
+      },
+    ];
+    const settings: RegenciaSettings = {
+      voice: "pt-BR-AntonioNeural", speech_rate: "+0%", include_count_in: false,
+      include_structure: true, include_entrances: true, include_solos: true,
+      include_fills: true, include_phrases: true, include_breaks: true,
+      include_tempo_changes: true, volume: 0.95,
+    };
+
+    // Cue A actually speaks at 5.0s (bar 2 = 6.0s, lead 2 beats = 1.0s),
+    // Cue B actually speaks at 5.2s (bar 2 = 6.0s, lead 1.6 beats = 0.8s),
+    // but Cue A carries a STALE speak_time_quant=99.0 so sorting by stale field would invert them.
+    const cues: CueEvent[] = [
+      {
+        id: "cue_late_stale_early", text: "Segundo", display_label: "Segundo",
+        category: "entrada", cue_kind: "spoken", count_in_pattern: null,
+        event_bar: 2, event_beat: 1, lead_beats: 1.6,
+        time_quant: 6.0, speak_time_quant: 1.0, // stale early
+        enabled: true, auto_detected: true, confidence: 1,
+      },
+      {
+        id: "cue_early_stale_late", text: "Primeiro", display_label: "Primeiro",
+        category: "estrutura", cue_kind: "spoken", count_in_pattern: null,
+        event_bar: 2, event_beat: 1, lead_beats: 2.0,
+        time_quant: 6.0, speak_time_quant: 99.0, // stale late
+        enabled: true, auto_detected: true, confidence: 1,
+      },
+      // Loop-straddling pre-roll cue: event at bar 3 (8.0s), speaks at 7.0s (before loopStartSec=8.0s)
+      {
+        id: "cue_straddle", text: "Pré-loop", display_label: "Pré-loop",
+        category: "estrutura", cue_kind: "spoken", count_in_pattern: null,
+        event_bar: 3, event_beat: 1, lead_beats: 2.0,
+        time_quant: 8.0, speak_time_quant: 7.0,
+        enabled: true, auto_detected: true, confidence: 1,
+      },
+      // Inside-loop cue: event at bar 4 (10.0s), speaks at 9.0s (inside [8.0, 12.0])
+      {
+        id: "cue_inside", text: "Dentro", display_label: "Dentro",
+        category: "estrutura", cue_kind: "spoken", count_in_pattern: null,
+        event_bar: 4, event_beat: 1, lead_beats: 2.0,
+        time_quant: 10.0, speak_time_quant: 9.0,
+        enabled: true, auto_detected: true, confidence: 1,
+      },
+    ];
+
+    const clipDurations = {
+      [normalizePhraseKey("+0%", "Primeiro")]: 0.5,
+      [normalizePhraseKey("+0%", "Segundo")]: 0.5,
+      [normalizePhraseKey("+0%", "Pré-loop")]: 0.5,
+      [normalizePhraseKey("+0%", "Dentro")]: 0.5,
+    };
+
+    // Without loop: "Primeiro" (tSpeakRaw=5.0) must claim the 5.0s slot before "Segundo" (tSpeakRaw=5.2)
+    const fullRes = buildRegenciaScheduleWithResult({
+      cues,
+      regions,
+      settings,
+      lead_in_bars: 0,
+      announcement_active: false,
+      announcement_text: "",
+      count_in_start_sec: 0,
+      total_duration_sec: 20,
+      clip_durations: clipDurations,
+    });
+    const firstClip = fullRes.clips.find((c) => c.cue_id === "cue_early_stale_late");
+    const secondClip = fullRes.clips.find((c) => c.cue_id === "cue_late_stale_early");
+    expect(firstClip?.start_sec).toBeCloseTo(5.0, 6);
+    expect(secondClip?.start_sec).toBeGreaterThan(firstClip!.start_sec);
+
+    // With active loop [8.0, 12.0]: loop-straddling pre-roll cue (tSpeakRaw=7.0 < 8.0) must be filtered
+    const loopRes = buildRegenciaScheduleWithResult({
+      cues,
+      regions,
+      settings,
+      lead_in_bars: 0,
+      announcement_active: false,
+      announcement_text: "",
+      count_in_start_sec: 0,
+      total_duration_sec: 20,
+      clip_durations: clipDurations,
+      loopContext: { active: true, loopStartSec: 8.0, loopEndSec: 12.0, exiting: false },
+    });
+    expect(loopRes.clips.map((c) => c.cue_id)).toEqual(["cue_inside"]);
+  });
 });

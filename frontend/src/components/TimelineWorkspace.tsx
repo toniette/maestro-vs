@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { Activity, GripVertical, Headphones, Layers, Mic, Redo2, Undo2, ZoomIn, ZoomOut } from "lucide-react";
+import { createPortal } from "react-dom";
+import { Activity, ArrowLeft, GripVertical, Headphones, Layers, Mic, Redo2, Undo2, ZoomIn, ZoomOut } from "lucide-react";
 import type { MultitrackAudioEngine } from "../audio/MultitrackAudioEngine";
 import type { RegenciaSaveStatus } from "../hooks/useRegenciaAutoSave";
 import type {
@@ -20,6 +21,7 @@ import {
   getPatternBlockSpanSec,
 } from "../audio/countInPatterns";
 import { TrackHeader } from "./TrackHeader";
+import { getShortcutKeys, withShortcut } from "../utils/shortcuts";
 import {
   barBeatToQuantTime,
   beatsBeforeBar1ToBarBeat,
@@ -89,6 +91,9 @@ interface TimelineWorkspaceProps {
   clickDirty?: boolean;
   isSavingClick?: boolean;
   onChangeClick?: (next: ClickSettings) => void;
+  onClickGestureStart?: () => void;
+  onClickGestureEnd?: (label: string) => void;
+  onClickGestureCancel?: () => void;
   onApplyClick?: () => void;
   onDiscardClick?: () => void;
   globalTrackTrimDb?: number;
@@ -102,7 +107,9 @@ interface TimelineWorkspaceProps {
   onUndo?: () => void;
   onRedo?: () => void;
   onSeek: (sec: number) => void;
+  onReturnToStage?: () => void;
   isLoadingAudio: boolean;
+  playheadRegisterRef?: React.MutableRefObject<((t: number, autoScroll: boolean) => void) | null>;
 }
 
 interface DragState {
@@ -139,8 +146,10 @@ const WaveformSvg: React.FC<{
     const step = width / peaks.length;
     let d = "";
     for (let i = 0; i < peaks.length; i++) {
+      const raw = peaks[i];
+      const safePeak = Number.isFinite(raw) ? Math.max(0, Math.min(1, raw)) : 0;
       const x = (i * step).toFixed(1);
-      const amp = Math.max(0.8, peaks[i] * maxAmp);
+      const amp = Math.max(0.8, safePeak * maxAmp);
       const y1 = (mid - amp).toFixed(1);
       const y2 = (mid + amp).toFixed(1);
       d += `M${x} ${y1}V${y2}`;
@@ -148,15 +157,77 @@ const WaveformSvg: React.FC<{
     return d;
   }, [peaks, width, height]);
 
+  const strokeW = Math.min(4, Math.max(1.1, (width / Math.max(1, peaks.length)) * 0.72));
+
   return (
     <svg width={width} height={height} style={{ display: "block" }}>
       <line x1={0} y1={height / 2} x2={width} y2={height / 2} stroke="rgba(255,255,255,0.06)" />
-      <path d={pathD} stroke={color} strokeWidth={Math.max(1.1, (width / Math.max(1, peaks.length)) * 0.72)} opacity={0.86} />
+      <path d={pathD} stroke={color} strokeWidth={strokeW} opacity={0.86} />
     </svg>
   );
 });
+WaveformSvg.displayName = "WaveformSvg";
 
-export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
+const TimelineStaticGridSvg: React.FC<{
+  width: number;
+  height: number;
+  zoomPps: number;
+  preRollBeats: number[];
+  preRollBars: Array<{ t: number }>;
+  beatTimes: number[];
+  barTimes: number[];
+}> = React.memo(({ width, height, zoomPps, preRollBeats, preRollBars, beatTimes, barTimes }) => (
+  <>
+    {preRollBeats.map((bt, idx) => (
+      <line
+        key={`prebeat-${idx}`}
+        x1={bt * zoomPps}
+        y1={30}
+        x2={bt * zoomPps}
+        y2={height}
+        stroke="rgba(245, 158, 11, 0.09)"
+        strokeWidth={1}
+      />
+    ))}
+    {preRollBars.map((m, idx) => (
+      <line
+        key={`prebar-${idx}`}
+        x1={m.t * zoomPps}
+        y1={0}
+        x2={m.t * zoomPps}
+        y2={height}
+        stroke="rgba(245, 158, 11, 0.28)"
+        strokeDasharray="3 3"
+        strokeWidth={1}
+      />
+    ))}
+    {beatTimes.map((bt, idx) => (
+      <line
+        key={`beat-${idx}`}
+        x1={bt * zoomPps}
+        y1={30}
+        x2={bt * zoomPps}
+        y2={height}
+        stroke="rgba(255,255,255,0.035)"
+        strokeWidth={1}
+      />
+    ))}
+    {barTimes.map((bt, idx) => (
+      <line
+        key={`bar-${idx}`}
+        x1={bt * zoomPps}
+        y1={0}
+        x2={bt * zoomPps}
+        y2={height}
+        stroke={idx % 4 === 0 ? "rgba(255,255,255,0.14)" : "rgba(255,255,255,0.07)"}
+        strokeWidth={1}
+      />
+    ))}
+  </>
+));
+TimelineStaticGridSvg.displayName = "TimelineStaticGridSvg";
+
+const TimelineWorkspaceInner: React.FC<TimelineWorkspaceProps> = ({
   mode,
   project,
   mixStates,
@@ -201,11 +272,14 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
   clickDirty = false,
   isSavingClick = false,
   onChangeClick,
+  onClickGestureStart,
+  onClickGestureEnd,
+  onClickGestureCancel,
   onApplyClick,
   onDiscardClick,
   globalTrackTrimDb = -6,
   onChangeGlobalTrackTrimDb,
-  trackHeaderWidth = 248,
+  trackHeaderWidth = 264,
   onChangeTrackHeaderWidth,
   canUndo = false,
   canRedo = false,
@@ -214,11 +288,16 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
   onUndo,
   onRedo,
   onSeek,
+  onReturnToStage,
   isLoadingAudio,
+  playheadRegisterRef,
 }) => {
   const isShow = mode === "show";
   const headersRef = useRef<HTMLDivElement | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const playheadElRef = useRef<HTMLDivElement | null>(null);
+  const scrollSyncSourceRef = useRef<"headers" | "timeline" | null>(null);
+  const toolbarRef = useRef<HTMLDivElement | null>(null);
   const [drag, setDrag] = useState<DragState | null>(null);
   const [trimDrag, setTrimDrag] = useState<{ side: "start" | "end"; pointerId: number; origBefore: TrimSettings } | null>(null);
   const [clickStopDrag, setClickStopDrag] = useState<{
@@ -244,11 +323,12 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
   const firstBeatDur = firstReg ? 60 / Math.max(30, firstReg.target_bpm) : 0.5;
   const firstBeatSec = project.beat_times_orig?.[0] ?? 0;
 
-  const committedExtraBeats =
+  const rawCommittedExtraBeats =
     project.extra_head_beats ??
     (project.config.trim?.enabled && project.config.trim?.mode === "manual"
       ? (project.config.trim?.extra_head_beats ?? 0)
       : 0);
+  const committedExtraBeats = Math.max(0, Math.min(2 * nBeats, Math.round(rawCommittedExtraBeats || 0)));
 
   const anchors = useMemo(() => {
     if (project.orig_to_quant_anchors && project.orig_to_quant_anchors.length >= 2) {
@@ -364,7 +444,7 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
     const neg = sec < -0.005;
     const s = Math.abs(sec);
     const m = Math.floor(s / 60);
-    const rem = (s % 60).toFixed(2).padStart(5, "0");
+    const rem = (s % 60).toFixed(2).padStart(5, "0").replace(".", ",");
     return `${neg ? "-" : ""}${String(m).padStart(2, "0")}:${rem}`;
   };
 
@@ -451,7 +531,9 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
   useEffect(() => {
     if (!trimDrag && !clickStopDrag) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
+      if (e.key === "Escape" && !e.shiftKey) {
+        e.preventDefault();
+        e.stopPropagation();
         if (trimDrag) {
           onChangeTrim?.(trimDrag.origBefore);
           onTrimGestureEnd?.(`trim:${trimDrag.side}`, "Cancelar ajuste");
@@ -459,13 +541,14 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
         }
         if (clickStopDrag) {
           onChangeClick?.(clickStopDrag.origBefore);
+          onClickGestureCancel?.();
           setClickStopDrag(null);
         }
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [trimDrag, clickStopDrag, onChangeTrim, onTrimGestureEnd, onChangeClick]);
+  }, [trimDrag, clickStopDrag, onChangeTrim, onTrimGestureEnd, onChangeClick, onClickGestureCancel]);
 
   const handleClickStopDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (isShow || !draftClick || !onChangeClick) return;
@@ -476,6 +559,7 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
     } catch {
       // ignore
     }
+    onClickGestureStart?.();
     const curSec =
       draftClick.manual_stop_bar != null
         ? barBeatToQuantTime(draftClick.manual_stop_bar, draftClick.manual_stop_beat ?? 1, project.regions)
@@ -528,6 +612,7 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
     } catch {
       // ignore
     }
+    onClickGestureEnd?.("Ajustar fim do Click");
     setClickStopDrag(null);
   };
 
@@ -559,7 +644,37 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
     setHeaderResizing(null);
   };
 
-  // Auto-follow playhead horizontally during playback (essential on stage in Show Mode)
+  const zoomPpsRef = useRef(zoomPps);
+  const leftRunwayPxRef = useRef(leftRunwayPx);
+  const dragActiveRef = useRef(Boolean(drag));
+  zoomPpsRef.current = zoomPps;
+  leftRunwayPxRef.current = leftRunwayPx;
+  dragActiveRef.current = Boolean(drag);
+
+  // Imperative 40 Hz playhead updater (bypasses React reconciliation during playback)
+  useEffect(() => {
+    if (!playheadRegisterRef) return;
+    playheadRegisterRef.current = (t: number, autoScroll: boolean) => {
+      const z = zoomPpsRef.current;
+      const x = t * z;
+      if (playheadElRef.current) {
+        playheadElRef.current.style.transform = `translateX(${x}px)`;
+      }
+      if (autoScroll && !dragActiveRef.current && scrollRef.current) {
+        const sc = scrollRef.current;
+        const playheadX = leftRunwayPxRef.current + x;
+        const viewW = sc.clientWidth;
+        if (playheadX > sc.scrollLeft + viewW * 0.82 || playheadX < sc.scrollLeft) {
+          sc.scrollLeft = Math.max(0, playheadX - viewW * 0.2);
+        }
+      }
+    };
+    return () => {
+      playheadRegisterRef.current = null;
+    };
+  }, [playheadRegisterRef]);
+
+  // Auto-follow playhead horizontally when React-driven currentTime updates (seek/stop/etc.)
   useEffect(() => {
     if (!isPlaying || !scrollRef.current || drag) return;
     const sc = scrollRef.current;
@@ -574,7 +689,9 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
   useEffect(() => {
     if (!drag) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
+      if (e.key === "Escape" && !e.shiftKey) {
+        e.preventDefault();
+        e.stopPropagation();
         setDrag(null);
         onDragCuePreview?.(null);
       }
@@ -584,14 +701,38 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
   }, [drag, onDragCuePreview]);
 
   const handleTimelineScroll = () => {
+    if (scrollSyncSourceRef.current === "headers") {
+      scrollSyncSourceRef.current = null;
+      return;
+    }
     if (scrollRef.current && headersRef.current) {
-      headersRef.current.scrollTop = scrollRef.current.scrollTop;
+      const diff = scrollRef.current.scrollTop - headersRef.current.scrollTop;
+      if (Math.abs(diff) > 0.5) {
+        scrollSyncSourceRef.current = "timeline";
+        headersRef.current.scrollTop = scrollRef.current.scrollTop;
+      }
     }
   };
 
   const handleHeaderScroll = () => {
+    if (scrollSyncSourceRef.current === "timeline") {
+      scrollSyncSourceRef.current = null;
+      return;
+    }
     if (scrollRef.current && headersRef.current) {
-      scrollRef.current.scrollTop = headersRef.current.scrollTop;
+      const diff = headersRef.current.scrollTop - scrollRef.current.scrollTop;
+      if (Math.abs(diff) > 0.5) {
+        scrollSyncSourceRef.current = "headers";
+        scrollRef.current.scrollTop = headersRef.current.scrollTop;
+      }
+    }
+  };
+
+  const handleToolbarWheel = (e: React.WheelEvent<HTMLDivElement>) => {
+    const el = toolbarRef.current;
+    if (!el || el.scrollWidth <= el.clientWidth + 1) return;
+    if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+      el.scrollLeft += e.deltaY;
     }
   };
 
@@ -815,12 +956,21 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
     const hasCountInAtMinus1 = project.cues.some(
       (c) => c.enabled && c.cue_kind === "count_in" && c.event_bar === -1 && c.event_beat === 1 && !outCueSet.has(c.id)
     );
+    let prevBeatT = -1;
     for (let k = committedLeadInBeats; k >= 1; k--) {
-      const t = Math.max(0, bar1Sec - k * firstBeatDur);
-      beats.push(t);
+      const rawT = bar1Sec - k * firstBeatDur;
+      const t = Math.max(0, rawT);
+      if (rawT >= -0.001 && (prevBeatT < 0 || Math.abs(t - prevBeatT) > 0.005)) {
+        beats.push(t);
+        prevBeatT = t;
+      } else if (prevBeatT < 0 && k === 1) {
+        beats.push(t);
+        prevBeatT = t;
+      }
       const isDownbeat = k % nBeats === 0;
       const isFirstBeat = k === committedLeadInBeats;
       if (isDownbeat || isFirstBeat) {
+        if (bars.length > 0 && Math.abs(t - bars[bars.length - 1].t) < 0.005) continue;
         const { bar, beat } = beatsBeforeBar1ToBarBeat(k, nBeats);
         const isCount = hasCountInAtMinus1 && bar === -1 && beat === 1;
         const isAnnounce = announceBars > 0 && t < (project.count_in_start_sec ?? bar1Sec) - 0.05 && bar < -1;
@@ -887,8 +1037,23 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
 
   return (
     <section className={`timeline-container ${isShow ? "show-mode" : ""}`}>
-      <div className="timeline-toolbar">
+      <div className="timeline-toolbar" ref={toolbarRef} onWheel={handleToolbarWheel}>
         <div className="toolbar-group">
+          {isShow && onReturnToStage && (
+            <button
+              id="btn-return-to-stage"
+              type="button"
+              className="btn btn-primary btn-sm"
+              onClick={(e) => {
+                if (e.detail > 0) e.currentTarget.blur();
+                onReturnToStage();
+              }}
+              title="Voltar para a tela de Palco"
+            >
+              <ArrowLeft size={13} />
+              Palco
+            </button>
+          )}
           <span className="badge-stat">
             Partes: <strong>{project.regions.length}</strong>
           </span>
@@ -906,6 +1071,7 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
                   type="button"
                   className="btn btn-primary btn-sm"
                   style={{ padding: "2px 8px", fontSize: 10.5 }}
+                  title={withShortcut("Aplicar alterações pendentes", "save_all")}
                   onClick={onApplyRegions}
                 >
                   Aplicar andamento
@@ -947,6 +1113,7 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
                   className="btn btn-primary btn-sm"
                   style={{ padding: "2px 8px", fontSize: 10.5 }}
                   disabled={isSavingTrim}
+                  title={withShortcut("Aplicar alterações pendentes", "save_all")}
                   onClick={onApplyTrim}
                 >
                   {isSavingTrim ? "Aplicando..." : "Aplicar"}
@@ -967,7 +1134,10 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
           )}
           {!isShow && !trimDirty && clickDirty && (
             <div className="regions-lock-inline">
-              <span className="status-pill warn" title="Aplique para atualizar o fim do Click">
+              <span
+                className="status-pill warn"
+                title="Aplique para atualizar as configurações e o fim do Click"
+              >
                 Click alterado
               </span>
               {onApplyClick && (
@@ -975,6 +1145,7 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
                   type="button"
                   className="btn btn-primary btn-sm"
                   disabled={isSavingClick}
+                  title={withShortcut("Aplicar alterações pendentes", "save_all")}
                   onClick={onApplyClick}
                 >
                   {isSavingClick ? "Aplicando..." : "Aplicar"}
@@ -1002,7 +1173,7 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
             <span className="status-pill ok">Regência salva</span>
           )}
           {!isShow && regenciaSaveStatus === "error" && (
-            <span className="status-pill warn">Erro ao salvar regência</span>
+            <span className="status-pill error">Erro ao salvar regência</span>
           )}
         </div>
 
@@ -1015,10 +1186,10 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
                 className="btn btn-secondary btn-icon"
                 disabled={!canUndo}
                 onClick={(e) => {
-                  e.currentTarget.blur();
+                  if (e.detail > 0) e.currentTarget.blur();
                   onUndo?.();
                 }}
-                title={undoLabel ? `Desfazer: ${undoLabel} (Ctrl+Z)` : "Nada para desfazer (Ctrl+Z)"}
+                title={withShortcut(undoLabel ? `Desfazer: ${undoLabel}` : "Nada para desfazer", "undo")}
                 aria-label="Desfazer"
               >
                 <Undo2 size={13} />
@@ -1029,10 +1200,10 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
                 className="btn btn-secondary btn-icon"
                 disabled={!canRedo}
                 onClick={(e) => {
-                  e.currentTarget.blur();
+                  if (e.detail > 0) e.currentTarget.blur();
                   onRedo?.();
                 }}
-                title={redoLabel ? `Refazer: ${redoLabel} (Ctrl+Shift+Z)` : "Nada para refazer (Ctrl+Shift+Z)"}
+                title={withShortcut(redoLabel ? `Refazer: ${redoLabel}` : "Nada para refazer", "redo")}
                 aria-label="Refazer"
               >
                 <Redo2 size={13} />
@@ -1043,10 +1214,10 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
             type="button"
             className="btn btn-secondary btn-sm"
             onClick={(e) => {
-              e.currentTarget.blur();
+              if (e.detail > 0) e.currentTarget.blur();
               onApplyStageSplit();
             }}
-            title="Joga Click + Regência para a Esquerda e Música para a Direita"
+            title={withShortcut("Joga Click + Regência para a Esquerda e Música para a Direita", "stage_split")}
           >
             <Headphones size={13} />
             Palco E/D
@@ -1055,10 +1226,10 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
             type="button"
             className="btn btn-secondary btn-sm"
             onClick={(e) => {
-              e.currentTarget.blur();
+              if (e.detail > 0) e.currentTarget.blur();
               onResetStereoPan();
             }}
-            title="Centralizar balanço de todas as faixas"
+            title={withShortcut("Centralizar balanço de todas as faixas", "pan_center")}
           >
             Centro
           </button>
@@ -1077,7 +1248,7 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
               >
                 {[0, -3, -6, -9, -12, -15, -18, -24].map((db) => (
                   <option key={db} value={db}>
-                    {db === 0 ? "0dB" : `${db}dB`}
+                    {db === 0 ? "0 dB" : `${db} dB`}
                   </option>
                 ))}
               </select>
@@ -1088,16 +1259,26 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
               <button
                 type="button"
                 className="btn btn-secondary btn-icon"
-                onClick={() => onZoomChange(Math.max(10, zoomPps * 0.75))}
-                title="Diminuir zoom"
+                disabled={zoomPps <= 10}
+                aria-label="Diminuir zoom da linha do tempo"
+                onClick={(e) => {
+                  if (e.detail > 0) e.currentTarget.blur();
+                  onZoomChange(Math.max(10, zoomPps * 0.75));
+                }}
+                title={`Diminuir zoom (${getShortcutKeys("zoom_out")} · ${getShortcutKeys("zoom_reset")}: padrão)`}
               >
                 <ZoomOut size={14} />
               </button>
               <button
                 type="button"
                 className="btn btn-secondary btn-icon"
-                onClick={() => onZoomChange(Math.min(120, zoomPps * 1.33))}
-                title="Aumentar zoom"
+                disabled={zoomPps >= 180}
+                aria-label="Aumentar zoom da linha do tempo"
+                onClick={(e) => {
+                  if (e.detail > 0) e.currentTarget.blur();
+                  onZoomChange(Math.min(180, zoomPps * 1.33));
+                }}
+                title={`Aumentar zoom (${getShortcutKeys("zoom_in")} · ${getShortcutKeys("zoom_reset")}: padrão)`}
               >
                 <ZoomIn size={14} />
               </button>
@@ -1163,14 +1344,28 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
         <div
           className={`panel-resizer ${headerResizing ? "dragging" : ""}`}
           role="separator"
+          tabIndex={0}
           aria-orientation="vertical"
           aria-label="Redimensionar largura das faixas"
+          aria-valuemin={224}
+          aria-valuemax={420}
+          aria-valuenow={trackHeaderWidth}
           title="Arraste para ajustar largura das faixas · Duplo clique para restaurar"
           onPointerDown={handleHeaderResizeDown}
           onPointerMove={handleHeaderResizeMove}
           onPointerUp={handleHeaderResizeUp}
           onPointerCancel={handleHeaderResizeUp}
           onDoubleClick={() => onChangeTrackHeaderWidth?.(264)}
+          onKeyDown={(e) => {
+            if (!onChangeTrackHeaderWidth) return;
+            if (e.key === "ArrowLeft") {
+              e.preventDefault();
+              onChangeTrackHeaderWidth(Math.max(224, trackHeaderWidth - 12));
+            } else if (e.key === "ArrowRight") {
+              e.preventDefault();
+              onChangeTrackHeaderWidth(Math.min(420, trackHeaderWidth + 12));
+            }
+          }}
         />
 
         <div className="timeline-scroll" ref={scrollRef} onScroll={handleTimelineScroll}>
@@ -1279,45 +1474,84 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
             )}
 
             {/* Draggable Start / End Trim Handles (hidden in Show Mode) */}
-            {canDragTrim && (
+            {canDragTrim && trimSettings && (
               <>
                 <div
                   className={`timeline-trim-handle start ${trimDrag?.side === "start" ? "dragging" : ""}`}
                   style={{ left: draftStartCanvasX, height: totalCanvasHeight }}
+                  tabIndex={0}
                   onPointerDown={(e) => handleTrimHandleDown(e, "start")}
                   onPointerMove={handleTrimHandleMove}
                   onPointerUp={handleTrimHandleUp}
                   onPointerCancel={handleTrimHandleUp}
                   onClick={(e) => e.stopPropagation()}
+                  onKeyDown={(e) => {
+                    if (!onChangeTrim) return;
+                    if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+                    e.preventDefault();
+                    e.stopPropagation();
+                    const stepPx = (e.shiftKey ? 0.5 : 0.1) * zoomPps;
+                    const deltaPx = e.key === "ArrowLeft" ? -stepPx : stepPx;
+                    onTrimGestureStart?.("trim:start");
+                    onChangeTrim(
+                      resolveStartDragUpdate(draftStartCanvasX + deltaPx, trimGeom, {
+                        zoomPps,
+                        firstBeatDur,
+                        committedExtraBeats,
+                        countInDurationSec: project.count_in_duration_sec,
+                        trimmedLeadingBars,
+                        anchors,
+                        trimSettings,
+                      })
+                    );
+                    onTrimGestureEnd?.("trim:start", "Ajustar início do corte");
+                  }}
                   title={startHudLabel}
                   role="slider"
                   aria-label="Início do corte"
+                  aria-valuemin={0}
+                  aria-valuemax={Math.max(1, Math.round(sourceSamples / sr))}
+                  aria-valuenow={Math.round(effTrimStartSample / sr)}
+                  aria-valuetext={startHudLabel}
                 >
                   <div className="trim-handle-grip">INÍCIO</div>
-                  {trimDrag?.side === "start" && (
-                    <div
-                      className={`trim-handle-hud ${draftStartCanvasX - (scrollRef.current?.scrollLeft ?? leftRunwayPx) < 120 ? "align-left" : ""}`}
-                    >
-                      {startHudLabel}
-                    </div>
-                  )}
                 </div>
                 <div
                   className={`timeline-trim-handle end ${trimDrag?.side === "end" ? "dragging" : ""}`}
                   style={{ left: draftEndCanvasX, height: totalCanvasHeight }}
+                  tabIndex={0}
                   onPointerDown={(e) => handleTrimHandleDown(e, "end")}
                   onPointerMove={handleTrimHandleMove}
                   onPointerUp={handleTrimHandleUp}
                   onPointerCancel={handleTrimHandleUp}
                   onClick={(e) => e.stopPropagation()}
+                  onKeyDown={(e) => {
+                    if (!onChangeTrim) return;
+                    if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+                    e.preventDefault();
+                    e.stopPropagation();
+                    const stepPx = (e.shiftKey ? 0.5 : 0.1) * zoomPps;
+                    const deltaPx = e.key === "ArrowLeft" ? -stepPx : stepPx;
+                    onTrimGestureStart?.("trim:end");
+                    onChangeTrim(
+                      resolveEndDragUpdate(draftEndCanvasX + deltaPx, trimGeom, {
+                        zoomPps,
+                        sourceSamples,
+                        anchors,
+                        trimSettings,
+                      })
+                    );
+                    onTrimGestureEnd?.("trim:end", "Ajustar fim do corte");
+                  }}
                   title={`Arrastar fim do corte (${formatSecShort(effTrimEndSample / sr)})`}
                   role="slider"
                   aria-label="Fim do corte"
+                  aria-valuemin={0}
+                  aria-valuemax={Math.max(1, Math.round(sourceSamples / sr))}
+                  aria-valuenow={Math.round(effTrimEndSample / sr)}
+                  aria-valuetext={`Fim: ${formatSecShort(effTrimEndSample / sr)}`}
                 >
                   <div className="trim-handle-grip">FIM</div>
-                  {trimDrag?.side === "end" && (
-                    <div className="trim-handle-hud">Fim: {formatSecShort(effTrimEndSample / sr)}</div>
-                  )}
                 </div>
               </>
             )}
@@ -1328,51 +1562,15 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
             )}
 
             <svg className="timeline-grid-svg" width={activeWidth} height={totalCanvasHeight}>
-              {preRollMarkers.beats.map((bt, idx) => (
-                <line
-                  key={`prebeat-${idx}`}
-                  x1={px(bt)}
-                  y1={30}
-                  x2={px(bt)}
-                  y2={totalCanvasHeight}
-                  stroke="rgba(245, 158, 11, 0.09)"
-                  strokeWidth={1}
-                />
-              ))}
-              {preRollMarkers.bars.map((m, idx) => (
-                <line
-                  key={`prebar-${idx}`}
-                  x1={px(m.t)}
-                  y1={0}
-                  x2={px(m.t)}
-                  y2={totalCanvasHeight}
-                  stroke="rgba(245, 158, 11, 0.28)"
-                  strokeDasharray="3 3"
-                  strokeWidth={1}
-                />
-              ))}
-              {project.beat_times_quant.map((bt, idx) => (
-                <line
-                  key={`beat-${idx}`}
-                  x1={px(bt)}
-                  y1={30}
-                  x2={px(bt)}
-                  y2={totalCanvasHeight}
-                  stroke="rgba(255,255,255,0.035)"
-                  strokeWidth={1}
-                />
-              ))}
-              {project.bar_start_times_quant.map((bt, idx) => (
-                <line
-                  key={`bar-${idx}`}
-                  x1={px(bt)}
-                  y1={0}
-                  x2={px(bt)}
-                  y2={totalCanvasHeight}
-                  stroke={idx % 4 === 0 ? "rgba(255,255,255,0.14)" : "rgba(255,255,255,0.07)"}
-                  strokeWidth={1}
-                />
-              ))}
+              <TimelineStaticGridSvg
+                width={activeWidth}
+                height={totalCanvasHeight}
+                zoomPps={zoomPps}
+                preRollBeats={preRollMarkers.beats}
+                preRollBars={preRollMarkers.bars}
+                beatTimes={project.beat_times_quant}
+                barTimes={project.bar_start_times_quant}
+              />
               {showClickStopLine && (
                 <line
                   x1={px(effClickStopSec)}
@@ -1485,6 +1683,8 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
                 return (
                   <div
                     key={reg.id}
+                    role={isShow ? undefined : "button"}
+                    tabIndex={isShow ? undefined : 0}
                     className={`region-block ${isSel ? "selected" : ""}`}
                     style={{
                       left,
@@ -1494,6 +1694,13 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
                     }}
                     onClick={() => {
                       if (!isShow) onSelectRegion(reg.id);
+                    }}
+                    onKeyDown={(e) => {
+                      if (isShow) return;
+                      if (e.key === "Enter" || e.key === " ") {
+                        e.preventDefault();
+                        onSelectRegion(reg.id);
+                      }
                     }}
                     title={`${reg.name} · ${reg.target_bpm} BPM · Compassos ${reg.start_bar}–${reg.end_bar - 1}`}
                   >
@@ -1653,17 +1860,19 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
                       <span style={{ position: "relative", zIndex: 1 }}>{countInLabel}</span>
                     </button>
                     {isDragging && (() => {
+                      if (typeof document === "undefined") return null;
                       if (isCountIn && drawSpanInfo) {
                         const crossesBar1 = drag.previewBar < 0 && drawSpanInfo.endBar >= 1;
                         const atLeftEdge = committedLeadInBeats > 0 && drag.previewTimeQuant <= 0.02;
-                        return (
+                        return createPortal(
                           <div
                             className={`cue-drag-hud ${drag.hudBelow ? "below" : ""}`}
                             style={{ left: drag.hudLeft, top: drag.hudTop }}
                           >
                             Contagem: {drag.previewBar}:{drag.previewBeat} → {drawSpanInfo.endBar}:{drawSpanInfo.endBeat} ({spanBeatsVal} tempos{crossesBar1 ? " · cruza compasso 1" : ""})
                             {atLeftEdge ? ' · Arraste "INÍCIO" para abrir mais compassos' : ""}
-                          </div>
+                          </div>,
+                          document.body
                         );
                       }
                       const speakSnap = quantTimeToSnappedBarBeat(
@@ -1673,13 +1882,14 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
                         0,
                         committedLeadInBeats
                       );
-                      return (
+                      return createPortal(
                         <div
                           className={`cue-drag-hud ${drag.hudBelow ? "below" : ""}`}
                           style={{ left: drag.hudLeft, top: drag.hudTop }}
                         >
                           Compasso {drag.previewBar} · Tempo {drag.previewBeat} (fala {speakSnap.event_bar}:{speakSnap.event_beat})
-                        </div>
+                        </div>,
+                        document.body
                       );
                     })()}
                   </React.Fragment>
@@ -1707,35 +1917,102 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
               );
             })}
 
-            {canDragClickStop && (
+            {canDragClickStop && draftClick && (
               <div
                 className={`timeline-click-stop-handle ${clickStopDrag ? "dragging" : ""}`}
                 style={{ left: Math.max(0, Math.min(activeWidth, px(effClickStopSec))), height: totalCanvasHeight }}
+                tabIndex={0}
                 onPointerDown={handleClickStopDown}
                 onPointerMove={handleClickStopMove}
                 onPointerUp={handleClickStopUp}
                 onPointerCancel={handleClickStopUp}
                 onClick={(e) => e.stopPropagation()}
+                onKeyDown={(e) => {
+                  if (!onChangeClick) return;
+                  if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+                  e.preventDefault();
+                  e.stopPropagation();
+                  const stepSec = e.shiftKey ? firstBeatDur * nBeats : firstBeatDur;
+                  const nextSec = Math.max(
+                    0,
+                    Math.min(project.total_duration_sec, effClickStopSec + (e.key === "ArrowLeft" ? -stepSec : stepSec))
+                  );
+                  const snapped = quantTimeToSnappedBarBeat(nextSec, project.regions, project.total_duration_sec, 0);
+                  onClickGestureStart?.();
+                  onChangeClick({
+                    ...draftClick,
+                    stop_before_tail: true,
+                    manual_stop_bar: snapped.event_bar,
+                    manual_stop_beat: snapped.event_beat,
+                  });
+                  onClickGestureEnd?.("Ajustar fim do Click");
+                }}
                 title={clickStopHudText}
                 role="slider"
                 aria-label="Fim do Click"
+                aria-valuemin={0}
+                aria-valuemax={Math.max(1, Math.round(project.total_duration_sec))}
+                aria-valuenow={Math.round(effClickStopSec)}
+                aria-valuetext={clickStopHudText}
               >
-                <div className="click-stop-grip">FIM CLICK</div>
-                {clickStopDrag && (
-                  <div className={`trim-handle-hud ${px(effClickStopSec) < 120 ? "align-left" : ""}`}>
-                    {clickStopHudText}
-                  </div>
-                )}
+                <div className="click-stop-grip" style={{ top: 130 + cuesLaneHeight }}>FIM CLICK</div>
               </div>
             )}
 
-            <div className="playhead-line" style={{ transform: `translateX(${px(currentTime)}px)` }}>
+            <div
+              ref={playheadElRef}
+              className="playhead-line"
+              style={{ transform: `translateX(${px(currentTime)}px)` }}
+            >
               <div className="playhead-cap" />
             </div>
             </div>
           </div>
         </div>
       </div>
+
+      {typeof document !== "undefined" && (trimDrag || clickStopDrag) && (() => {
+        const scRect = scrollRef.current?.getBoundingClientRect();
+        const scLeft = scrollRef.current?.scrollLeft ?? leftRunwayPx;
+        if (!scRect) return null;
+        if (trimDrag) {
+          const canvasX = trimDrag.side === "start" ? draftStartCanvasX : draftEndCanvasX;
+          const rawLeft = scRect.left + canvasX - scLeft;
+          const clampedLeft = Math.max(scRect.left + 84, Math.min(scRect.right - 84, rawLeft));
+          const top = Math.max(8, scRect.top + 26);
+          const hudText =
+            trimDrag.side === "start"
+              ? startHudLabel
+              : `Fim: ${formatSecShort(effTrimEndSample / sr)}`;
+          return createPortal(
+            <div
+              className="trim-handle-hud"
+              style={{ left: clampedLeft, top }}
+            >
+              {hudText}
+            </div>,
+            document.body
+          );
+        }
+        if (clickStopDrag) {
+          const rawLeft = scRect.left + leftRunwayPx + Math.max(0, Math.min(activeWidth, px(effClickStopSec))) - scLeft;
+          const clampedLeft = Math.max(scRect.left + 84, Math.min(scRect.right - 84, rawLeft));
+          const top = Math.max(8, scRect.top + 26);
+          return createPortal(
+            <div
+              className="trim-handle-hud"
+              style={{ left: clampedLeft, top }}
+            >
+              {clickStopHudText}
+            </div>,
+            document.body
+          );
+        }
+        return null;
+      })()}
     </section>
   );
 };
+
+export const TimelineWorkspace = React.memo(TimelineWorkspaceInner);
+TimelineWorkspace.displayName = "TimelineWorkspace";

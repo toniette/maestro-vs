@@ -104,12 +104,13 @@ def detect_conservative_trim_bounds(full_audio: np.ndarray, sr: int) -> TrimAnal
     n_frames = len(rms_db)
 
     p90_db = float(np.percentile(rms_db, 90))
-    if p90_db <= DIGITAL_SILENCE_DB + 3.0:
+    if not np.isfinite(p90_db) or p90_db <= DIGITAL_SILENCE_DB + 3.0:
+        min_db = float(np.min(rms_db)) if rms_db.size and np.all(np.isfinite(rms_db)) else DIGITAL_SILENCE_DB
         return TrimAnalysis(
             auto_start_sample=0,
             auto_end_sample=n_samples,
-            head_floor_db=round(float(np.min(rms_db)), 2),
-            tail_floor_db=round(float(np.min(rms_db)), 2),
+            head_floor_db=round(min_db, 2),
+            tail_floor_db=round(min_db, 2),
             confidence=0.0,
             bailout_reason="all_silent",
         )
@@ -272,7 +273,7 @@ def resolve_effective_trim(
     start = int(analysis.auto_start_sample) if analysis else 0
     end = (
         int(analysis.auto_end_sample)
-        if (analysis and analysis.auto_end_sample is not None)
+        if (analysis and analysis.auto_end_sample is not None and int(analysis.auto_end_sample) > 0)
         else total
     )
     start = max(0, min(total - 1, start))
@@ -395,8 +396,14 @@ def detect_tail_click_stop_sample(
         else:
             break
 
-    # Include the final hit beat itself (+1 small safety margin so downbeat click actually fires)
+    # Include the final hit beat itself (+ safety margin so downbeat & 2x off-beat clicks fire)
     # and stop before the following decaying beat.
     stop_beat_idx = min(len(beat_samples) - 1, last_active_idx)
-    stop_sample = beat_samples[stop_beat_idx] + min(int(0.06 * sr), max(1, (total_target_samples - beat_samples[stop_beat_idx]) // 2))
+    last_reg = regions[-1]
+    last_mult = float(getattr(last_reg, "click_multiplier", 1.0) or 1.0)
+    base_margin = int(0.06 * sr)
+    if last_mult >= 2.0:
+        last_beat_dur = 60.0 / max(30.0, float(last_reg.target_bpm))
+        base_margin = max(base_margin, int(round(0.5 * last_beat_dur * sr)) + int(0.06 * sr))
+    stop_sample = beat_samples[stop_beat_idx] + min(base_margin, max(1, (total_target_samples - beat_samples[stop_beat_idx]) // 2))
     return int(max(lead_in_samples, min(total_target_samples, stop_sample)))

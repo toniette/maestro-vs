@@ -151,6 +151,7 @@ export function computeVsMuteToggle(
         pan: tr.default_pan,
         muted: tr.muted ?? false,
         solo: false,
+        mono: false,
       };
       snapshot[tr.id] = Boolean(cur.muted);
       nextMix[tr.id] = { ...cur, muted: true };
@@ -167,6 +168,7 @@ export function computeVsMuteToggle(
       pan: tr.default_pan,
       muted: tr.muted ?? false,
       solo: false,
+      mono: false,
     };
     const nextMuted = canRestoreSnapshot ? Boolean(prevSnapshot![tr.id]) : false;
     nextMix[tr.id] = { ...cur, muted: nextMuted };

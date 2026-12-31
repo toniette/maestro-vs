@@ -104,8 +104,8 @@ def test_wasm_vs_native_ctypes_parity(tmp_path: Path):
             bands=[
                 EqBandParams(hz=100.0, gain_db=15.0, q=0.7, filter_type="low_shelf"),
                 EqBandParams(hz=400.0, gain_db=0.0, q=2.0, filter_type="notch"),
-                EqBandParams(hz=1200.0, gain_db=-16.0, q=1.4, filter_type="bell"),
-                EqBandParams(hz=6500.0, gain_db=18.0, q=0.7, filter_type="high_shelf"),
+                EqBandParams(hz=1200.0, gain_db=-24.0, q=1.4, filter_type="bell"),
+                EqBandParams(hz=6500.0, gain_db=24.0, q=0.7, filter_type="high_shelf"),
             ],
         ),
         gate=GateParams(enabled=True, threshold_db=-42.0, range_db=-12.0),
@@ -127,8 +127,8 @@ def test_wasm_vs_native_ctypes_parity(tmp_path: Path):
             bands=[
                 EqBandParams(hz=100.0, gain_db=12.0, q=0.7, filter_type="low_shelf"),
                 EqBandParams(hz=400.0, gain_db=0.0, q=1.8, filter_type="notch"),
-                EqBandParams(hz=1800.0, gain_db=-14.0, q=0.8, filter_type="bell"),
-                EqBandParams(hz=6500.0, gain_db=18.0, q=0.7, filter_type="high_shelf"),
+                EqBandParams(hz=1800.0, gain_db=-24.0, q=0.8, filter_type="bell"),
+                EqBandParams(hz=6500.0, gain_db=24.0, q=0.7, filter_type="high_shelf"),
             ],
         ),
         bus_comp=MasterBusCompParams(
@@ -144,10 +144,12 @@ def test_wasm_vs_native_ctypes_parity(tmp_path: Path):
         ),
         mb_enabled=True,
         mb_auto_makeup=True,
-        mb_f_low_hz=200.0,
-        mb_f_high_hz=2500.0,
+        mb_f_low_hz=160.0,
+        mb_f_mid_hz=800.0,
+        mb_f_high_hz=3500.0,
         band_low=MasterBandParams(threshold_db=-10.0, ratio=4.0, attack_ms=12.0, release_ms=140.0),
-        band_mid=MasterBandParams(threshold_db=-10.0, ratio=4.0, attack_ms=8.0, release_ms=110.0),
+        band_mid=MasterBandParams(threshold_db=-10.0, ratio=4.0, attack_ms=9.0, release_ms=120.0),
+        band_high_mid=MasterBandParams(threshold_db=-10.0, ratio=4.0, attack_ms=6.0, release_ms=95.0),
         band_high=MasterBandParams(threshold_db=-10.0, ratio=4.0, attack_ms=4.0, release_ms=80.0),
         limiter_enabled=True,
         limiter_ceiling_dbtp=-1.0,
@@ -193,7 +195,7 @@ const cfg = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
 const bytes = fs.readFileSync(cfg.wasmPath);
 const { instance } = await WebAssembly.instantiate(bytes, {});
 const ex = instance.exports;
-if (ex.maestro_dsp_abi_version() !== 8) throw new Error("ABI mismatch");
+if (ex.maestro_dsp_abi_version() !== 9) throw new Error("ABI mismatch");
 
 const inL = new Float32Array(fs.readFileSync(cfg.inL).buffer.slice(0));
 const inR = new Float32Array(fs.readFileSync(cfg.inR).buffer.slice(0));
@@ -454,3 +456,110 @@ def test_legacy_eq_migration_and_hash_continuity():
     })
     assert compute_track_dsp_hash({"guitar": t_def}) == compute_track_dsp_hash({"guitar": t_explicit_def})
     assert compute_track_dsp_hash({"guitar": t_def}) != compute_track_dsp_hash({"guitar": t_custom})
+
+
+def test_polish_tune_hz_normalization_and_hash_parity():
+    p_zero = TrackDspSettings(enabled=True, polish=PolimentoParams(enabled=True, amount=0.5, tune_hz=0.0))
+    p_tiny = TrackDspSettings(enabled=True, polish=PolimentoParams(enabled=True, amount=0.5, tune_hz=0.5))
+    p_dead = TrackDspSettings(enabled=True, polish=PolimentoParams(enabled=True, amount=0.5, tune_hz=500.0))
+    assert p_tiny.polish.tune_hz == 0.0
+    assert p_dead.polish.tune_hz == 0.0
+    assert compute_track_dsp_hash({"drums": p_zero}) == compute_track_dsp_hash({"drums": p_tiny})
+    assert compute_track_dsp_hash({"drums": p_zero}) == compute_track_dsp_hash({"drums": p_dead})
+
+    p_low = TrackDspSettings(enabled=True, polish=PolimentoParams(enabled=True, amount=0.5, tune_hz=850.0))
+    p_1k = TrackDspSettings(enabled=True, polish=PolimentoParams(enabled=True, amount=0.5, tune_hz=1000.0))
+    assert p_low.polish.tune_hz == 1000.0
+    assert compute_track_dsp_hash({"drums": p_low}) == compute_track_dsp_hash({"drums": p_1k})
+
+    p_valid = TrackDspSettings(enabled=True, polish=PolimentoParams(enabled=True, amount=0.5, tune_hz=3200.0))
+    assert p_valid.polish.tune_hz == 3200.0
+
+
+def test_non_destructive_bypass_flags_preserve_values_and_wire_sentinels():
+    from maestro_engine.dsp_contract_gen import MASTER_IDX, STRIP_IDX
+    from maestro_engine.show_plans import ShowPlan
+
+    # Legacy inference when booleans are omitted
+    leg_eq = EqParams.model_validate({"enabled": True, "hpf_hz": 120.0, "lpf_hz": 20000.0, "sat_drive": 0.4})
+    assert leg_eq.hpf_enabled is True
+    assert leg_eq.lpf_enabled is False
+    assert leg_eq.sat_enabled is True
+
+    # Explicit disable preserves values in model dump while emitting wire sentinels
+    t_off = TrackDspSettings(
+        enabled=True,
+        eq=EqParams(
+            enabled=True,
+            hpf_enabled=False,
+            hpf_hz=120.0,
+            lpf_enabled=False,
+            lpf_hz=8000.0,
+            sat_enabled=False,
+            sat_drive=0.55,
+        ),
+    )
+    t_on = TrackDspSettings(
+        enabled=True,
+        eq=EqParams(
+            enabled=True,
+            hpf_enabled=True,
+            hpf_hz=120.0,
+            lpf_enabled=True,
+            lpf_hz=8000.0,
+            sat_enabled=True,
+            sat_drive=0.55,
+        ),
+    )
+    assert t_off.eq.hpf_hz == 120.0
+    assert t_off.eq.lpf_hz == 8000.0
+    assert t_off.eq.sat_drive == 0.55
+    assert compute_track_dsp_hash({"guitar": t_off}) != compute_track_dsp_hash({"guitar": t_on})
+    arr_off = t_off.to_strip_param_array("guitar")
+    assert arr_off[STRIP_IDX["EQ_HPF_HZ"]] == 20.0
+    assert arr_off[STRIP_IDX["EQ_LPF_HZ"]] == 20000.0
+    assert arr_off[STRIP_IDX["EQ_SAT_DRIVE"]] == 0.0
+    arr_on = t_on.to_strip_param_array("guitar")
+    assert arr_on[STRIP_IDX["EQ_HPF_HZ"]] == 120.0
+    assert arr_on[STRIP_IDX["EQ_LPF_HZ"]] == 8000.0
+    assert arr_on[STRIP_IDX["EQ_SAT_DRIVE"]] == 0.55
+
+    # Master Tape Mono Bass and Bus Comp SC HPF bypass
+    m = MasterChainSettings(
+        enabled=True,
+        tape=MasterTapeParams(enabled=True, mono_bass_enabled=False, mono_bass_hz=140.0),
+        eq=MasterEqParams(enabled=True, hpf_enabled=False, hpf_hz=60.0, lpf_enabled=False, lpf_hz=14000.0),
+        bus_comp=MasterBusCompParams(enabled=True, sc_hpf_enabled=False, sc_hpf_hz=95.0),
+    )
+    assert m.tape.mono_bass_hz == 140.0
+    assert m.bus_comp.sc_hpf_hz == 95.0
+    m_arr = m.to_master_param_array()
+    assert m_arr[MASTER_IDX["MONO_BASS_HZ"]] == 20.0
+    assert m_arr[MASTER_IDX["BUS_COMP_SC_HPF_HZ"]] == 20.0
+    assert m_arr[MASTER_IDX["EQ_HPF_HZ"]] == 20.0
+    assert m_arr[MASTER_IDX["EQ_LPF_HZ"]] == 20000.0
+
+    # ShowPlan preserves target_lufs_saved while target_lufs is None
+    plan = ShowPlan(name="Test Show", target_lufs=None, target_lufs_saved=-16.5)
+    assert plan.target_lufs is None
+    assert plan.target_lufs_saved == -16.5
+
+
+def test_eq_filter_slopes_persist_and_serialize_incl_48db():
+    from maestro_engine.dsp_contract_gen import MASTER_IDX, STRIP_IDX
+
+    expected = [("6db", "6db", 0), ("12db", "12db", 1), ("lr12", "12db", 1), ("18db", "18db", 3), ("24db", "24db", 4), ("lr24", "24db", 4), ("36db", "36db", 7), ("48db", "48db", 6)]
+    for raw_s, canon_s, wire_code in expected:
+        t = TrackDspSettings(enabled=True, eq=EqParams(enabled=True, hpf_enabled=True, hpf_hz=120.0, hpf_slope=raw_s, lpf_enabled=True, lpf_hz=8000.0, lpf_slope=raw_s))
+        assert t.eq.hpf_slope == canon_s
+        assert t.eq.lpf_slope == canon_s
+        t_arr = t.to_strip_param_array("guitar")
+        assert t_arr[STRIP_IDX["EQ_HPF_SLOPE"]] == float(wire_code)
+        assert t_arr[STRIP_IDX["EQ_LPF_SLOPE"]] == float(wire_code)
+
+        m = MasterChainSettings(enabled=True, eq=MasterEqParams(enabled=True, hpf_enabled=True, hpf_hz=80.0, hpf_slope=raw_s, lpf_enabled=True, lpf_hz=12000.0, lpf_slope=raw_s))
+        assert m.eq.hpf_slope == canon_s
+        assert m.eq.lpf_slope == canon_s
+        m_arr = m.to_master_param_array()
+        assert m_arr[MASTER_IDX["EQ_HPF_SLOPE"]] == float(wire_code)
+        assert m_arr[MASTER_IDX["EQ_LPF_SLOPE"]] == float(wire_code)

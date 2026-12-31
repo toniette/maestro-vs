@@ -24,25 +24,34 @@ def load_audio_stereo(path: str | Path, sr: int = 44100) -> Tuple[np.ndarray, in
                 data = np.repeat(data, 2, axis=1)
             elif data.shape[1] > 2:
                 data = data[:, :2]
-            return data.T.astype(np.float32), actual_sr
+            return np.ascontiguousarray(data.T, dtype=np.float32), actual_sr
     except Exception:
         pass
 
     # Universal high-quality decode & resample via ffmpeg
-    with tempfile.NamedTemporaryFile(suffix=".wav", delete=True) as tmp:
+    tmp_path: Optional[Path] = None
+    try:
+        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
+            tmp_path = Path(tmp.name)
         cmd = [
             "ffmpeg", "-y", "-v", "error",
             "-i", str(path),
             "-ac", "2",
             "-ar", str(sr),
             "-c:a", "pcm_f32le",
-            tmp.name,
+            str(tmp_path),
         ]
-        proc = subprocess.run(cmd, capture_output=True, text=True)
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
         if proc.returncode != 0:
             raise RuntimeError(f"Erro ao decodificar áudio via ffmpeg: {proc.stderr.strip()}")
-        data, actual_sr = sf.read(tmp.name, dtype="float32", always_2d=True)
-        return data.T.astype(np.float32), actual_sr
+        data, actual_sr = sf.read(str(tmp_path), dtype="float32", always_2d=True)
+        return np.ascontiguousarray(data.T, dtype=np.float32), actual_sr
+    finally:
+        if tmp_path is not None and tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
 
 
 def save_audio_wav(

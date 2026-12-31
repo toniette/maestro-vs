@@ -36,7 +36,7 @@ export const SHORTCUT_GROUPS: ShortcutGroup[] = [
       { id: "mute_vocals", keys: "V", comboIds: ["v"], scope: "global", label: "Silenciar / Ativar Voz" },
       { id: "stage_split", keys: "P", comboIds: ["p"], scope: "global", label: "Saída de palco (E/D)" },
       { id: "pan_center", keys: "Shift + P", comboIds: ["shift+p"], scope: "global", label: "Centralizar balanço" },
-      { id: "alt_reset", keys: "Alt + Clique", comboIds: ["alt+click"], scope: "timeline", label: "Restaurar volume (0dB) ou balanço (C)" },
+      { id: "alt_reset", keys: "Alt + Clique", comboIds: ["alt+click"], scope: "timeline", label: "Restaurar volume (0 dB) ou balanço (C)" },
     ],
   },
   {
@@ -62,6 +62,7 @@ export const SHORTCUT_GROUPS: ShortcutGroup[] = [
       { id: "tab_cues", keys: "2", comboIds: ["2"], scope: "studio", label: "Aba Regência" },
       { id: "tab_export", keys: "3", comboIds: ["3"], scope: "studio", label: "Aba Saída" },
       { id: "toggle_mode", keys: "M", comboIds: ["m"], scope: "global", label: "Alternar Estúdio ↔ Show (parado)" },
+      { id: "toggle_master_rack", keys: "Shift + M", comboIds: ["shift+m"], scope: "global", label: "Abrir / Fechar Painel Master" },
       { id: "show_prev", keys: "↑ / [", comboIds: ["arrowup", "["], scope: "show", label: "Música anterior (Modo Show)" },
       { id: "show_next", keys: "↓ / ]", comboIds: ["arrowdown", "]"], scope: "show", label: "Próxima música (Modo Show)" },
       { id: "open_import", keys: "Ctrl + O", comboIds: ["mod+o"], scope: "global", label: "Nova música (Importar)" },
@@ -69,6 +70,19 @@ export const SHORTCUT_GROUPS: ShortcutGroup[] = [
     ],
   },
 ];
+
+export const SHORTCUT_BY_ID: Record<string, ShortcutItem> = Object.fromEntries(
+  SHORTCUT_GROUPS.flatMap((group) => group.items.map((item) => [item.id, item]))
+);
+
+export function getShortcutKeys(id: string): string {
+  return SHORTCUT_BY_ID[id]?.keys ?? "";
+}
+
+export function withShortcut(text: string, id: string): string {
+  const keys = getShortcutKeys(id);
+  return keys ? `${text} (${keys})` : text;
+}
 
 export function findShortcutConflicts(groups: ShortcutGroup[] = SHORTCUT_GROUPS): string[] {
   const seen = new Map<string, ShortcutItem>();

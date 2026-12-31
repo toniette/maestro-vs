@@ -36,24 +36,64 @@ export function InsertRackChain<T extends string>({
   const [dragIdx, setDragIdx] = useState<number | null>(null);
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
   const [liveMsg, setLiveMsg] = useState("");
-  const dragStateRef = useRef<{ fromIdx: number; hoverIdx: number } | null>(null);
+
+  const dragStateRef = useRef<{
+    pointerId: number;
+    fromId: T;
+    hoverIdx: number;
+  } | null>(null);
+  const cleanupRef = useRef<(() => void) | null>(null);
+
+  const orderRef = useRef(order);
+  orderRef.current = order;
+  const disabledRef = useRef(disabled);
+  disabledRef.current = disabled;
+  const onReorderRef = useRef(onReorder);
+  onReorderRef.current = onReorder;
 
   const commitMove = (fromIdx: number, toIdx: number) => {
-    if (disabled || fromIdx === toIdx || fromIdx < 0 || toIdx < 0 || toIdx >= order.length) return;
-    const next = [...order];
+    const curOrder = orderRef.current;
+    if (disabledRef.current || fromIdx === toIdx || fromIdx < 0 || toIdx < 0 || toIdx >= curOrder.length) {
+      return;
+    }
+    const next = [...curOrder];
     const [moved] = next.splice(fromIdx, 1);
     next.splice(toIdx, 0, moved);
     setLiveMsg(`Módulo movido para a posição ${toIdx + 1}`);
-    onReorder(next);
+    onReorderRef.current(next);
+  };
+
+  const stopDrag = () => {
+    cleanupRef.current?.();
+    cleanupRef.current = null;
+    dragStateRef.current = null;
+    setDragIdx(null);
+    setHoverIdx(null);
   };
 
   useEffect(() => {
-    if (dragIdx === null) return;
+    return () => {
+      cleanupRef.current?.();
+      cleanupRef.current = null;
+      dragStateRef.current = null;
+    };
+  }, []);
+
+  const startDrag = (fromId: T, fromIdx: number) => (e: React.PointerEvent<HTMLButtonElement>) => {
+    if (disabledRef.current || e.button !== 0 || dragStateRef.current) return;
+    e.preventDefault();
+    e.stopPropagation();
+
+    dragStateRef.current = { pointerId: e.pointerId, fromId, hoverIdx: fromIdx };
+    setDragIdx(fromIdx);
+    setHoverIdx(fromIdx);
+
     const onMove = (ev: PointerEvent) => {
       const ds = dragStateRef.current;
-      if (!ds) return;
+      if (!ds || ev.pointerId !== ds.pointerId) return;
+      const curOrder = orderRef.current;
       let target: number | null = null;
-      for (let i = 0; i < order.length; i++) {
+      for (let i = 0; i < curOrder.length; i++) {
         const el = slotRefs.current[i];
         if (!el) continue;
         const rect = el.getBoundingClientRect();
@@ -69,7 +109,7 @@ export function InsertRackChain<T extends string>({
       }
       if (target === null) {
         let bestDist = Infinity;
-        for (let i = 0; i < order.length; i++) {
+        for (let i = 0; i < curOrder.length; i++) {
           const el = slotRefs.current[i];
           if (!el) continue;
           const rect = el.getBoundingClientRect();
@@ -87,37 +127,47 @@ export function InsertRackChain<T extends string>({
         setHoverIdx(target);
       }
     };
-    const onUp = () => {
+
+    const onUp = (ev: PointerEvent) => {
       const ds = dragStateRef.current;
-      dragStateRef.current = null;
-      setDragIdx(null);
-      setHoverIdx(null);
-      if (ds && ds.fromIdx !== ds.hoverIdx) {
-        commitMove(ds.fromIdx, ds.hoverIdx);
+      if (!ds || ev.pointerId !== ds.pointerId) return;
+      const fromResolved = orderRef.current.indexOf(ds.fromId);
+      const targetIdx = ds.hoverIdx;
+      stopDrag();
+      if (fromResolved !== -1 && fromResolved !== targetIdx) {
+        commitMove(fromResolved, targetIdx);
       }
     };
-    const onCancel = () => {
-      dragStateRef.current = null;
-      setDragIdx(null);
-      setHoverIdx(null);
+
+    const onCancel = (ev?: Event) => {
+      if (ev && "pointerId" in ev) {
+        const ds = dragStateRef.current;
+        if (ds && (ev as PointerEvent).pointerId !== ds.pointerId) return;
+      }
+      stopDrag();
     };
+
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape" && !ev.shiftKey) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        stopDrag();
+      }
+    };
+
     window.addEventListener("pointermove", onMove);
     window.addEventListener("pointerup", onUp);
     window.addEventListener("pointercancel", onCancel);
-    return () => {
+    window.addEventListener("blur", onCancel);
+    window.addEventListener("keydown", onKeyDown, true);
+
+    cleanupRef.current = () => {
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
       window.removeEventListener("pointercancel", onCancel);
+      window.removeEventListener("blur", onCancel);
+      window.removeEventListener("keydown", onKeyDown, true);
     };
-  });
-
-  const startDrag = (fromIdx: number) => (e: React.PointerEvent<HTMLButtonElement>) => {
-    if (disabled || e.button !== 0) return;
-    e.preventDefault();
-    e.stopPropagation();
-    dragStateRef.current = { fromIdx, hoverIdx: fromIdx };
-    setDragIdx(fromIdx);
-    setHoverIdx(fromIdx);
   };
 
   const renderSlot = (id: T, idx: number) => {
@@ -136,7 +186,7 @@ export function InsertRackChain<T extends string>({
           canMoveNext: idx < order.length - 1,
           onMovePrev: () => commitMove(idx, idx - 1),
           onMoveNext: () => commitMove(idx, idx + 1),
-          onDragHandlePointerDown: startDrag(idx),
+          onDragHandlePointerDown: startDrag(id, idx),
         })}
       </div>
     );

@@ -90,4 +90,104 @@ describe("MidiController", () => {
     ctrl.dispose();
     expect(fakeInput.onmidimessage).toBeNull();
   });
+
+  it("validates localStorage mappings, handles async init/dispose race, releases momentary holds on disconnect, and ignores orphaned falling edges", async () => {
+    const store = new Map<string, string>();
+    const fakeStorage = {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => { store.set(k, v); },
+      removeItem: (k: string) => { store.delete(k); },
+      clear: () => store.clear(),
+    } as unknown as Storage;
+    const origStorage = globalThis.localStorage;
+    Object.defineProperty(globalThis, "localStorage", { value: fakeStorage, configurable: true });
+
+    try {
+      // Corrupt & mixed storage entries must be filtered safely without crashing handleRawMessage
+      store.set(
+        "maestro_midi_mappings_v1",
+        JSON.stringify([
+          null,
+          42,
+          { action: "invalid_action", deviceId: null, channel: 0, msgType: "cc", control: 64 },
+          { action: "play_pause", deviceId: null, channel: 99, msgType: "cc", control: 64 },
+          { action: "play_pause", deviceId: null, channel: 0, msgType: "bad", control: 64 },
+          { action: "play_pause", deviceId: null, channel: 0, msgType: "cc", control: 200 },
+          { action: "toggle_section_loop", deviceId: null, channel: 0, msgType: "cc", control: 64, triggerMode: "momentary" },
+          { action: "next_song", deviceId: null, channel: 0, msgType: "cc", control: 65 },
+        ])
+      );
+
+      const fired: Array<{ action: string; edge: string }> = [];
+      const ctrl = new MidiController({
+        onAction: (action, edge) => fired.push({ action, edge }),
+      });
+      expect(ctrl.getMappings()).toHaveLength(2);
+
+      // Falling edge without an active momentary hold (e.g. bounce-suppressed rising) must NOT fire
+      ctrl.handleRawMessage("dev1", [0xb0, 64, 127], 1000); // rising -> active
+      ctrl.handleRawMessage("dev1", [0xb0, 64, 0], 1020);   // falling -> released
+      ctrl.handleRawMessage("dev1", [0xb0, 64, 127], 1050); // <100ms bounce suppressed -> NOT active
+      ctrl.handleRawMessage("dev1", [0xb0, 64, 0], 1080);   // must NOT fire falling!
+      expect(fired).toEqual([
+        { action: "toggle_section_loop", edge: "rising" },
+        { action: "toggle_section_loop", edge: "falling" },
+      ]);
+
+      // CC=127-only pedal taps trigger again after 100ms bounce window without needing CC=0
+      ctrl.handleRawMessage("dev1", [0xb0, 65, 127], 2000);
+      ctrl.handleRawMessage("dev1", [0xb0, 65, 127], 2200);
+      expect(fired.filter((f) => f.action === "next_song")).toHaveLength(2);
+
+      // Disconnecting a device while momentary hold is active releases it & prunes ccPrevValues
+      const fakeInput = {
+        id: "dev1",
+        name: "Pedal",
+        state: "connected",
+        onmidimessage: null as null | ((e: unknown) => void),
+      };
+      const fakeAccess = {
+        inputs: new Map([["dev1", fakeInput]]),
+        onstatechange: null as null | (() => void),
+      };
+      ctrl.attachAccessForTest(fakeAccess);
+      ctrl.handleRawMessage("dev1", [0xb0, 64, 127], 3000); // hold active
+      fakeInput.state = "disconnected";
+      fakeAccess.onstatechange?.();
+      expect(fired[fired.length - 1]).toEqual({ action: "toggle_section_loop", edge: "falling" });
+
+      // Async init() race: dispose() before requestMIDIAccess resolves must leave zero zombie listeners
+      let resolveAccess!: (acc: typeof fakeAccess) => void;
+      const origNav = globalThis.navigator;
+      Object.defineProperty(globalThis, "navigator", {
+        value: {
+          requestMIDIAccess: () =>
+            new Promise((r) => {
+              resolveAccess = r;
+            }),
+        },
+        configurable: true,
+      });
+      try {
+        const raceCtrl = new MidiController({ onAction: vi.fn() });
+        const initPromise = raceCtrl.init();
+        raceCtrl.dispose();
+        const lateInput = { id: "late", name: "Late", state: "connected", onmidimessage: null };
+        const lateAccess = {
+          inputs: new Map([["late", lateInput]]),
+          onstatechange: null,
+        };
+        resolveAccess(lateAccess as unknown as typeof fakeAccess);
+        expect(await initPromise).toBe(false);
+        expect(lateInput.onmidimessage).toBeNull();
+        expect(lateAccess.onstatechange).toBeNull();
+      } finally {
+        Object.defineProperty(globalThis, "navigator", { value: origNav, configurable: true });
+      }
+
+      ctrl.dispose();
+    } finally {
+      Object.defineProperty(globalThis, "localStorage", { value: origStorage, configurable: true });
+    }
+  });
 });

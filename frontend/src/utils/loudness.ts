@@ -54,3 +54,70 @@ export function formatLufsBadge(
   }
   return `${lufsStr} LUFS`;
 }
+
+export interface EffectiveLoudness {
+  loudnessLufs: number | null;
+  truePeakDb: number | null;
+}
+
+/**
+ * Resolves the best available integrated loudness & true peak for a project:
+ * 1. Fresh post-DSP measurement (`!processed_loudness_dirty && processed_loudness_lufs != null`).
+ * 2. Raw project measurement (`loudness_lufs`).
+ * 3. Last-known post-DSP measurement if raw is missing, preventing trim drop to 0 dB while refreshing.
+ */
+export function resolveProjectEffectiveLoudness(
+  project:
+    | {
+        loudness_lufs?: number | null;
+        true_peak_db?: number | null;
+        processed_loudness_lufs?: number | null;
+        processed_true_peak_db?: number | null;
+        processed_loudness_dirty?: boolean;
+      }
+    | null
+    | undefined
+): EffectiveLoudness {
+  if (!project) {
+    return { loudnessLufs: null, truePeakDb: null };
+  }
+  const hasProc =
+    project.processed_loudness_lufs !== null &&
+    project.processed_loudness_lufs !== undefined &&
+    Number.isFinite(project.processed_loudness_lufs);
+  const procPeak =
+    project.processed_true_peak_db !== null &&
+    project.processed_true_peak_db !== undefined &&
+    Number.isFinite(project.processed_true_peak_db)
+      ? project.processed_true_peak_db
+      : null;
+  const rawLufs =
+    project.loudness_lufs !== null &&
+    project.loudness_lufs !== undefined &&
+    Number.isFinite(project.loudness_lufs)
+      ? project.loudness_lufs
+      : null;
+  const rawPeak =
+    project.true_peak_db !== null &&
+    project.true_peak_db !== undefined &&
+    Number.isFinite(project.true_peak_db)
+      ? project.true_peak_db
+      : null;
+
+  if (!project.processed_loudness_dirty && hasProc) {
+    return {
+      loudnessLufs: project.processed_loudness_lufs as number,
+      truePeakDb: procPeak ?? rawPeak,
+    };
+  }
+  if (rawLufs !== null) {
+    return { loudnessLufs: rawLufs, truePeakDb: rawPeak };
+  }
+  if (hasProc) {
+    return {
+      loudnessLufs: project.processed_loudness_lufs as number,
+      truePeakDb: procPeak ?? rawPeak,
+    };
+  }
+  return { loudnessLufs: null, truePeakDb: null };
+}

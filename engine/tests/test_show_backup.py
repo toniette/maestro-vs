@@ -193,3 +193,31 @@ def test_show_backup_roundtrips_track_dsp_master_chain_and_stage_output_mode(tmp
     dst_proj = json.loads((dst_projs / dst_pid / "project.json").read_text(encoding="utf-8"))
     assert dst_proj["track_dsp"]["drums"]["polish"]["amount"] == pytest.approx(0.55)
     assert dst_proj["track_dsp"]["drums"]["customized"] is True
+
+
+def test_show_backup_rejects_unlisted_extra_file_and_bad_ids(tmp_path: Path):
+    src_shows = tmp_path / "src_shows"
+    src_projs = tmp_path / "src_projs"
+    dst_shows = tmp_path / "dst_shows"
+    dst_projs = tmp_path / "dst_projs"
+
+    _make_song(src_projs, "vs_sec1", "Sec Song", ["click"])
+    save_show_plan(
+        ShowPlan(show_id="show_sec1", name="Sec", items=[ShowSongItem(project_id="vs_sec1", cached_title="Sec Song")]),
+        src_shows,
+    )
+    ok_zip = tmp_path / "ok.maestroshow.zip"
+    export_show_backup("show_sec1", "metadata", ok_zip, src_shows, src_projs)
+
+    # Extra unhashed file omitted from manifest.json["files"] must be rejected
+    extra_zip = tmp_path / "extra.maestroshow.zip"
+    with zipfile.ZipFile(ok_zip, "r") as zin, zipfile.ZipFile(extra_zip, "w") as zout:
+        for info in zin.infolist():
+            zout.writestr(info.filename, zin.read(info.filename))
+        zout.writestr("projects/vs_sec1/sneaky.json", "{}")
+    with pytest.raises(ValueError, match="manifesto"):
+        import_show_backup(extra_zip, dst_shows, dst_projs)
+
+    # Cross-show backup download rejected
+    client = TestClient(server_mod.app)
+    assert client.get("/api/shows/show_a/backups/show_b_12345678.maestroshow.zip").status_code == 403

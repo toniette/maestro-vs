@@ -57,9 +57,9 @@ describe("EditableSlider parsers", () => {
     expect(snapTrackDb(-5)).toBe(-6);
     expect(snapTrackDb(-75)).toBe(-60);
 
-    expect(formatTrackDb(0)).toBe("0dB");
-    expect(formatTrackDb(-3)).toBe("-3dB");
-    expect(formatTrackDb(-57)).toBe("-57dB");
+    expect(formatTrackDb(0)).toBe("0 dB");
+    expect(formatTrackDb(-3)).toBe("-3 dB");
+    expect(formatTrackDb(-57)).toBe("-57 dB");
     expect(formatTrackDb(-60)).toBe("-∞");
 
     expect(parseTrackDbInput("0dB")).toBe(0);

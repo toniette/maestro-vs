@@ -12,6 +12,7 @@ import type {
 import { getEngineLabel, getFriendlyErrorMessage, getVoiceLabel, MULTITRACK_ROLE_LABELS } from "../uiLabels";
 import { classifyMultitrackFilename } from "../utils/multitrackClassifier";
 import { inspectZipFileInBrowser } from "../utils/zipCentralDir";
+import { withShortcut } from "../utils/shortcuts";
 import { EditableSlider, parsePercentInput } from "./EditableSlider";
 
 const AUDIO_EXT_RE = /\.(wav|mp3|flac|m4a|ogg|aiff|aif)$/i;
@@ -55,7 +56,9 @@ function pickDefaultEngine(health: HealthInfo | null): SeparationEngine {
 function formatMb(bytes: number): string {
   if (bytes <= 0) return "—";
   const mb = bytes / (1024 * 1024);
-  return mb < 1 ? `${Math.max(1, Math.round(bytes / 1024))} KB` : `${mb.toFixed(1)} MB`;
+  return mb < 1
+    ? `${Math.max(1, Math.round(bytes / 1024))} KB`
+    : `${mb.toFixed(1).replace(".", ",")} MB`;
 }
 
 export const ImportModal: React.FC<ImportModalProps> = ({
@@ -313,21 +316,61 @@ export const ImportModal: React.FC<ImportModalProps> = ({
     autoSeparate && (engine === "bs_roformer_cascade" || engine === "bs_roformer_sw");
 
   const content = (
-    <div className="welcome-card" style={{ maxWidth: 700 }}>
-      <div className="welcome-header">
+    <div
+      className="welcome-card"
+      style={{
+        maxWidth: 700,
+        ...(canClose
+          ? {
+              maxHeight: "calc(100vh - 32px)",
+              display: "flex",
+              flexDirection: "column",
+              overflow: "hidden",
+              padding: "18px 22px",
+              gap: 12,
+            }
+          : {}),
+      }}
+    >
+      <div className="modal-header" style={{ flexShrink: 0 }}>
         <div>
-          <h1>Nova Música VS</h1>
-          <p>
+          <h2 id="import-modal-title">Nova Música VS</h2>
+          <p style={{ fontSize: 12.5, color: "var(--text-secondary)", marginTop: 4 }}>
             Importe uma música completa (com ou sem separação) ou um pacote já em faixas
             individuais.
           </p>
         </div>
         {canClose && (
-          <button className="btn btn-secondary btn-icon" onClick={onClose} title="Fechar">
-            <X size={16} />
-          </button>
+          <div className="modal-close-slot">
+            <button
+              type="button"
+              className="modal-close-btn"
+              onClick={onClose}
+              disabled={isSubmitting}
+              title={withShortcut("Fechar", "escape")}
+              aria-label="Fechar"
+            >
+              <X size={14} strokeWidth={2.5} />
+            </button>
+          </div>
         )}
       </div>
+
+      <div
+        style={{
+          display: "flex",
+          flexDirection: "column",
+          gap: 14,
+          ...(canClose
+            ? {
+                flex: "1 1 auto",
+                minHeight: 0,
+                overflowY: "auto",
+                paddingRight: 4,
+              }
+            : {}),
+        }}
+      >
 
       {/* Mode Switch Tabs */}
       <div className="import-mode-tabs" role="tablist">
@@ -354,7 +397,7 @@ export const ImportModal: React.FC<ImportModalProps> = ({
       </div>
 
       {/* Status strip (no technical names) */}
-      <div style={{ display: "flex", flexWrap: "nowrap", gap: 6, overflow: "hidden" }}>
+      <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
         {importTab === "single" && autoSeparate && (
           <span
             className={`status-pill ${roformerOk || health?.demucs_available ? "ok" : "warn"}`}
@@ -402,7 +445,16 @@ export const ImportModal: React.FC<ImportModalProps> = ({
           <div
             id="audio-dropzone"
             className={`dropzone ${dragOver ? "drag-over" : ""}`}
+            role="button"
+            tabIndex={0}
+            aria-label="Escolher arquivo de música ou arrastar aqui"
             onClick={() => fileInputRef.current?.click()}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" || e.key === " ") {
+                e.preventDefault();
+                fileInputRef.current?.click();
+              }
+            }}
             onDragOver={(e) => {
               e.preventDefault();
               setDragOver(true);
@@ -578,6 +630,7 @@ export const ImportModal: React.FC<ImportModalProps> = ({
                     {entry.needsReview && <span className="mt-review-badge">Revisar</span>}
                     <select
                       className="select mt-role-select"
+                      aria-label={`Função de ${entry.displayName}`}
                       value={entry.role}
                       onChange={(e) => {
                         const nextRole = e.target.value as MultitrackRole;
@@ -604,7 +657,7 @@ export const ImportModal: React.FC<ImportModalProps> = ({
 
       {/* Song Title + Processing Options */}
       <div className="field">
-        <label>Nome do Projeto VS</label>
+        <label htmlFor="input-project-title">Nome do Projeto VS</label>
         <input
           id="input-project-title"
           className="input"
@@ -617,8 +670,9 @@ export const ImportModal: React.FC<ImportModalProps> = ({
       <div className="config-grid-3">
         {importTab === "single" && autoSeparate && (
           <div className="field">
-            <label>Qualidade de Separação</label>
+            <label htmlFor="select-import-engine">Qualidade de Separação</label>
             <select
+              id="select-import-engine"
               className="select"
               value={engine}
               onChange={(e) => {
@@ -644,8 +698,8 @@ export const ImportModal: React.FC<ImportModalProps> = ({
         )}
 
         <div className="field">
-          <label>Voz da Regência</label>
-          <select className="select" value={voice} onChange={(e) => setVoice(e.target.value)}>
+          <label htmlFor="select-import-voice">Voz da Regência</label>
+          <select id="select-import-voice" className="select" value={voice} onChange={(e) => setVoice(e.target.value)}>
             {(health?.voices?.length
               ? health.voices
               : [{ id: "pt-BR-AntonioNeural", name: "Antônio", engine: "edge-tts" }]
@@ -660,9 +714,10 @@ export const ImportModal: React.FC<ImportModalProps> = ({
         </div>
 
         <div className="field">
-          <label>Click & Contagem Inicial</label>
+          <label htmlFor="select-import-click-preset">Click & Contagem Inicial</label>
           <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
             <select
+              id="select-import-click-preset"
               className="select"
               style={{ flex: "1 1 0", minWidth: 0 }}
               value={clickPreset}
@@ -675,6 +730,7 @@ export const ImportModal: React.FC<ImportModalProps> = ({
             </select>
             <select
               className="select input-mono"
+              aria-label="Compassos de contagem inicial"
               style={{ flex: "0 0 96px", width: 96 }}
               value={countInBars}
               onChange={(e) => setCountInBars(parseInt(e.target.value, 10))}
@@ -727,10 +783,22 @@ export const ImportModal: React.FC<ImportModalProps> = ({
           onChange={setSensitivity}
         />
       </div>
+      </div>
 
-      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, paddingTop: 4 }}>
+      <div
+        style={{
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: 12,
+          paddingTop: 10,
+          flexShrink: 0,
+          borderTop: "1px solid var(--border-subtle)",
+        }}
+      >
         <button
           id="btn-generate-demo"
+          type="button"
           className="btn btn-secondary"
           disabled={isSubmitting}
           onClick={async () => {
@@ -756,6 +824,7 @@ export const ImportModal: React.FC<ImportModalProps> = ({
         {importTab === "single" ? (
           <button
             id="btn-start-processing"
+            type="button"
             className="btn btn-primary"
             disabled={!selectedFile || isSubmitting}
             onClick={async () => {
@@ -791,6 +860,7 @@ export const ImportModal: React.FC<ImportModalProps> = ({
         ) : (
           <button
             id="btn-import-multitrack"
+            type="button"
             className="btn btn-primary"
             disabled={
               isSubmitting ||
@@ -833,7 +903,25 @@ export const ImportModal: React.FC<ImportModalProps> = ({
   );
 
   if (canClose) {
-    return <div className="modal-backdrop">{content}</div>;
+    return (
+      <div
+        className="modal-backdrop"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="import-modal-title"
+        onMouseDown={(e) => {
+          if (e.target === e.currentTarget && !isSubmitting && onClose) onClose();
+        }}
+        onKeyDown={(e) => {
+          if (e.key === "Escape" && !e.shiftKey && !isSubmitting && onClose) {
+            e.stopPropagation();
+            onClose();
+          }
+        }}
+      >
+        {content}
+      </div>
+    );
   }
   return <main className="welcome-screen">{content}</main>;
 };

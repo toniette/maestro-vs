@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   FastForward,
@@ -12,6 +12,7 @@ import {
 } from "lucide-react";
 import type { CueEvent, ProjectMap, ShowSongItem, TempoRegion, TrackMixState } from "../types";
 import { resolveDisplayKey } from "../utils/musicalKey";
+import { getShortcutKeys, withShortcut } from "../utils/shortcuts";
 
 interface StageHudProps {
   project: ProjectMap;
@@ -89,6 +90,19 @@ export const StageHud: React.FC<StageHudProps> = ({
 }) => {
   const [wakeLockActive, setWakeLockActive] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const wakeLockSupported = typeof navigator !== "undefined" && "wakeLock" in navigator;
+  const cancelAutoAdvanceBtnRef = useRef<HTMLButtonElement | null>(null);
+  const wakeLockSentinelRef = useRef<{
+    release: () => Promise<void>;
+    addEventListener?: (type: string, listener: () => void) => void;
+    removeEventListener?: (type: string, listener: () => void) => void;
+  } | null>(null);
+
+  useEffect(() => {
+    if (autoAdvanceCountdown) {
+      window.setTimeout(() => cancelAutoAdvanceBtnRef.current?.focus(), 0);
+    }
+  }, [Boolean(autoAdvanceCountdown)]);
 
   useEffect(() => {
     const onFs = () => setIsFullscreen(Boolean(document.fullscreenElement));
@@ -96,19 +110,48 @@ export const StageHud: React.FC<StageHudProps> = ({
     return () => document.removeEventListener("fullscreenchange", onFs);
   }, []);
 
+  useEffect(() => {
+    return () => {
+      const sentinel = wakeLockSentinelRef.current;
+      wakeLockSentinelRef.current = null;
+      if (sentinel) {
+        void sentinel.release().catch(() => {});
+      }
+    };
+  }, []);
+
   const toggleWakeLock = async () => {
     try {
       const nav = navigator as Navigator & {
-        wakeLock?: { request: (type: "screen") => Promise<{ release: () => Promise<void> }> };
+        wakeLock?: {
+          request: (type: "screen") => Promise<{
+            release: () => Promise<void>;
+            addEventListener?: (type: string, listener: () => void) => void;
+            removeEventListener?: (type: string, listener: () => void) => void;
+          }>;
+        };
       };
       if (!nav.wakeLock) return;
       if (!wakeLockActive) {
-        await nav.wakeLock.request("screen");
+        const sentinel = await nav.wakeLock.request("screen");
+        wakeLockSentinelRef.current = sentinel;
+        sentinel.addEventListener?.("release", () => {
+          if (wakeLockSentinelRef.current === sentinel) {
+            wakeLockSentinelRef.current = null;
+            setWakeLockActive(false);
+          }
+        });
         setWakeLockActive(true);
       } else {
+        const sentinel = wakeLockSentinelRef.current;
+        wakeLockSentinelRef.current = null;
+        if (sentinel) {
+          await sentinel.release();
+        }
         setWakeLockActive(false);
       }
     } catch {
+      wakeLockSentinelRef.current = null;
       setWakeLockActive(false);
     }
   };
@@ -152,7 +195,7 @@ export const StageHud: React.FC<StageHudProps> = ({
         <div className="stage-hud-top">
           <div className="stage-hud-song">
             <div className="stage-hud-title-row">
-              <h1 className="stage-hud-title">{project.title}</h1>
+              <h1 className="stage-hud-title">{project.title.replace(/_/g, " ")}</h1>
               {displayKey && <span className="stage-hud-key-badge">Tom {displayKey}</span>}
               <span className="stage-hud-meta-pill">
                 {Math.round(currentBpm)} BPM · {timeSigNum}/{timeSigDen}
@@ -222,8 +265,9 @@ export const StageHud: React.FC<StageHudProps> = ({
                     className={`stage-section-pill ${isCur ? "active" : ""} ${
                       isQueued ? "queued" : ""
                     } ${isLooping ? "looping" : ""}`}
+                    aria-pressed={isCur}
                     onClick={(e) => {
-                      e.currentTarget.blur();
+                      if (e.detail > 0) e.currentTarget.blur();
                       onJumpToRegion?.(reg);
                     }}
                   >
@@ -237,8 +281,10 @@ export const StageHud: React.FC<StageHudProps> = ({
                 <button
                   type="button"
                   className={`stage-section-pill stage-vamp-btn ${loopRegionId ? "looping" : ""}`}
+                  aria-pressed={Boolean(loopRegionId)}
+                  title={withShortcut("Repetir parte atual", "loop")}
                   onClick={(e) => {
-                    e.currentTarget.blur();
+                    if (e.detail > 0) e.currentTarget.blur();
                     onToggleLoopRegion();
                   }}
                 >
@@ -268,8 +314,10 @@ export const StageHud: React.FC<StageHudProps> = ({
           <button
             type="button"
             className={`stage-mute-btn ${clickMuted ? "muted" : ""}`}
+            aria-pressed={clickMuted}
+            title={withShortcut("Silenciar / Ativar Click", "mute_click")}
             onClick={(e) => {
-              e.currentTarget.blur();
+              if (e.detail > 0) e.currentTarget.blur();
               onToggleTrackMute("click");
             }}
           >
@@ -279,8 +327,10 @@ export const StageHud: React.FC<StageHudProps> = ({
           <button
             type="button"
             className={`stage-mute-btn ${regMuted ? "muted" : ""}`}
+            aria-pressed={regMuted}
+            title={withShortcut("Silenciar / Ativar Regência", "mute_regencia")}
             onClick={(e) => {
-              e.currentTarget.blur();
+              if (e.detail > 0) e.currentTarget.blur();
               onToggleTrackMute("regencia");
             }}
           >
@@ -291,8 +341,10 @@ export const StageHud: React.FC<StageHudProps> = ({
             <button
               type="button"
               className={`stage-mute-btn ${vocalsMuted ? "muted" : ""}`}
+              aria-pressed={vocalsMuted}
+              title={withShortcut("Silenciar / Ativar Voz", "mute_vocals")}
               onClick={(e) => {
-                e.currentTarget.blur();
+                if (e.detail > 0) e.currentTarget.blur();
                 onToggleTrackMute("vocals");
               }}
             >
@@ -303,8 +355,17 @@ export const StageHud: React.FC<StageHudProps> = ({
           <button
             type="button"
             className={`stage-mute-btn ${vsAllMuted ? "muted" : ""}`}
+            aria-pressed={vsAllMuted}
+            disabled={vsTrackIds.length === 0}
+            title={
+              vsTrackIds.length === 0
+                ? "Nenhuma faixa de VS disponível"
+                : vsAllMuted
+                  ? "Ativar todas as faixas de VS"
+                  : "Silenciar todas as faixas de VS"
+            }
             onClick={(e) => {
-              e.currentTarget.blur();
+              if (e.detail > 0) e.currentTarget.blur();
               onToggleVsMute();
             }}
           >
@@ -317,22 +378,33 @@ export const StageHud: React.FC<StageHudProps> = ({
           <button
             type="button"
             className={`stage-util-btn ${wakeLockActive ? "active" : ""}`}
+            aria-pressed={wakeLockActive}
+            disabled={!wakeLockSupported}
             onClick={(e) => {
-              e.currentTarget.blur();
+              if (e.detail > 0) e.currentTarget.blur();
               void toggleWakeLock();
             }}
-            title="Manter tela acesa"
+            title={
+              wakeLockSupported
+                ? "Manter tela acesa"
+                : "Recurso não disponível neste navegador ou dispositivo"
+            }
           >
             <Sun size={14} /> Manter tela acesa
           </button>
           <button
             type="button"
             className="stage-util-btn"
+            aria-pressed={isFullscreen}
             onClick={(e) => {
-              e.currentTarget.blur();
+              if (e.detail > 0) e.currentTarget.blur();
               void toggleFullscreen();
             }}
-            title="Tela cheia"
+            title={
+              isFullscreen
+                ? withShortcut("Sair de tela cheia", "escape")
+                : `Tela cheia (${getShortcutKeys("escape")} para sair)`
+            }
           >
             {isFullscreen ? <Minimize2 size={14} /> : <Maximize2 size={14} />}
             Tela cheia
@@ -342,7 +414,7 @@ export const StageHud: React.FC<StageHudProps> = ({
               type="button"
               className="stage-util-btn"
               onClick={(e) => {
-                e.currentTarget.blur();
+                if (e.detail > 0) e.currentTarget.blur();
                 onOpenTimelineView();
               }}
             >
@@ -354,7 +426,7 @@ export const StageHud: React.FC<StageHudProps> = ({
 
       {/* Inter-Song Auto-Advance Countdown Overlay */}
       {autoAdvanceCountdown && (
-        <div className="stage-countdown-overlay" role="dialog" aria-label="Avanço automático">
+        <div className="stage-countdown-overlay" role="dialog" aria-modal="true" aria-label="Avanço automático">
           <div className="stage-countdown-card">
             <div className="stage-countdown-kicker">
               {autoAdvanceCountdown.preparing
@@ -364,9 +436,11 @@ export const StageHud: React.FC<StageHudProps> = ({
             <div className="stage-countdown-title">{autoAdvanceCountdown.nextTitle}</div>
             <div className="stage-countdown-actions">
               <button
+                ref={cancelAutoAdvanceBtnRef}
                 type="button"
                 className="btn btn-secondary"
                 onClick={onCancelAutoAdvance}
+                title={withShortcut("Cancelar", "escape")}
               >
                 <X size={14} /> Cancelar
               </button>

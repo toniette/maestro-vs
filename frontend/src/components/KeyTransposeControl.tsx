@@ -1,5 +1,5 @@
 import React from "react";
-import { Minus, Plus, Music2, Sparkles } from "lucide-react";
+import { Loader2, Minus, Music2, Plus, RotateCcw, Sparkles } from "lucide-react";
 import { formatSemitoneShift, MUSICAL_KEY_OPTIONS, transposeKeyLabel } from "../utils/musicalKey";
 
 interface KeyTransposeControlProps {
@@ -63,12 +63,12 @@ export const KeyTransposeControl: React.FC<KeyTransposeControlProps> = ({
             style={{ padding: "2px 7px", fontSize: 10.5, height: 22 }}
             disabled={disabled || isBusy || isDetectingKey}
             onClick={(e) => {
-              e.currentTarget.blur();
+              if (e.detail > 0) e.currentTarget.blur();
               onDetectKey();
             }}
             title="Detectar o tom inicial da música automaticamente"
           >
-            <Sparkles size={11} />
+            {isDetectingKey ? <Loader2 size={11} className="spin" /> : <Sparkles size={11} />}
             {isDetectingKey ? "Detectando..." : "Detectar tom"}
           </button>
         )}
@@ -84,6 +84,7 @@ export const KeyTransposeControl: React.FC<KeyTransposeControlProps> = ({
             className="select input-mono"
             value={musicalKey ?? ""}
             disabled={disabled || isBusy || isDetectingKey}
+            title="Tom original de referência da música"
             onChange={(e) => onChangeMusicalKey(e.target.value ? e.target.value : null)}
           >
             <option value="">Não definido</option>
@@ -106,8 +107,9 @@ export const KeyTransposeControl: React.FC<KeyTransposeControlProps> = ({
               disabled={disabled || isBusy || transposeSemitones <= -6}
               onClick={(e) => {
                 step(-1);
-                e.currentTarget.blur();
+                if (e.detail > 0) e.currentTarget.blur();
               }}
+              title="Baixar meio tom (-1 st)"
               aria-label="Baixar meio tom"
             >
               <Minus size={13} />
@@ -126,8 +128,9 @@ export const KeyTransposeControl: React.FC<KeyTransposeControlProps> = ({
               disabled={disabled || isBusy || transposeSemitones >= 6}
               onClick={(e) => {
                 step(1);
-                e.currentTarget.blur();
+                if (e.detail > 0) e.currentTarget.blur();
               }}
+              title="Subir meio tom (+1 st)"
               aria-label="Subir meio tom"
             >
               <Plus size={13} />
@@ -136,8 +139,25 @@ export const KeyTransposeControl: React.FC<KeyTransposeControlProps> = ({
         </div>
       </div>
 
-      <div style={{ fontSize: 11.5, color: "var(--text-secondary)", fontFamily: "var(--font-mono)" }}>
-        {keyPreview}
+      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+        <span style={{ fontSize: 11.5, color: "var(--text-secondary)", fontFamily: "var(--font-mono)" }}>
+          {keyPreview}
+        </span>
+        {transposeSemitones !== 0 && (
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm"
+            style={{ padding: "1px 6px", fontSize: 10, height: 20, flexShrink: 0 }}
+            disabled={disabled || isBusy}
+            title="Voltar para o tom original (0 st)"
+            onClick={(e) => {
+              if (e.detail > 0) e.currentTarget.blur();
+              onChangeTranspose(0, transposeDrums);
+            }}
+          >
+            <RotateCcw size={10} /> 0 st
+          </button>
+        )}
       </div>
 
       {((musicalKeySource === "auto" && keyLowConfidence) || keyModulationDetected) && (
@@ -155,8 +175,12 @@ export const KeyTransposeControl: React.FC<KeyTransposeControlProps> = ({
         </div>
       )}
 
-      <label className="checkbox-row" style={{ marginTop: 2 }}>
-        <span>Incluir bateria</span>
+      <label
+        className="checkbox-row"
+        style={{ marginTop: 2 }}
+        title="Aplicado somente quando a música está transposta"
+      >
+        <span>Incluir bateria (ao transpor)</span>
         <input
           type="checkbox"
           checked={transposeDrums}
@@ -175,8 +199,8 @@ export const KeyTransposeControl: React.FC<KeyTransposeControlProps> = ({
         <div
           style={{
             fontSize: 11.5,
-            color: "#fbbf24",
-            background: "rgba(245, 158, 11, 0.12)",
+            color: "var(--warn-text)",
+            background: "var(--accent-amber-soft)",
             border: "1px solid rgba(245, 158, 11, 0.3)",
             borderRadius: 6,
             padding: "6px 8px",
@@ -190,8 +214,8 @@ export const KeyTransposeControl: React.FC<KeyTransposeControlProps> = ({
         <div
           style={{
             fontSize: 11.5,
-            color: "#fca5a5",
-            background: "rgba(239, 68, 68, 0.12)",
+            color: "var(--danger-text)",
+            background: "var(--danger-soft)",
             border: "1px solid rgba(239, 68, 68, 0.3)",
             borderRadius: 6,
             padding: "6px 8px",

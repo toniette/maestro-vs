@@ -3,6 +3,7 @@ import { SlidersHorizontal } from "lucide-react";
 import type { MultitrackAudioEngine } from "../audio/MultitrackAudioEngine";
 import type { AppMode, RegenciaSourceMode, StemTrackInfo, TrackMixState } from "../types";
 import { formatPanLabel, getShortTrackName } from "../uiLabels";
+import { withShortcut } from "../utils/shortcuts";
 import {
   EditableSlider,
   formatTrackDb,
@@ -34,7 +35,7 @@ interface TrackHeaderProps {
   onMixGestureEnd?: (key: string, label: string) => void;
 }
 
-export const TrackHeader: React.FC<TrackHeaderProps> = ({
+export const TrackHeader: React.FC<TrackHeaderProps> = React.memo(({
   mode,
   isPlaying,
   track,
@@ -52,7 +53,6 @@ export const TrackHeader: React.FC<TrackHeaderProps> = ({
 }) => {
   const isShow = mode === "show";
   const hideSolo = isShow && isPlaying;
-  const disableInlineEdit = false;
   const displayName = getShortTrackName(track.id, track.name);
   const volumeDb = linearToTrackDb(mix.volume);
   const isGuide =
@@ -61,6 +61,17 @@ export const TrackHeader: React.FC<TrackHeaderProps> = ({
     track.id === "regencia" ||
     track.id === "regencia_original";
   const isMono = !isGuide && Boolean(mix.mono);
+  const muteShortcutId =
+    track.id === "click"
+      ? "mute_click"
+      : track.id === "regencia"
+        ? "mute_regencia"
+        : track.id === "vocals"
+          ? "mute_vocals"
+          : null;
+  const muteTitle = muteShortcutId
+    ? withShortcut(`Silenciar / Ativar ${displayName}`, muteShortcutId)
+    : "Silenciar faixa";
 
   return (
     <div className={`track-header-card ${isShow ? "show-mode" : ""}`}>
@@ -83,6 +94,7 @@ export const TrackHeader: React.FC<TrackHeaderProps> = ({
                 <button
                   type="button"
                   className={activeRegenciaSource === "original" ? "active" : ""}
+                  aria-pressed={activeRegenciaSource === "original"}
                   onClick={() => onChangeRegenciaSource("original")}
                   title="Ouvir a Regência original importada"
                 >
@@ -91,6 +103,7 @@ export const TrackHeader: React.FC<TrackHeaderProps> = ({
                 <button
                   type="button"
                   className={activeRegenciaSource === "generated" ? "active" : ""}
+                  aria-pressed={activeRegenciaSource === "generated"}
                   onClick={() => onChangeRegenciaSource("generated")}
                   title="Ouvir a Regência gerada pelo app"
                 >
@@ -106,12 +119,13 @@ export const TrackHeader: React.FC<TrackHeaderProps> = ({
             {!isShow && track.category !== "guide" && onOpenTreatment && (
               <button
                 type="button"
-                className={`ms-btn ${hasTreatmentActive ? "solo-on" : ""}`}
+                className={`ms-btn ${hasTreatmentActive ? "fx-on" : ""}`}
+                aria-haspopup="dialog"
                 onClick={(e) => {
-                  e.currentTarget.blur();
+                  if (e.detail > 0) e.currentTarget.blur();
                   onOpenTreatment(track.id);
                 }}
-                title={`Tratamento da faixa (${displayName})`}
+                title={`Tratamento da faixa (${displayName}) — ${hasTreatmentActive ? "(Ativo)" : "(Inativo)"}`}
                 aria-label={`Tratamento da faixa (${displayName})`}
               >
                 <SlidersHorizontal size={11} />
@@ -120,11 +134,13 @@ export const TrackHeader: React.FC<TrackHeaderProps> = ({
             <button
               type="button"
               className={`ms-btn ${isShow ? "stage-mute" : ""} ${mix.muted ? "mute-on" : ""}`}
+              aria-pressed={mix.muted}
+              aria-label={`Silenciar ${displayName}`}
               onClick={(e) => {
-                e.currentTarget.blur();
+                if (e.detail > 0) e.currentTarget.blur();
                 onChangeMix(track.id, { muted: !mix.muted });
               }}
-              title="Silenciar faixa (Mute)"
+              title={muteTitle}
             >
               M
             </button>
@@ -132,8 +148,10 @@ export const TrackHeader: React.FC<TrackHeaderProps> = ({
               <button
                 type="button"
                 className={`ms-btn ${mix.solo ? "solo-on" : ""}`}
+                aria-pressed={mix.solo}
+                aria-label={`Solo ${displayName}`}
                 onClick={(e) => {
-                  e.currentTarget.blur();
+                  if (e.detail > 0) e.currentTarget.blur();
                   onChangeMix(track.id, { solo: !mix.solo });
                 }}
                 title="Ouvir só esta faixa (Solo)"
@@ -154,11 +172,10 @@ export const TrackHeader: React.FC<TrackHeaderProps> = ({
             step={TRACK_VOLUME_STEP_DB}
             value={volumeDb}
             defaultValue={0}
-            disableInlineEdit={disableInlineEdit}
             ariaLabel={`Volume de ${displayName}`}
             title={`Volume: ${formatTrackDb(volumeDb)}`}
             formatDisplay={formatTrackDb}
-            formatEditInitial={(db) => (db <= TRACK_VOLUME_MIN_DB ? "-inf" : String(snapTrackDb(db)))}
+            formatEditInitial={(db) => (db <= TRACK_VOLUME_MIN_DB ? "-∞" : String(snapTrackDb(db)))}
             parseInput={parseTrackDbInput}
             onGestureStart={() => onMixGestureStart?.(`${track.id}:volume`)}
             onGestureEnd={() => onMixGestureEnd?.(`${track.id}:volume`, `Ajustar volume (${displayName})`)}
@@ -174,7 +191,6 @@ export const TrackHeader: React.FC<TrackHeaderProps> = ({
             step={0.01}
             value={mix.pan}
             defaultValue={0}
-            disableInlineEdit={disableInlineEdit}
             ariaLabel={`Balanço de ${displayName}`}
             title={`Balanço E/D: ${formatPanLabel(mix.pan)}`}
             formatDisplay={formatPanLabel}
@@ -197,7 +213,7 @@ export const TrackHeader: React.FC<TrackHeaderProps> = ({
                   : "Faixa em Estéreo — clique para somar em Mono"
               }
               onClick={(e) => {
-                e.currentTarget.blur();
+                if (e.detail > 0) e.currentTarget.blur();
                 onChangeMix(track.id, { mono: !isMono });
               }}
             >
@@ -212,4 +228,5 @@ export const TrackHeader: React.FC<TrackHeaderProps> = ({
       <TrackLevelMeter trackId={track.id} engine={engine} />
     </div>
   );
-};
+});
+TrackHeader.displayName = "TrackHeader";

@@ -36,6 +36,8 @@ describe("rackPresets & stepped slope helpers", () => {
     expect(canonicalizeSlopeForUi("18db")).toBe("18db");
     expect(canonicalizeSlopeForUi("24db")).toBe("24db");
     expect(canonicalizeSlopeForUi("lr24")).toBe("24db");
+    expect(canonicalizeSlopeForUi("36db")).toBe("36db");
+    expect(canonicalizeSlopeForUi("48db")).toBe("48db");
   });
 
   it("applies and detects presets across Track EQ, Gate, Compressor, Master EQ, Multiband and Limiter", () => {
@@ -45,6 +47,9 @@ describe("rackPresets & stepped slope helpers", () => {
     expect(warmEq.enabled).toBe(true);
     expect(warmEq.eq.enabled).toBe(true);
     expect(matchEqPreset(warmEq.eq, TRACK_EQ_PRESETS)).toBe("warm");
+    // Bypassed non-flat EQ or EQ with sat_drive does not falsely match preset
+    expect(matchEqPreset({ ...warmEq.eq, enabled: false }, TRACK_EQ_PRESETS)).toBeNull();
+    expect(matchEqPreset({ ...warmEq.eq, sat_enabled: true, sat_drive: 0.4 }, TRACK_EQ_PRESETS)).toBeNull();
 
     const tightGate = applyGatePreset(t, GATE_PRESETS.find((p) => p.id === "tight")!);
     expect(tightGate.gate.enabled).toBe(true);
@@ -75,6 +80,9 @@ describe("rackPresets & stepped slope helpers", () => {
     const mMb = applyMultibandPreset(m, MULTIBAND_PRESETS.find((p) => p.id === "tight_bass")!);
     expect(mMb.mb_enabled).toBe(true);
     expect(matchMultibandPreset(mMb)).toBe("tight_bass");
+    expect(
+      matchMultibandPreset({ ...mMb, band_low: { ...mMb.band_low, ratio: 2.0 } })
+    ).toBeNull();
 
     const mLim = applyLimiterPreset(m, LIMITER_PRESETS.find((p) => p.id === "safe")!);
     expect(mLim.limiter_ceiling_dbtp).toBe(-1.5);

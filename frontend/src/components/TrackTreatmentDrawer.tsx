@@ -1,11 +1,14 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import { ClipboardCopy, ClipboardPaste, RotateCcw } from "lucide-react";
 import type { MultitrackAudioEngine } from "../audio/MultitrackAudioEngine";
-import type { EqBandFilterType, EqSatMode, TrackDspSettings, TrackInsertId } from "../types";
+import type { TrackDspSettings, TrackInsertId } from "../types";
+import { useRackAB } from "../hooks/useRackAB";
 import { getShortTrackName } from "../uiLabels";
 import {
   DEFAULT_TRACK_INSERT_ORDER,
-  EQ_BAND_META,
+  applySimpleTrackEqBandGain,
   applySimpleTrackMacro,
+  createDefaultTrackDsp,
   deriveSimpleTrackValues,
   getDefaultPolishTuneHz,
   isTrackSectionCustomized,
@@ -23,15 +26,35 @@ import {
   matchEqPreset,
   matchGatePreset,
 } from "../utils/rackPresets";
+import {
+  copyTrackDsp,
+  getTrackDspClipboard,
+  pasteTrackDspNormalized,
+  subscribeTrackDspClipboard,
+} from "../utils/trackDspClipboard";
 import { parsePercentInput } from "./EditableSlider";
 import { AnalogRackModal, type RackViewMode } from "./rack/AnalogRackModal";
 import { CoaxialKnob } from "./rack/CoaxialKnob";
-import { FilterCurveIcon } from "./rack/FilterCurveIcon";
+import { CompressorRackModule } from "./rack/CompressorRackModule";
+import { EqualizerRackModule } from "./rack/EqualizerRackModule";
 import { InsertRackChain } from "./rack/InsertRackChain";
+import { RackABControls } from "./rack/RackABControls";
+import { RackFaceplateIllustration } from "./rack/RackFaceplateIllustration";
 import { AnalogLedMeter, TrackGrMeter } from "./rack/RackMeters";
 import { RackModuleBay } from "./rack/RackModuleBay";
 import { RotaryKnob } from "./rack/RotaryKnob";
 import { SteppedSwitchButton, type SteppedSwitchOption } from "./rack/SteppedSwitchButton";
+import {
+  editDec1,
+  editInt,
+  editPct,
+  fmtDb,
+  fmtHz,
+  fmtMs,
+  fmtPct,
+  fmtSignedPct,
+  toPresetOptions,
+} from "./rack/rackFormat";
 
 interface TrackTreatmentDrawerProps {
   trackId: string;
@@ -47,14 +70,6 @@ interface TrackTreatmentDrawerProps {
   onClose: () => void;
 }
 
-const fmtDb = (v: number) => `${v > 0 ? "+" : ""}${v.toFixed(1).replace(".", ",")} dB`;
-const fmtPct = (v: number) => `${Math.round(v * 100)}%`;
-const fmtSignedPct = (v: number) =>
-  Math.abs(v) < 0.01 ? "0%" : `${v > 0 ? "+" : ""}${Math.round(v * 100)}%`;
-const fmtHz = (v: number) =>
-  v >= 1000 ? `${(v / 1000).toFixed(v >= 10000 ? 1 : 2).replace(".", ",")} kHz` : `${Math.round(v)} Hz`;
-const fmtMs = (v: number) => (v >= 100 ? `${Math.round(v)} ms` : `${v.toFixed(1).replace(".", ",")} ms`);
-
 const MODULE_TITLES: Record<TrackInsertId, string> = {
   polish: "Polimento",
   eq: "Equalizador",
@@ -62,47 +77,11 @@ const MODULE_TITLES: Record<TrackInsertId, string> = {
   comp: "Compressor",
 };
 
-const SAT_MODE_OPTIONS: readonly SteppedSwitchOption<EqSatMode>[] = [
-  { value: "tube", label: "Tube" },
-  { value: "transistor", label: "Transistor" },
-];
+const EQ_PRESET_OPTIONS = toPresetOptions(TRACK_EQ_PRESETS);
 
-const BAND_TYPE_OPTIONS: readonly SteppedSwitchOption<EqBandFilterType>[] = [
-  { value: "bell", label: "Bell" },
-  { value: "low_shelf", label: "Low Shelf" },
-  { value: "high_shelf", label: "High Shelf" },
-  { value: "notch", label: "Notch" },
-];
+const GATE_PRESET_OPTIONS = toPresetOptions(GATE_PRESETS);
 
-const EQ_PRESET_OPTIONS: readonly SteppedSwitchOption<string>[] = TRACK_EQ_PRESETS.map((p) => ({
-  value: p.id,
-  label: p.label,
-}));
-
-const GATE_PRESET_OPTIONS: readonly SteppedSwitchOption<string>[] = GATE_PRESETS.map((p) => ({
-  value: p.id,
-  label: p.label,
-}));
-
-const COMP_PRESET_OPTIONS: readonly SteppedSwitchOption<string>[] = COMP_PRESETS.map((p) => ({
-  value: p.id,
-  label: p.label,
-}));
-
-const BAND_TYPE_BADGE: Record<EqBandFilterType, string> = {
-  bell: "Bell",
-  low_shelf: "Low Shelf",
-  high_shelf: "High Shelf",
-  notch: "Notch",
-};
-
-const SSL_EQ_DISPLAY_INDICES = [3, 2, 1, 0] as const;
-const SSL_BAND_CODE: Record<(typeof EQ_BAND_META)[number]["key"], string> = {
-  b4: "HF",
-  b3: "HMF",
-  b2: "LMF",
-  b1: "LF",
-};
+const COMP_PRESET_OPTIONS = toPresetOptions(COMP_PRESETS);
 
 export const TrackTreatmentDrawer: React.FC<TrackTreatmentDrawerProps> = ({
   trackId,
@@ -119,20 +98,50 @@ export const TrackTreatmentDrawer: React.FC<TrackTreatmentDrawerProps> = ({
 }) => {
   const [viewMode, setViewMode] = useState<RackViewMode>("simple");
   const [compareOriginal, setCompareOriginal] = useState(false);
+  const [clipboardEntry, setClipboardEntry] = useState(() => getTrackDspClipboard());
+  const [copiedFlash, setCopiedFlash] = useState(false);
 
-  const cfg = normalizeTrackDsp(settings);
+  useEffect(() => {
+    return subscribeTrackDspClipboard(() => {
+      setClipboardEntry(getTrackDspClipboard());
+    });
+  }, []);
+
+  const [liveCfg, setLiveCfg] = useState<TrackDspSettings>(() => normalizeTrackDsp(settings));
+  const cfg = liveCfg;
   const cfgRef = useRef(cfg);
   cfgRef.current = cfg;
   const compareRef = useRef(false);
   compareRef.current = compareOriginal;
+  const activeGestureRef = useRef(false);
+  const preGestureCfgRef = useRef<TrackDspSettings | null>(null);
+  const dirtyDuringGestureRef = useRef(false);
+  const onChangeRef = useRef(onChange);
+  onChangeRef.current = onChange;
+
+  useEffect(() => {
+    if (activeGestureRef.current) return;
+    const norm = normalizeTrackDsp(settings);
+    cfgRef.current = norm;
+    setLiveCfg(norm);
+  }, [trackId, settings]);
+
+  const { activeSlot, selectSlot, copyToOther, resetAB } = useRackAB<TrackDspSettings>(
+    trackId,
+    cfg,
+    normalizeTrackDsp
+  );
 
   const displayName = getShortTrackName(trackId, trackName);
-  const simpleVals = deriveSimpleTrackValues(cfg);
+  const simpleVals = useMemo(() => deriveSimpleTrackValues(cfg), [cfg]);
   const order = cfg.insert_order ?? [...DEFAULT_TRACK_INSERT_ORDER];
   const isDefaultOrder = order.every((id, i) => id === DEFAULT_TRACK_INSERT_ORDER[i]);
 
   useEffect(() => {
     return () => {
+      if (activeGestureRef.current && dirtyDuringGestureRef.current) {
+        onChangeRef.current(trackId, cfgRef.current);
+      }
       if (compareRef.current && engine) {
         engine.setTrackDsp(trackId, cfgRef.current);
       }
@@ -145,12 +154,21 @@ export const TrackTreatmentDrawer: React.FC<TrackTreatmentDrawerProps> = ({
 
   const applyPatch = (next: TrackDspSettings, coalesceKey?: string) => {
     if (readOnly) return;
-    if (compareOriginal) setCompareOriginal(false);
+    if (compareRef.current) setCompareOriginal(false);
+    cfgRef.current = next;
+    setLiveCfg(next);
+    if (engine) {
+      engine.setTrackDsp(trackId, next);
+    }
+    if (activeGestureRef.current) {
+      dirtyDuringGestureRef.current = true;
+      return;
+    }
     onChange(trackId, next, coalesceKey);
   };
 
   const applySection = (updater: (cur: TrackDspSettings) => void, coalesceKey?: string) => {
-    const next = normalizeTrackDsp(cfg);
+    const next = normalizeTrackDsp(cfgRef.current);
     updater(next);
     next.enabled = true;
     next.customized = (["polish", "eq", "gate", "comp"] as const).some((s) =>
@@ -164,24 +182,51 @@ export const TrackTreatmentDrawer: React.FC<TrackTreatmentDrawerProps> = ({
     const nextState = !compareOriginal;
     setCompareOriginal(nextState);
     if (nextState) {
-      engine.setTrackDsp(trackId, { ...cfg, enabled: false });
+      engine.setTrackDsp(trackId, { ...cfgRef.current, enabled: false });
     } else {
-      engine.setTrackDsp(trackId, cfg);
+      engine.setTrackDsp(trackId, cfgRef.current);
     }
   };
 
   const handleClose = () => {
     if (compareOriginal && engine) {
-      engine.setTrackDsp(trackId, cfg);
+      engine.setTrackDsp(trackId, cfgRef.current);
       setCompareOriginal(false);
     }
     onClose();
   };
 
   const gestureProps = (label: string) => ({
-    onGestureStart: () => onGestureStart?.(trackId),
-    onGestureEnd: () => onGestureEnd?.(trackId, label),
-    onGestureCancel: () => onGestureCancel?.(trackId),
+    onGestureStart: () => {
+      activeGestureRef.current = true;
+      preGestureCfgRef.current = cfgRef.current;
+      dirtyDuringGestureRef.current = false;
+      onGestureStart?.(trackId);
+    },
+    onGestureEnd: () => {
+      const wasDirty = dirtyDuringGestureRef.current;
+      activeGestureRef.current = false;
+      dirtyDuringGestureRef.current = false;
+      preGestureCfgRef.current = null;
+      if (wasDirty) {
+        onChangeRef.current(trackId, cfgRef.current);
+      }
+      onGestureEnd?.(trackId, label);
+    },
+    onGestureCancel: () => {
+      const pre = preGestureCfgRef.current;
+      activeGestureRef.current = false;
+      dirtyDuringGestureRef.current = false;
+      preGestureCfgRef.current = null;
+      if (pre) {
+        cfgRef.current = pre;
+        setLiveCfg(pre);
+        if (engine && !compareRef.current) {
+          engine.setTrackDsp(trackId, pre);
+        }
+      }
+      onGestureCancel?.(trackId);
+    },
   });
 
   const handleReorder = (nextOrder: TrackInsertId[]) => {
@@ -205,15 +250,91 @@ export const TrackTreatmentDrawer: React.FC<TrackTreatmentDrawerProps> = ({
     onGestureEnd?.(trackId, `Zerar ${MODULE_TITLES[section]} (${displayName})`);
   };
 
-  const hasAnyCustom = (["polish", "eq", "gate", "comp"] as const).some((s) =>
-    isTrackSectionCustomized(cfg, s)
+  const hasAnyCustom = useMemo(
+    () =>
+      (["polish", "eq", "gate", "comp"] as const).some((s) =>
+        isTrackSectionCustomized(cfg, s)
+      ),
+    [cfg]
   );
 
   const roomSend = Math.max(0, Math.min(0.5, cfg.polish.reverb_send_override ?? 0));
 
-  const activeEqPreset = matchEqPreset(cfg.eq, TRACK_EQ_PRESETS);
-  const activeGatePreset = matchGatePreset(cfg.gate);
-  const activeCompPreset = matchCompPreset(cfg.comp);
+  const activeEqPreset = useMemo(() => matchEqPreset(cfg.eq, TRACK_EQ_PRESETS), [cfg.eq]);
+  const activeGatePreset = useMemo(() => matchGatePreset(cfg.gate), [cfg.gate]);
+  const activeCompPreset = useMemo(() => matchCompPreset(cfg.comp), [cfg.comp]);
+
+  const handleResetAll = () => {
+    if (readOnly) return;
+    const blank = createDefaultTrackDsp();
+    onGestureStart?.(trackId);
+    applyPatch(blank);
+    onGestureEnd?.(trackId, `Zerar tratamento (${displayName})`);
+    resetAB(blank);
+  };
+
+  const handleCopySettings = () => {
+    copyTrackDsp(displayName, cfg);
+    setCopiedFlash(true);
+    window.setTimeout(() => setCopiedFlash(false), 1200);
+  };
+
+  const handlePasteSettings = () => {
+    if (readOnly) return;
+    const pasted = pasteTrackDspNormalized();
+    if (!pasted) return;
+    onGestureStart?.(trackId);
+    applyPatch(pasted.settings);
+    onGestureEnd?.(trackId, `Colar ajuste de ${pasted.sourceName} em ${displayName}`);
+  };
+
+  const extraHeaderActions = (
+    <div className="rack-extra-actions">
+      <RackABControls
+        activeSlot={activeSlot}
+        disabled={readOnly}
+        onSelectSlot={(slot) => {
+          selectSlot(slot, (snapshot) => {
+            onGestureStart?.(trackId);
+            applyPatch(snapshot);
+            onGestureEnd?.(trackId, `Comparar A/B (${displayName})`);
+          });
+        }}
+        onCopyToOther={copyToOther}
+      />
+
+      <button
+        type="button"
+        className="btn btn-secondary btn-sm rack-compact-action"
+        onClick={handleCopySettings}
+        title="Copiar ajustes desta faixa"
+      >
+        <ClipboardCopy size={12} /> {copiedFlash ? "Copiado!" : "Copiar"}
+      </button>
+      <button
+        type="button"
+        className="btn btn-secondary btn-sm rack-compact-action"
+        disabled={readOnly || !clipboardEntry}
+        onClick={handlePasteSettings}
+        title={
+          clipboardEntry
+            ? `Colar ajuste copiado de ${clipboardEntry.sourceName}`
+            : "Copie o ajuste de uma faixa primeiro"
+        }
+      >
+        <ClipboardPaste size={12} /> Colar
+      </button>
+      <button
+        type="button"
+        className="btn btn-secondary btn-sm rack-compact-action"
+        disabled={readOnly}
+        onClick={handleResetAll}
+        title="Zerar todos os módulos desta faixa"
+      >
+        <RotateCcw size={12} /> Zerar
+      </button>
+    </div>
+  );
 
   return (
     <AnalogRackModal
@@ -229,12 +350,14 @@ export const TrackTreatmentDrawer: React.FC<TrackTreatmentDrawerProps> = ({
         onGestureEnd?.(trackId, `${cfg.enabled ? "Desligar" : "Ligar"} tratamento (${displayName})`);
       }}
       compareOriginal={compareOriginal}
+      canCompareOriginal={Boolean(engine)}
       onToggleCompareOriginal={toggleCompareOriginal}
       onResetOrder={handleResetOrder}
       isDefaultOrder={isDefaultOrder}
       customized={hasAnyCustom}
       readOnly={readOnly}
       readOnlyMessage={readOnlyMessage}
+      extraHeaderActions={extraHeaderActions}
       onClose={handleClose}
     >
       <InsertRackChain
@@ -270,7 +393,8 @@ export const TrackTreatmentDrawer: React.FC<TrackTreatmentDrawerProps> = ({
           };
 
           if (id === "polish") {
-            const amountVal = viewMode === "simple" ? simpleVals.polish : cfg.polish.amount;
+            const amountVal = cfg.polish.amount;
+            const polishOn = cfg.enabled && cfg.polish.enabled;
             const defaultTuneHz = getDefaultPolishTuneHz(trackId);
             const tuneHz =
               cfg.polish.tune_hz && cfg.polish.tune_hz >= 800 ? cfg.polish.tune_hz : defaultTuneHz;
@@ -309,17 +433,18 @@ export const TrackTreatmentDrawer: React.FC<TrackTreatmentDrawerProps> = ({
                     <AnalogLedMeter
                       mode="drive"
                       driveTone="copper"
-                      value={amountVal * 100}
+                      value={polishOn ? amountVal * 100 : 0}
                       label="Exciter"
-                      readout={`${Math.round(amountVal * 100)}%`}
+                      readout={`${Math.round((polishOn ? amountVal : 0) * 100)}%`}
                       compact
                     />
                     <AnalogLedMeter
                       mode="drive"
                       driveTone="olive"
-                      value={Math.min(100, roomSend * 200)}
+                      value={polishOn ? Math.min(100, roomSend * 200) : 0}
                       label="Room"
-                      readout={`${Math.round(roomSend * 100)}%`}
+                      readout={`${Math.round((polishOn ? roomSend : 0) * 100)}%`}
+                      scaleMarks={["0", "12", "25", "38", "50"]}
                       compact
                     />
                   </div>
@@ -340,15 +465,21 @@ export const TrackTreatmentDrawer: React.FC<TrackTreatmentDrawerProps> = ({
                       defaultValue: defaultTuneHz,
                       scale: "log",
                       accent: "brass",
-                      inactive: amountVal <= 1e-4,
+                      inactive: !polishOn || amountVal <= 1e-4,
                       ariaLabel: `Exciter Tune (${displayName})`,
                       formatDisplay: fmtHz,
                       formatEditInitial: (v) => String(Math.round(v)),
-                      onChange: (v) =>
-                        applySection((c) => {
-                          c.polish.tune_hz = Math.abs(v - defaultTuneHz) < 1 ? 0 : v;
-                          c.polish.enabled = hasPolishActive(c.polish);
-                        }, `${trackId}:pol_tune`),
+                      onChange: (v) => {
+                        const next = normalizeTrackDsp(cfg);
+                        next.polish.tune_hz = Math.abs(v - defaultTuneHz) < 1 ? 0 : v;
+                        const active = hasPolishActive(next.polish);
+                        next.polish.enabled = active;
+                        if (active) next.enabled = true;
+                        next.customized = (["polish", "eq", "gate", "comp"] as const).some((s) =>
+                          isTrackSectionCustomized(next, s)
+                        );
+                        applyPatch(next, `${trackId}:pol_tune`);
+                      },
                       ...gestureProps(`Exciter Tune (${displayName})`),
                     }}
                     inner={{
@@ -359,6 +490,7 @@ export const TrackTreatmentDrawer: React.FC<TrackTreatmentDrawerProps> = ({
                       step: 0.01,
                       defaultValue: 0,
                       accent: "copper",
+                      inactive: !polishOn,
                       ariaLabel: `Exciter (${displayName})`,
                       formatDisplay: fmtPct,
                       formatEditInitial: (v) => String(Math.round(v * 100)),
@@ -381,6 +513,8 @@ export const TrackTreatmentDrawer: React.FC<TrackTreatmentDrawerProps> = ({
                     knobStyle="aphex"
                     plateTone="dark"
                     accent="amber"
+                    inactive={!polishOn}
+                    keepCapColor
                     size="md"
                     disabled={readOnly}
                     ariaLabel={`Body (${displayName})`}
@@ -406,6 +540,8 @@ export const TrackTreatmentDrawer: React.FC<TrackTreatmentDrawerProps> = ({
                     knobStyle="aphex"
                     plateTone="dark"
                     accent="coral"
+                    inactive={!polishOn}
+                    keepCapColor
                     size="md"
                     disabled={readOnly}
                     ariaLabel={`Punch (${displayName})`}
@@ -430,6 +566,8 @@ export const TrackTreatmentDrawer: React.FC<TrackTreatmentDrawerProps> = ({
                     knobStyle="aphex"
                     plateTone="dark"
                     accent="teal"
+                    inactive={!polishOn}
+                    keepCapColor
                     size="md"
                     disabled={readOnly}
                     ariaLabel={`De-Harsh (${displayName})`}
@@ -454,6 +592,8 @@ export const TrackTreatmentDrawer: React.FC<TrackTreatmentDrawerProps> = ({
                     knobStyle="aphex"
                     plateTone="dark"
                     accent="olive"
+                    inactive={!polishOn}
+                    keepCapColor
                     size="md"
                     disabled={readOnly}
                     ariaLabel={`Room (${displayName})`}
@@ -474,351 +614,50 @@ export const TrackTreatmentDrawer: React.FC<TrackTreatmentDrawerProps> = ({
           }
 
           if (id === "eq") {
-            const hpfOff = cfg.eq.hpf_hz <= 20.5;
-            const lpfOff = cfg.eq.lpf_hz >= 19900;
-            const satDrive = cfg.eq.sat_drive ?? 0;
-            const satMode: EqSatMode = cfg.eq.sat_mode ?? "transistor";
-
-            const eqPresetValue =
-              activeEqPreset === "flat" && cfg.eq.enabled ? null : activeEqPreset;
-            const eqPresetsBar = (
-              <SteppedSwitchButton
-                variant="preset"
-                prefix="Preset"
-                options={EQ_PRESET_OPTIONS}
-                value={eqPresetValue}
+            return (
+              <EqualizerRackModule
+                slotIndex={slotIdx}
+                totalReorderable={4}
+                eq={cfg.eq}
+                enabled={cfg.enabled && cfg.eq.enabled}
+                customized={custom}
                 disabled={readOnly}
-                ariaLabel={`EQ Preset (${displayName})`}
-                onChange={(nextId) => {
+                viewMode={viewMode}
+                scopeLabel={displayName}
+                ariaScope="suffix"
+                defaultSatMode="transistor"
+                presetOptions={EQ_PRESET_OPTIONS}
+                activePresetId={activeEqPreset}
+                onSelectPreset={(nextId) => {
                   const preset = TRACK_EQ_PRESETS.find((p) => p.id === nextId);
                   if (!preset) return;
                   onGestureStart?.(trackId);
                   applyPatch(applyTrackEqPreset(cfg, preset));
                   onGestureEnd?.(trackId, `EQ ${preset.label} (${displayName})`);
                 }}
-              />
-            );
-
-            return (
-              <RackModuleBay
-                slotIndex={slotIdx}
-                totalReorderable={4}
-                title={MODULE_TITLES.eq}
-                moduleKind="eq"
-                enabled={cfg.enabled && cfg.eq.enabled}
-                customized={custom}
-                disabled={readOnly}
-                presetsBar={eqPresetsBar}
-                {...ctrls}
-                autoMakeup={cfg.eq.auto_makeup !== false}
-                onToggleAutoMakeup={() => {
-                  const nextVal = cfg.eq.auto_makeup === false;
+                bayControls={ctrls}
+                onToggleEnabled={toggleSec}
+                onResetSection={() => handleResetSection("eq")}
+                onToggleAutoMakeup={(nextVal) => {
                   onGestureStart?.(trackId);
                   applySection((c) => {
                     c.eq.auto_makeup = nextVal;
                   });
                   onGestureEnd?.(trackId, `Auto Makeup Equalizador (${displayName})`);
                 }}
-                onToggleEnabled={toggleSec}
-                onResetSection={() => handleResetSection("eq")}
-              >
-                {viewMode === "simple" ? (
-                  <div className="rack-eq-ssl-simple">
-                    {SSL_EQ_DISPLAY_INDICES.map((bi, dispIdx) => {
-                      const meta = EQ_BAND_META[bi];
-                      const band = cfg.eq.bands[bi];
-                      const bType: EqBandFilterType = band.filter_type ?? "bell";
-                      const isNotch = bType === "notch";
-                      return (
-                        <div
-                          key={meta.key}
-                          className={`rack-eq-ssl-quad ${meta.bandClass} q-${dispIdx}`}
-                        >
-                          <div className="rack-eq-band-header">
-                            <span className="rack-eq-ssl-code">{SSL_BAND_CODE[meta.key]}</span>
-                            <span className="rack-eq-band-label">{meta.label}</span>
-                            <FilterCurveIcon kind={bType} color={meta.color} />
-                          </div>
-                          <CoaxialKnob
-                            knobStyle="ssl"
-                            plateTone="light"
-                            size="xl"
-                            disabled={readOnly}
-                            outer={{
-                              label: "Freq",
-                              value: band.hz,
-                              min: meta.minHz,
-                              max: meta.maxHz,
-                              step: 1,
-                              defaultValue: meta.hz,
-                              scale: "log",
-                              accent: "steel",
-                              ariaLabel: `${meta.label} Freq (${displayName})`,
-                              formatDisplay: fmtHz,
-                              formatEditInitial: (v) => String(Math.round(v)),
-                              onChange: (v) =>
-                                applySection((c) => {
-                                  c.eq.enabled = true;
-                                  c.eq.bands[bi].hz = v;
-                                }, `${trackId}:eq_b${bi + 1}f`),
-                              ...gestureProps(`EQ ${meta.label} Freq (${displayName})`),
-                            }}
-                            inner={{
-                              label: "Gain",
-                              value: simpleVals.bandGains[bi],
-                              min: -18,
-                              max: 18,
-                              step: 0.5,
-                              defaultValue: 0,
-                              bipolar: true,
-                              accent: meta.accent,
-                              inactive: isNotch,
-                              disabled: readOnly || isNotch,
-                              title: isNotch ? "Notch possui corte profundo fixo" : undefined,
-                              ariaLabel: `${meta.label} Gain (${displayName})`,
-                              formatDisplay: isNotch ? () => "Cut" : fmtDb,
-                              formatEditInitial: (v) => v.toFixed(1).replace(".", ","),
-                              onChange: (v) =>
-                                applySection((c) => {
-                                  c.eq.enabled = true;
-                                  c.eq.bands[bi].gain_db = v;
-                                }, `${trackId}:eq_b${bi + 1}`),
-                              ...gestureProps(`Equalizador ${meta.label} (${displayName})`),
-                            }}
-                          />
-                          {bType !== "bell" && (
-                            <div className="rack-eq-band-foot">
-                              <span className="rack-eq-type-badge" style={{ color: meta.color }}>
-                                {BAND_TYPE_BADGE[bType]}
-                              </span>
-                            </div>
-                          )}
-                        </div>
-                      );
-                    })}
-                  </div>
-                ) : (
-                  <div className="rack-eq-deck">
-                    <div className="rack-eq-input-stage">
-                      <div className="rack-eq-ssl-meta">
-                        <div className="rack-eq-ssl-title-line">
-                          <span className="rack-eq-ssl-code">IN</span>
-                          <span className="rack-eq-slope-tag">18 dB/oct</span>
-                        </div>
-                        <SteppedSwitchButton
-                          variant="filter"
-                          options={SAT_MODE_OPTIONS}
-                          value={satMode}
-                          disabled={readOnly}
-                          accentColor={satMode === "tube" ? "#c96e2c" : "#2b5d8a"}
-                          ariaLabel={`Preamp Mode (${displayName})`}
-                          onChange={(nextMode) => {
-                            onGestureStart?.(trackId);
-                            applySection((c) => {
-                              c.eq.enabled = true;
-                              c.eq.sat_mode = nextMode;
-                            });
-                            onGestureEnd?.(trackId, `EQ Preamp ${nextMode} (${displayName})`);
-                          }}
-                        />
-                      </div>
-
-                      <div className="rack-eq-ssl-cluster">
-                        <div className="ssl-pos-coax">
-                          <CoaxialKnob
-                            knobStyle="ssl"
-                            plateTone="light"
-                            size="lg"
-                            disabled={readOnly}
-                            outer={{
-                              label: "LPF",
-                              value: cfg.eq.lpf_hz,
-                              min: 1500,
-                              max: 20000,
-                              step: 10,
-                              defaultValue: 20000,
-                              scale: "log",
-                              accent: "steel",
-                              invertedArc: true,
-                              inactive: lpfOff,
-                              ariaLabel: `LPF (${displayName})`,
-                              formatDisplay: (v) => (v >= 19900 ? "Off" : fmtHz(v)),
-                              formatEditInitial: (v) => String(Math.round(v)),
-                              onChange: (v) =>
-                                applySection((c) => {
-                                  c.eq.enabled = true;
-                                  c.eq.lpf_hz = v;
-                                }, `${trackId}:lpf`),
-                              ...gestureProps(`LPF (${displayName})`),
-                            }}
-                            inner={{
-                              label: "HPF",
-                              value: cfg.eq.hpf_hz,
-                              min: 20,
-                              max: 400,
-                              step: 1,
-                              defaultValue: 20,
-                              scale: "log",
-                              accent: "steel",
-                              inactive: hpfOff,
-                              ariaLabel: `HPF (${displayName})`,
-                              formatDisplay: (v) => (v <= 20.5 ? "Off" : fmtHz(v)),
-                              formatEditInitial: (v) => String(Math.round(v)),
-                              onChange: (v) =>
-                                applySection((c) => {
-                                  c.eq.enabled = true;
-                                  c.eq.hpf_hz = v;
-                                }, `${trackId}:hpf`),
-                              ...gestureProps(`HPF (${displayName})`),
-                            }}
-                          />
-                        </div>
-                        <div className="ssl-pos-aux">
-                          <RotaryKnob
-                            label="Drive"
-                            value={satDrive}
-                            min={0}
-                            max={1}
-                            step={0.01}
-                            defaultValue={0}
-                            knobStyle="ssl"
-                            accent={satMode === "tube" ? "copper" : "steel"}
-                            inactive={satDrive <= 0.005}
-                            size="lg"
-                            disabled={readOnly}
-                            ariaLabel={`Drive (${displayName})`}
-                            formatDisplay={(v) => (v <= 0.005 ? "Off" : fmtPct(v))}
-                            formatEditInitial={(v) => String(Math.round(v * 100))}
-                            parseInput={(raw) => parsePercentInput(raw, 0, 1)}
-                            onChange={(v) =>
-                              applySection((c) => {
-                                c.eq.enabled = true;
-                                c.eq.sat_drive = v;
-                              }, `${trackId}:eq_sat`)
-                            }
-                            {...gestureProps(`EQ Drive (${displayName})`)}
-                          />
-                        </div>
-                      </div>
-                    </div>
-
-                    <div className="rack-eq-ssl-chain">
-                      {SSL_EQ_DISPLAY_INDICES.map((idx) => {
-                        const meta = EQ_BAND_META[idx];
-                        const band = cfg.eq.bands[idx];
-                        const bType: EqBandFilterType = band.filter_type ?? "bell";
-                        const isNotch = bType === "notch";
-                        return (
-                          <div key={meta.key} className={`rack-eq-ssl-stage ${meta.bandClass}`}>
-                            <div className="rack-eq-ssl-meta">
-                              <div className="rack-eq-ssl-title-line">
-                                <span className="rack-eq-ssl-code">{SSL_BAND_CODE[meta.key]}</span>
-                                <span className="rack-eq-band-label">{meta.label}</span>
-                              </div>
-                              <SteppedSwitchButton
-                                variant="filter"
-                                options={BAND_TYPE_OPTIONS}
-                                value={bType}
-                                disabled={readOnly}
-                                accentColor={meta.color}
-                                icon={<FilterCurveIcon kind={bType} color={meta.color} />}
-                                ariaLabel={`${meta.label} Type (${displayName})`}
-                                onChange={(nextType) => {
-                                  onGestureStart?.(trackId);
-                                  applySection((c) => {
-                                    c.eq.enabled = true;
-                                    c.eq.bands[idx].filter_type = nextType;
-                                  });
-                                  onGestureEnd?.(
-                                    trackId,
-                                    `EQ ${meta.label} ${nextType} (${displayName})`
-                                  );
-                                }}
-                              />
-                            </div>
-                            <div className="rack-eq-ssl-cluster">
-                              <div className="ssl-pos-coax">
-                                <CoaxialKnob
-                                  knobStyle="ssl"
-                                  plateTone="light"
-                                  size="lg"
-                                  disabled={readOnly}
-                                  outer={{
-                                    label: "Freq",
-                                    value: band.hz,
-                                    min: meta.minHz,
-                                    max: meta.maxHz,
-                                    step: 1,
-                                    defaultValue: meta.hz,
-                                    scale: "log",
-                                    accent: "steel",
-                                    ariaLabel: `${meta.label} Freq`,
-                                    formatDisplay: fmtHz,
-                                    formatEditInitial: (v) => String(Math.round(v)),
-                                    onChange: (v) =>
-                                      applySection((c) => {
-                                        c.eq.enabled = true;
-                                        c.eq.bands[idx].hz = v;
-                                      }, `${trackId}:b${idx + 1}f`),
-                                    ...gestureProps(`EQ ${meta.label} Freq (${displayName})`),
-                                  }}
-                                  inner={{
-                                    label: "Gain",
-                                    value: band.gain_db,
-                                    min: -18,
-                                    max: 18,
-                                    step: 0.5,
-                                    defaultValue: 0,
-                                    bipolar: true,
-                                    accent: meta.accent,
-                                    inactive: isNotch,
-                                    disabled: readOnly || isNotch,
-                                    title: isNotch ? "Notch possui corte profundo fixo" : undefined,
-                                    ariaLabel: `${meta.label} Gain`,
-                                    formatDisplay: isNotch ? () => "Cut" : fmtDb,
-                                    formatEditInitial: (v) => v.toFixed(1).replace(".", ","),
-                                    onChange: (v) =>
-                                      applySection((c) => {
-                                        c.eq.enabled = true;
-                                        c.eq.bands[idx].gain_db = v;
-                                      }, `${trackId}:b${idx + 1}g`),
-                                    ...gestureProps(`EQ ${meta.label} Gain (${displayName})`),
-                                  }}
-                                />
-                              </div>
-                              <div className="ssl-pos-aux">
-                                <RotaryKnob
-                                  label="Q"
-                                  value={band.q}
-                                  min={0.4}
-                                  max={6}
-                                  step={0.1}
-                                  defaultValue={meta.q}
-                                  scale="log"
-                                  knobStyle="ssl"
-                                  accent={meta.accent}
-                                  size="lg"
-                                  disabled={readOnly}
-                                  ariaLabel={`${meta.label} Q`}
-                                  formatDisplay={(v) => v.toFixed(1).replace(".", ",")}
-                                  formatEditInitial={(v) => v.toFixed(1).replace(".", ",")}
-                                  onChange={(v) =>
-                                    applySection((c) => {
-                                      c.eq.enabled = true;
-                                      c.eq.bands[idx].q = v;
-                                    }, `${trackId}:b${idx + 1}q`)
-                                  }
-                                  {...gestureProps(`EQ ${meta.label} Q (${displayName})`)}
-                                />
-                              </div>
-                            </div>
-                          </div>
-                        );
-                      })}
-                    </div>
-                  </div>
-                )}
-              </RackModuleBay>
+                onSimpleBandGainChange={(bi, v) =>
+                  applyPatch(applySimpleTrackEqBandGain(cfg, bi, v), `${trackId}:eq_b${bi + 1}`)
+                }
+                onPatchEq={(updater, opts) => {
+                  if (!opts.continuous) onGestureStart?.(trackId);
+                  applySection(
+                    (c) => updater(c.eq),
+                    opts.continuous ? `${trackId}:${opts.fieldKey}` : undefined
+                  );
+                  if (!opts.continuous) onGestureEnd?.(trackId, opts.label);
+                }}
+                getGestureProps={(_fieldKey, label) => gestureProps(label)}
+              />
             );
           }
 
@@ -860,10 +699,10 @@ export const TrackTreatmentDrawer: React.FC<TrackTreatmentDrawerProps> = ({
               >
                 {viewMode === "simple" ? (
                   <div className="rack-card-basic-top">
-                    <div className="rack-basic-info">
-                      <span className="rack-basic-tag">Noise Gate</span>
-                      <span className="rack-basic-desc">Redução de vazamentos entre notas</span>
-                    </div>
+                    <RackFaceplateIllustration
+                      variant="gate"
+                      active={cfg.enabled && cfg.gate.enabled}
+                    />
                     <RotaryKnob
                       label="Clean"
                       value={simpleVals.leakClean}
@@ -874,11 +713,13 @@ export const TrackTreatmentDrawer: React.FC<TrackTreatmentDrawerProps> = ({
                       knobStyle="neve"
                       plateTone="dark"
                       accent="neve-red"
+                      inactive={!(cfg.enabled && cfg.gate.enabled)}
+                      keepCapColor
                       size="xl"
                       disabled={readOnly}
                       ariaLabel={`Clean (${displayName})`}
                       formatDisplay={fmtPct}
-                      formatEditInitial={(v) => String(Math.round(v * 100))}
+                      formatEditInitial={editPct}
                       parseInput={(raw) => parsePercentInput(raw, 0, 1)}
                       onChange={(v) =>
                         applyPatch(applySimpleTrackMacro(cfg, { leakClean: v }), `${trackId}:gate`)
@@ -900,8 +741,9 @@ export const TrackTreatmentDrawer: React.FC<TrackTreatmentDrawerProps> = ({
                       accent="neve-red"
                       size="md"
                       disabled={readOnly}
+                      ariaLabel={`Gate Threshold (${displayName})`}
                       formatDisplay={fmtDb}
-                      formatEditInitial={(v) => v.toFixed(1).replace(".", ",")}
+                      formatEditInitial={editDec1}
                       onChange={(v) =>
                         applySection((c) => {
                           c.gate.enabled = true;
@@ -921,8 +763,9 @@ export const TrackTreatmentDrawer: React.FC<TrackTreatmentDrawerProps> = ({
                       accent="neve"
                       size="md"
                       disabled={readOnly}
+                      ariaLabel={`Gate Range (${displayName})`}
                       formatDisplay={fmtDb}
-                      formatEditInitial={(v) => v.toFixed(1).replace(".", ",")}
+                      formatEditInitial={editDec1}
                       onChange={(v) =>
                         applySection((c) => {
                           c.gate.enabled = true;
@@ -943,8 +786,9 @@ export const TrackTreatmentDrawer: React.FC<TrackTreatmentDrawerProps> = ({
                       accent="neve"
                       size="md"
                       disabled={readOnly}
+                      ariaLabel={`Gate Attack (${displayName})`}
                       formatDisplay={fmtMs}
-                      formatEditInitial={(v) => v.toFixed(1).replace(".", ",")}
+                      formatEditInitial={editDec1}
                       onChange={(v) =>
                         applySection((c) => {
                           c.gate.enabled = true;
@@ -965,8 +809,9 @@ export const TrackTreatmentDrawer: React.FC<TrackTreatmentDrawerProps> = ({
                       accent="neve"
                       size="md"
                       disabled={readOnly}
+                      ariaLabel={`Gate Hold (${displayName})`}
                       formatDisplay={fmtMs}
-                      formatEditInitial={(v) => String(Math.round(v))}
+                      formatEditInitial={editInt}
                       onChange={(v) =>
                         applySection((c) => {
                           c.gate.enabled = true;
@@ -987,8 +832,9 @@ export const TrackTreatmentDrawer: React.FC<TrackTreatmentDrawerProps> = ({
                       accent="neve"
                       size="md"
                       disabled={readOnly}
+                      ariaLabel={`Gate Release (${displayName})`}
                       formatDisplay={fmtMs}
-                      formatEditInitial={(v) => String(Math.round(v))}
+                      formatEditInitial={editInt}
                       onChange={(v) =>
                         applySection((c) => {
                           c.gate.enabled = true;
@@ -1003,39 +849,29 @@ export const TrackTreatmentDrawer: React.FC<TrackTreatmentDrawerProps> = ({
             );
           }
 
-          // comp (Teletronix LA-2A)
-          const compPresetsBar = (
-            <SteppedSwitchButton
-              variant="preset"
-              prefix="Mode"
-              options={COMP_PRESET_OPTIONS}
-              value={activeCompPreset}
+          return (
+            <CompressorRackModule
+              slotIndex={slotIdx}
+              totalReorderable={4}
+              title={MODULE_TITLES.comp}
+              enabled={cfg.enabled && cfg.comp.enabled}
+              customized={custom}
               disabled={readOnly}
-              ariaLabel={`Compressor Mode (${displayName})`}
-              onChange={(nextId) => {
+              viewMode={viewMode}
+              scopeLabel={displayName}
+              ariaScope="suffix"
+              presetOptions={COMP_PRESET_OPTIONS}
+              activePresetId={activeCompPreset}
+              onSelectPreset={(nextId) => {
                 const preset = COMP_PRESETS.find((p) => p.id === nextId);
                 if (!preset) return;
                 onGestureStart?.(trackId);
                 applyPatch(applyCompPreset(cfg, preset));
                 onGestureEnd?.(trackId, `Compressor ${preset.label} (${displayName})`);
               }}
-            />
-          );
-
-          return (
-            <RackModuleBay
-              slotIndex={slotIdx}
-              totalReorderable={4}
-              title={MODULE_TITLES.comp}
-              moduleKind="comp"
-              enabled={cfg.enabled && cfg.comp.enabled}
-              customized={custom}
-              disabled={readOnly}
-              presetsBar={compPresetsBar}
-              {...ctrls}
+              bayControls={ctrls}
               autoMakeup={cfg.comp.auto_makeup !== false}
-              onToggleAutoMakeup={() => {
-                const nextVal = cfg.comp.auto_makeup === false;
+              onToggleAutoMakeup={(nextVal) => {
                 onGestureStart?.(trackId);
                 applySection((c) => {
                   c.comp.auto_makeup = nextVal;
@@ -1044,178 +880,37 @@ export const TrackTreatmentDrawer: React.FC<TrackTreatmentDrawerProps> = ({
               }}
               onToggleEnabled={toggleSec}
               onResetSection={() => handleResetSection("comp")}
-              meterStrip={
-                <div className="rack-comp-meter-row">
-                  <label className={`rack-la2a-switch ${cfg.comp.peak_clamp ? "on" : ""}`}>
-                    <input
-                      type="checkbox"
-                      checked={cfg.comp.peak_clamp}
-                      disabled={readOnly}
-                      onChange={(e) => {
-                        onGestureStart?.(trackId);
-                        applySection((c) => {
-                          c.comp.enabled = true;
-                          c.comp.peak_clamp = e.target.checked;
-                        });
-                        onGestureEnd?.(trackId, `Limiter (${displayName})`);
-                      }}
-                    />
-                    <span className="la2a-bat-toggle" aria-hidden="true">
-                      <span className="la2a-bat-nut" />
-                      <span className="la2a-bat-lever" />
-                    </span>
-                    <span className="la2a-switch-text">
-                      <span className={cfg.comp.peak_clamp ? "is-active" : ""}>LIMIT</span>
-                      <span className={!cfg.comp.peak_clamp ? "is-active" : ""}>COMP</span>
-                    </span>
-                  </label>
-                  <div className="la2a-meter-escutcheon">
-                    <TrackGrMeter engine={engine} trackId={trackId} kind="comp" compact />
-                  </div>
-                </div>
+              basicValue={simpleVals.dynamics}
+              onBasicChange={(v) =>
+                applyPatch(applySimpleTrackMacro(cfg, { dynamics: v }), `${trackId}:comp`)
               }
-            >
-              {viewMode === "simple" ? (
-                <div className="rack-card-basic-top">
-                  <div className="rack-basic-info">
-                    <span className="rack-basic-tag">Optical Leveler</span>
-                    <span className="rack-basic-desc">Controle de dinâmica e constância</span>
-                  </div>
-                  <RotaryKnob
-                    label="Amount"
-                    value={simpleVals.dynamics}
-                    min={0}
-                    max={1}
-                    step={0.01}
-                    defaultValue={0}
-                    knobStyle="la2a"
-                    accent="la2a"
-                    size="xl"
-                    disabled={readOnly}
-                    ariaLabel={`Amount (${displayName})`}
-                    formatDisplay={fmtPct}
-                    formatEditInitial={(v) => String(Math.round(v * 100))}
-                    parseInput={(raw) => parsePercentInput(raw, 0, 1)}
-                    onChange={(v) =>
-                      applyPatch(applySimpleTrackMacro(cfg, { dynamics: v }), `${trackId}:comp`)
-                    }
-                    {...gestureProps(`Compressor (${displayName})`)}
-                  />
-                </div>
-              ) : (
-                <div className="rack-controls-row">
-                  <RotaryKnob
-                    label="Threshold"
-                    value={cfg.comp.threshold_db}
-                    min={-40}
-                    max={0}
-                    step={0.5}
-                    defaultValue={-16}
-                    knobStyle="la2a"
-                    accent="la2a"
-                    size="md"
-                    disabled={readOnly}
-                    formatDisplay={fmtDb}
-                    formatEditInitial={(v) => v.toFixed(1).replace(".", ",")}
-                    onChange={(v) =>
-                      applySection((c) => {
-                        c.comp.enabled = true;
-                        c.comp.threshold_db = v;
-                      }, `${trackId}:cth`)
-                    }
-                    {...gestureProps(`Comp Threshold (${displayName})`)}
-                  />
-                  <RotaryKnob
-                    label="Ratio"
-                    value={cfg.comp.ratio}
-                    min={1}
-                    max={20}
-                    step={0.5}
-                    defaultValue={3}
-                    scale="log"
-                    knobStyle="la2a"
-                    accent="la2a"
-                    size="md"
-                    disabled={readOnly}
-                    formatDisplay={(v) => `${v.toFixed(1).replace(".", ",")}:1`}
-                    formatEditInitial={(v) => v.toFixed(1).replace(".", ",")}
-                    onChange={(v) =>
-                      applySection((c) => {
-                        c.comp.enabled = true;
-                        c.comp.ratio = v;
-                      }, `${trackId}:crat`)
-                    }
-                    {...gestureProps(`Comp Ratio (${displayName})`)}
-                  />
-                  <RotaryKnob
-                    label="Attack"
-                    value={cfg.comp.attack_ms}
-                    min={0.5}
-                    max={100}
-                    step={0.5}
-                    defaultValue={10}
-                    scale="log"
-                    knobStyle="la2a"
-                    accent="la2a"
-                    size="md"
-                    disabled={readOnly}
-                    formatDisplay={fmtMs}
-                    formatEditInitial={(v) => v.toFixed(1).replace(".", ",")}
-                    onChange={(v) =>
-                      applySection((c) => {
-                        c.comp.enabled = true;
-                        c.comp.attack_ms = v;
-                      }, `${trackId}:catt`)
-                    }
-                    {...gestureProps(`Comp Attack (${displayName})`)}
-                  />
-                  <RotaryKnob
-                    label="Release"
-                    value={cfg.comp.release_ms}
-                    min={20}
-                    max={1000}
-                    step={10}
-                    defaultValue={120}
-                    scale="log"
-                    knobStyle="la2a"
-                    accent="la2a"
-                    size="md"
-                    disabled={readOnly}
-                    formatDisplay={fmtMs}
-                    formatEditInitial={(v) => String(Math.round(v))}
-                    onChange={(v) =>
-                      applySection((c) => {
-                        c.comp.enabled = true;
-                        c.comp.release_ms = v;
-                      }, `${trackId}:crel`)
-                    }
-                    {...gestureProps(`Comp Release (${displayName})`)}
-                  />
-                  <RotaryKnob
-                    label="Makeup"
-                    value={cfg.comp.makeup_db}
-                    min={-6}
-                    max={18}
-                    step={0.5}
-                    defaultValue={0}
-                    bipolar
-                    knobStyle="la2a"
-                    accent="la2a"
-                    size="md"
-                    disabled={readOnly}
-                    formatDisplay={fmtDb}
-                    formatEditInitial={(v) => v.toFixed(1).replace(".", ",")}
-                    onChange={(v) =>
-                      applySection((c) => {
-                        c.comp.enabled = true;
-                        c.comp.makeup_db = v;
-                      }, `${trackId}:cmkp`)
-                    }
-                    {...gestureProps(`Comp Makeup (${displayName})`)}
-                  />
-                </div>
-              )}
-            </RackModuleBay>
+              values={{
+                threshold_db: cfg.comp.threshold_db,
+                ratio: cfg.comp.ratio,
+                attack_ms: cfg.comp.attack_ms,
+                release_ms: cfg.comp.release_ms,
+                makeup_db: cfg.comp.makeup_db,
+              }}
+              onChangeField={(field, v, meta) =>
+                applySection((c) => {
+                  c.comp.enabled = true;
+                  c.comp[field] = v;
+                }, `${trackId}:${meta.fieldKey}`)
+              }
+              peakClamp={{
+                enabled: cfg.comp.peak_clamp,
+                onChange: (checked) => {
+                  onGestureStart?.(trackId);
+                  applySection((c) => {
+                    c.comp.enabled = true;
+                    c.comp.peak_clamp = checked;
+                  });
+                  onGestureEnd?.(trackId, `Limiter (${displayName})`);
+                },
+              }}
+              meter={<TrackGrMeter engine={engine} trackId={trackId} kind="comp" compact />}
+              getGestureProps={(_fieldKey, label) => gestureProps(label)}
+            />
           );
         }}
       />

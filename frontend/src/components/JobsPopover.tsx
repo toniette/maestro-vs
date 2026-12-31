@@ -22,6 +22,7 @@ import {
   getJobKindLabel,
   isJobTerminal,
 } from "../utils/jobHelpers";
+import { withShortcut } from "../utils/shortcuts";
 
 interface JobsPopoverProps {
   controller: UseBackgroundJobsResult;
@@ -55,7 +56,11 @@ export const JobsPopover: React.FC<JobsPopoverProps> = ({
   useEffect(() => {
     if (!isOpen) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") controller.setIsOpen(false);
+      if (e.key !== "Escape" || e.shiftKey) return;
+      e.preventDefault();
+      e.stopPropagation();
+      controller.setIsOpen(false);
+      window.setTimeout(() => document.getElementById("btn-jobs-popover")?.focus(), 0);
     };
     const onDown = (e: MouseEvent) => {
       if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) {
@@ -108,10 +113,11 @@ export const JobsPopover: React.FC<JobsPopoverProps> = ({
         type="button"
         className={triggerClass}
         onClick={(e) => {
-          e.currentTarget.blur();
+          if (e.detail > 0) e.currentTarget.blur();
           controller.toggleOpen();
         }}
         title="Preparo de músicas"
+        aria-haspopup="dialog"
         aria-expanded={isOpen}
       >
         {triggerIcon}
@@ -134,12 +140,15 @@ export const JobsPopover: React.FC<JobsPopoverProps> = ({
               )}
               <button
                 type="button"
-                className="btn-ghost-icon"
-                onClick={() => controller.setIsOpen(false)}
+                className="modal-close-btn xs"
+                onClick={() => {
+                  controller.setIsOpen(false);
+                  window.setTimeout(() => document.getElementById("btn-jobs-popover")?.focus(), 0);
+                }}
                 aria-label="Fechar"
-                title="Fechar"
+                title={withShortcut("Fechar", "escape")}
               >
-                <X size={14} />
+                <X size={13} strokeWidth={2.5} />
               </button>
             </div>
           </div>

@@ -1,6 +1,7 @@
-import React, { useMemo, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { RefreshCw, RotateCcw, Scissors } from "lucide-react";
 import type { ClickSettings, ProjectMap, TrimSettings } from "../types";
+import { withShortcut } from "../utils/shortcuts";
 import { NumericInput } from "./NumericInput";
 
 interface TrimPanelProps {
@@ -8,6 +9,7 @@ interface TrimPanelProps {
   trimSettings: TrimSettings;
   clickSettings: ClickSettings;
   dirty: boolean;
+  clickDirty?: boolean;
   isSaving: boolean;
   readOnly?: boolean;
   onChangeTrim: (next: TrimSettings) => void;
@@ -22,6 +24,7 @@ export const TrimPanel: React.FC<TrimPanelProps> = ({
   trimSettings,
   clickSettings,
   dirty,
+  clickDirty = false,
   isSaving,
   readOnly = false,
   onChangeTrim,
@@ -46,13 +49,37 @@ export const TrimPanel: React.FC<TrimPanelProps> = ({
   }, [project, sr]);
 
   const sourceDurSec = sourceSamples / sr;
-  const minSpanSamples = Math.min(Math.max(1, sourceSamples - 1), sr); // unified 1.0s minimum
+  const minSpanSamples = Math.min(Math.max(1, sourceSamples - 1), sr); // unified 1.0s minimum (clamped for short clips)
+  const minSpanSec = minSpanSamples / sr;
   const firstReg = project.regions[0];
   const nBeats = Math.max(1, firstReg?.time_signature_num ?? 4);
   const firstBeatDur = firstReg ? 60 / Math.max(30, firstReg.target_bpm) : 0.5;
   const maxExtraNegBeats = 2 * nBeats;
   const firstBeatSec = project.beat_times_orig?.[0] ?? 0;
   const firstBeatSample = Math.max(0, Math.min(sourceSamples - 1, Math.round(firstBeatSec * sr)));
+
+  const dragStartTrimRef = useRef<TrimSettings | null>(null);
+  useEffect(() => {
+    if (!draggingHandle) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !e.shiftKey) {
+        e.preventDefault();
+        e.stopPropagation();
+        if (dragStartTrimRef.current) {
+          onChangeTrim(dragStartTrimRef.current);
+        }
+        setDraggingHandle(null);
+      }
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [draggingHandle, onChangeTrim]);
+
+  const stopTargetBar = clickSettings.manual_stop_bar ?? Math.max(1, project.total_bars);
+  const stopTargetRegion =
+    project.regions.find((r) => stopTargetBar >= r.start_bar && stopTargetBar < r.end_bar) ??
+    project.regions[project.regions.length - 1];
+  const stopMaxBeat = Math.max(1, stopTargetRegion?.time_signature_num ?? nBeats);
 
   const analysis = project.trim_analysis ?? null;
   const autoStartSample = analysis?.auto_start_sample ?? 0;
@@ -102,6 +129,7 @@ export const TrimPanel: React.FC<TrimPanelProps> = ({
     e.stopPropagation();
     e.preventDefault();
     e.currentTarget.setPointerCapture(e.pointerId);
+    dragStartTrimRef.current = { ...trimSettings };
     setDraggingHandle(side);
     onTrimGestureStart?.(`trim:${side}`);
   };
@@ -225,7 +253,6 @@ export const TrimPanel: React.FC<TrimPanelProps> = ({
         : "end";
 
   return (
-    <fieldset disabled={readOnly} className="readonly-fieldset">
     <div className="inspector-section">
       <div className="section-heading">
         <span style={{ display: "flex", alignItems: "center", gap: 6 }}>
@@ -381,7 +408,7 @@ export const TrimPanel: React.FC<TrimPanelProps> = ({
             }}
           >
             <span style={{ color: "#6ee7b7" }}>← Margem extra (até 2c)</span>
-            <span style={{ color: "#38bdf8" }}>Azul: c.1 orig. ({firstBeatSec.toFixed(2)}s)</span>
+            <span style={{ color: "#38bdf8" }}>Azul: c.1 orig. ({firstBeatSec.toFixed(2).replace(".", ",")}s)</span>
           </div>
         </div>
       ) : (
@@ -426,7 +453,7 @@ export const TrimPanel: React.FC<TrimPanelProps> = ({
           <NumericInput
             className="input input-mono"
             min={0}
-            max={Number(Math.max(0, sourceDurSec - 1.0).toFixed(2))}
+            max={Number(Math.max(0, sourceDurSec - minSpanSec).toFixed(2))}
             step={0.05}
             decimals={2}
             value={Number((effStartSample / sr).toFixed(2))}
@@ -443,10 +470,10 @@ export const TrimPanel: React.FC<TrimPanelProps> = ({
           />
         </div>
         <div className="field">
-          <label>Fim (s · orig {sourceDurSec.toFixed(1)}s)</label>
+          <label>Fim (s · orig {sourceDurSec.toFixed(1).replace(".", ",")}s)</label>
           <NumericInput
             className="input input-mono"
-            min={Number(Math.min(sourceDurSec, (effStartSample / sr) + 1.0).toFixed(2))}
+            min={Number(Math.min(sourceDurSec, (effStartSample / sr) + minSpanSec).toFixed(2))}
             max={Number(sourceDurSec.toFixed(2))}
             step={0.1}
             decimals={2}
@@ -525,7 +552,7 @@ export const TrimPanel: React.FC<TrimPanelProps> = ({
       {stopMode === "manual" && (
         <div className="field-grid">
           <div className="field">
-            <label>Último clique (Compasso)</label>
+            <label>Último Click (Compasso)</label>
             <NumericInput
               className="input input-mono"
               min={1}
@@ -533,12 +560,17 @@ export const TrimPanel: React.FC<TrimPanelProps> = ({
               step={1}
               integer
               value={clickSettings.manual_stop_bar ?? Math.max(1, project.total_bars)}
-              onChange={(bar) =>
+              onChange={(bar) => {
+                const targetReg =
+                  project.regions.find((r) => bar >= r.start_bar && bar < r.end_bar) ??
+                  project.regions[project.regions.length - 1];
+                const maxB = Math.max(1, targetReg?.time_signature_num ?? nBeats);
                 onChangeClickSettings({
                   ...clickSettings,
                   manual_stop_bar: bar,
-                })
-              }
+                  manual_stop_beat: Math.min(maxB, Math.max(1, clickSettings.manual_stop_beat ?? 1)),
+                });
+              }}
             />
           </div>
           <div className="field">
@@ -546,14 +578,14 @@ export const TrimPanel: React.FC<TrimPanelProps> = ({
             <NumericInput
               className="input input-mono"
               min={1}
-              max={6}
+              max={stopMaxBeat}
               step={1}
               integer
-              value={clickSettings.manual_stop_beat ?? 1}
+              value={Math.min(stopMaxBeat, Math.max(1, clickSettings.manual_stop_beat ?? 1))}
               onChange={(beat) =>
                 onChangeClickSettings({
                   ...clickSettings,
-                  manual_stop_beat: beat,
+                  manual_stop_beat: Math.min(stopMaxBeat, Math.max(1, beat)),
                 })
               }
             />
@@ -588,14 +620,21 @@ export const TrimPanel: React.FC<TrimPanelProps> = ({
 
       <button
         id="btn-apply-trim"
-        className={`btn ${dirty ? "btn-primary" : "btn-secondary"}`}
+        type="button"
+        className={`btn ${dirty || clickDirty ? "btn-primary" : "btn-secondary"}`}
         disabled={isSaving}
         onClick={onApplyTrim}
+        title={withShortcut("Aplicar início e fim", "save_all")}
       >
-        <RefreshCw size={14} />
-        {isSaving ? "Aplicando..." : dirty ? "Aplicar Início e Fim" : "Reaplicar Início e Fim"}
+        <RefreshCw size={14} className={isSaving ? "spin" : ""} />
+        {isSaving
+          ? "Aplicando..."
+          : dirty
+            ? "Aplicar Início e Fim"
+            : clickDirty
+              ? "Aplicar Parada do Click"
+              : "Reaplicar Início e Fim"}
       </button>
     </div>
-    </fieldset>
   );
 };

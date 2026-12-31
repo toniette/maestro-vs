@@ -71,12 +71,54 @@ export function computeCueTimes(
 ): { time_quant: number; speak_time_quant: number } {
   if (!regions.length) return { time_quant: 0, speak_time_quant: 0 };
   const timeQuant = barBeatToQuantTime(bar, beat, regions, false);
-  const first = regions[0];
-  const targetReg =
-    regions.find((r) => bar >= r.start_bar && bar < r.end_bar) ??
-    (bar < first.start_bar ? first : regions[regions.length - 1]);
-  const beatDur = targetReg ? 60 / Math.max(30, targetReg.target_bpm) : 0.5;
-  const speakQuant = Number((timeQuant - Math.max(0, leadBeats) * beatDur).toFixed(4));
+  let remaining = Math.max(0, leadBeats);
+  let curT = timeQuant;
+
+  if (remaining > 0) {
+    let idx = regions.findIndex((r) => bar >= r.start_bar && bar < r.end_bar);
+    if (idx < 0) {
+      if (bar < regions[0].start_bar) {
+        idx = 0;
+      } else {
+        const last = regions[regions.length - 1];
+        const lastBeatDur = 60 / Math.max(30, last.target_bpm);
+        const availAfter = Math.max(0, (curT - last.end_time_quant) / lastBeatDur);
+        if (availAfter >= remaining - 1e-9) {
+          curT -= remaining * lastBeatDur;
+          remaining = 0;
+        } else {
+          curT = last.end_time_quant;
+          remaining -= availAfter;
+          idx = regions.length - 1;
+        }
+      }
+    }
+
+    while (remaining > 1e-9) {
+      const reg = regions[Math.max(0, idx)];
+      const beatDur = 60 / Math.max(30, reg.target_bpm);
+      if (idx <= 0 || curT <= reg.start_time_quant + 1e-9) {
+        if (idx <= 0) {
+          curT -= remaining * beatDur;
+          remaining = 0;
+          break;
+        }
+        idx -= 1;
+        continue;
+      }
+      const avail = Math.max(0, (curT - reg.start_time_quant) / beatDur);
+      if (avail >= remaining - 1e-9) {
+        curT -= remaining * beatDur;
+        remaining = 0;
+      } else {
+        curT = reg.start_time_quant;
+        remaining -= avail;
+        idx -= 1;
+      }
+    }
+  }
+
+  const speakQuant = Number(curT.toFixed(4));
   return { time_quant: timeQuant, speak_time_quant: speakQuant };
 }
 
@@ -123,7 +165,24 @@ export function quantTimeToSnappedBarBeat(
   let regIdx = regions.findIndex(
     (r) => clamped >= r.start_time_quant - 1e-6 && clamped < r.end_time_quant
   );
-  if (regIdx < 0) regIdx = regions.length - 1;
+  if (regIdx < 0) {
+    let bestIdx = 0;
+    let bestDist = Infinity;
+    for (let i = 0; i < regions.length; i++) {
+      const r = regions[i];
+      const dist =
+        clamped < r.start_time_quant
+          ? r.start_time_quant - clamped
+          : clamped >= r.end_time_quant
+          ? clamped - r.end_time_quant
+          : 0;
+      if (dist < bestDist) {
+        bestDist = dist;
+        bestIdx = i;
+      }
+    }
+    regIdx = bestIdx;
+  }
 
   const reg = regions[regIdx];
   const beatDur = 60 / Math.max(30, reg.target_bpm);
@@ -211,28 +270,40 @@ export function changeRegionMeterPreservingBeats(
   const safeNum = Math.max(1, Math.round(newNum));
   const safeDen = Math.max(1, Math.round(newDen));
   let cursor = 1;
+  let timeCursor = regions.length > 0 ? regions[0].start_time_quant : 0;
   return regions.map((r) => {
+    const oldBars = Math.max(1, r.end_bar - r.start_bar);
+    const beatDur = 60 / Math.max(30, r.target_bpm);
     if (r.id === regionId) {
-      const oldBars = Math.max(1, r.end_bar - r.start_bar);
       const oldBeats = oldBars * Math.max(1, r.time_signature_num);
       const newBars = Math.max(1, Math.round(oldBeats / safeNum));
+      const newStartTime = Number(timeCursor.toFixed(4));
+      const newEndTime = Number((newStartTime + newBars * safeNum * beatDur).toFixed(4));
       const updated: TempoRegion = {
         ...r,
         start_bar: cursor,
         end_bar: cursor + newBars,
+        start_time_quant: newStartTime,
+        end_time_quant: newEndTime,
         time_signature_num: safeNum,
         time_signature_den: safeDen,
       };
       cursor += newBars;
+      timeCursor = newEndTime;
       return updated;
     }
-    const bars = Math.max(1, r.end_bar - r.start_bar);
+    const origDur = Math.max(0.01, r.end_time_quant - r.start_time_quant);
+    const newStartTime = Number(timeCursor.toFixed(4));
+    const newEndTime = Number((newStartTime + origDur).toFixed(4));
     const shifted: TempoRegion = {
       ...r,
       start_bar: cursor,
-      end_bar: cursor + bars,
+      end_bar: cursor + oldBars,
+      start_time_quant: newStartTime,
+      end_time_quant: newEndTime,
     };
-    cursor += bars;
+    cursor += oldBars;
+    timeCursor = newEndTime;
     return shifted;
   });
 }

@@ -114,13 +114,70 @@ def clear_project_transpositions(pdir: Path, project: ProjectMap) -> None:
     project.transpose_semitones = 0
 
 
+def _compute_base_stems_fingerprint(pdir: Path, project: ProjectMap, transpose_drums: bool) -> str:
+    import hashlib
+    h = hashlib.sha256()
+    tracks_dir = pdir / "tracks"
+    h.update(f"sr={int(project.sample_rate or 44100)}|n={int(project.total_num_samples or 0)}".encode("utf-8"))
+    for tr in sorted(project.tracks, key=lambda t: t.id):
+        if tr.id not in MUSICAL_TRACK_IDS:
+            continue
+        if tr.id == "drums" and not transpose_drums:
+            continue
+        wp = tracks_dir / tr.filename
+        if wp.exists():
+            st = wp.stat()
+            h.update(f"|{tr.id}:{st.st_size}:{st.st_mtime_ns}".encode("utf-8"))
+    return h.hexdigest()[:24]
+
+
+def _verify_transposition_dir(
+    pdir: Path,
+    project: ProjectMap,
+    semitones: int,
+    transpose_drums: bool,
+) -> bool:
+    tdir = get_transposition_dir(pdir, semitones, transpose_drums=transpose_drums)
+    if not tdir.exists():
+        return False
+    tracks_dir = pdir / "tracks"
+    for tr in project.tracks:
+        if tr.id not in MUSICAL_TRACK_IDS:
+            continue
+        if tr.id == "drums" and not transpose_drums:
+            continue
+        if (tracks_dir / tr.filename).exists():
+            if not (tdir / f"{tr.id}.wav").exists():
+                return False
+    meta_path = tdir / "meta.json"
+    if meta_path.exists():
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            if not isinstance(meta, dict):
+                return False
+            exp_samples = meta.get("total_num_samples")
+            if exp_samples is not None and int(project.total_num_samples or 0) > 0:
+                if int(exp_samples) != int(project.total_num_samples):
+                    return False
+            exp_fp = meta.get("base_fingerprint")
+            if exp_fp:
+                if exp_fp != _compute_base_stems_fingerprint(pdir, project, transpose_drums):
+                    return False
+        except Exception:
+            return False
+    return True
+
+
 def find_cached_transposition(
     project: ProjectMap,
     semitones: int,
     transpose_drums: bool,
+    pdir: Optional[Path] = None,
 ) -> Optional[TranspositionCacheEntry]:
     for entry in project.cached_transpositions:
         if entry.semitones == semitones and bool(entry.transpose_drums) == bool(transpose_drums):
+            if pdir is not None and not _verify_transposition_dir(pdir, project, semitones, transpose_drums):
+                return None
             return entry
     return None
 
@@ -137,6 +194,8 @@ def resolve_track_wav_for_transpose(
     if semitones == 0 or track_id not in MUSICAL_TRACK_IDS:
         return base_wav
     if track_id == "drums" and not transpose_drums:
+        return base_wav
+    if find_cached_transposition(project, semitones, transpose_drums, pdir=pdir) is None:
         return base_wav
     t_wav = get_transposition_dir(pdir, semitones, transpose_drums=transpose_drums) / f"{track_id}.wav"
     if t_wav.exists():
@@ -304,8 +363,15 @@ def transpose_project_stems(
             "linked_gain": round(float(linked_gain), 6),
             "loudness_lufs": lufs,
             "true_peak_db": peak_db,
+            "total_num_samples": int(project.total_num_samples or 0),
+            "base_fingerprint": _compute_base_stems_fingerprint(pdir, project, transpose_drums),
         }
-        (staging_dir / "meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+        meta_tmp = staging_dir / ".meta.json.tmp"
+        with open(meta_tmp, "w", encoding="utf-8") as f:
+            f.write(json.dumps(meta, indent=2))
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(meta_tmp, staging_dir / "meta.json")
 
         _swap_dir_atomic(staging_dir, target_dir)
     except BaseException:

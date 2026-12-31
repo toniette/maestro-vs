@@ -82,7 +82,7 @@ class TrimSettings(BaseModel):
     start_sample: int = Field(default=0, ge=0)
     end_sample: Optional[int] = Field(default=None, ge=1)
     tail_fade_out_ms: int = Field(default=120, ge=0, le=1000)
-    extra_head_beats: int = Field(default=0, ge=0, le=12)
+    extra_head_beats: int = Field(default=0, ge=0, le=14)
 
 
 class TrimAnalysis(BaseModel):
@@ -125,10 +125,10 @@ class TempoRegion(BaseModel):
     start_bar: int = Field(ge=1)
     end_bar: int = Field(ge=1)  # inclusive end bar (or exclusive? We use start_bar inclusive, end_bar exclusive for exact math!)
     # Convention: region covers bars [start_bar, end_bar) (1-indexed), so a 4-bar intro is start_bar=1, end_bar=5.
-    original_bpm: float
-    target_bpm: float
-    time_signature_num: int = 4
-    time_signature_den: int = 4
+    original_bpm: float = Field(gt=0.0, le=400.0, allow_inf_nan=False)
+    target_bpm: float = Field(gt=0.0, le=400.0, allow_inf_nan=False)
+    time_signature_num: int = Field(default=4, ge=1, le=16)
+    time_signature_den: int = Field(default=4, ge=1, le=32)
     start_time_orig: float = 0.0
     end_time_orig: float = 0.0
     start_time_quant: float = 0.0
@@ -232,9 +232,9 @@ class RegenciaSettings(BaseModel):
 
 class ProcessingConfig(BaseModel):
     separation_engine: SeparationEngine = SeparationEngine.HTDEMUCS_6S
-    sample_rate: int = 44100
+    sample_rate: int = Field(default=44100, ge=8000, le=192000)
     tempo_change_sensitivity: float = Field(default=0.5, ge=0.0, le=1.0)
-    force_single_bpm: Optional[float] = None
+    force_single_bpm: Optional[float] = Field(default=None, gt=0.0, le=400.0, allow_inf_nan=False)
     click: ClickSettings = Field(default_factory=ClickSettings)
     regencia: RegenciaSettings = Field(default_factory=RegenciaSettings)
     trim: TrimSettings = Field(default_factory=TrimSettings)
@@ -553,17 +553,43 @@ class PlaybackGuardPayload(BaseModel):
 
 class ExportRequest(BaseModel):
     output_dir: Optional[str] = None    # If None, exports to project exports folder and returns ZIP path
-    sample_rate: int = 44100
-    bit_depth: int = 24                 # 16 or 24
+    sample_rate: int = Field(default=44100, ge=8000, le=192000)
+    bit_depth: Literal[16, 24] = 24     # 16 or 24
     include_tracks: List[str] = Field(default_factory=lambda: list(ALL_TRACK_IDS))
     include_combined_guide: bool = True # 03_Click_e_Regencia.wav
     include_vs_mix: bool = True         # 10_VS_Mix_Sem_Click.wav
     exclude_vocals_from_vs_mix: bool = False
     track_gains: Dict[str, float] = Field(default_factory=dict)
-    vs_trim_db: float = 0.0
-    global_trim_db: float = Field(default=0.0, allow_inf_nan=False)
+    track_mono: Dict[str, bool] = Field(default_factory=dict)
+    track_pans: Dict[str, float] = Field(default_factory=dict)
+    vs_trim_db: float = Field(default=0.0, ge=-60.0, le=24.0, allow_inf_nan=False)
+    global_trim_db: float = Field(default=0.0, ge=-60.0, le=24.0, allow_inf_nan=False)
     apply_track_dsp: bool = True
     show_master_chain: Optional[MasterChainSettings] = None
     transpose_semitones: int = Field(default=0, ge=-6, le=6)
     transpose_drums: bool = False
     as_zip: bool = True
+
+    @field_validator("track_gains")
+    @classmethod
+    def _validate_track_gains(cls, v: Dict[str, float]) -> Dict[str, float]:
+        import math
+        out: Dict[str, float] = {}
+        for k, val in v.items():
+            fv = float(val)
+            if not math.isfinite(fv) or fv < 0.0 or fv > 4.0:
+                raise ValueError(f"Ganho inválido para '{k}': {val} (esperado 0.0..4.0).")
+            out[k] = fv
+        return out
+
+    @field_validator("track_pans")
+    @classmethod
+    def _validate_track_pans(cls, v: Dict[str, float]) -> Dict[str, float]:
+        import math
+        out: Dict[str, float] = {}
+        for k, val in v.items():
+            fv = float(val)
+            if not math.isfinite(fv) or fv < -1.0 or fv > 1.0:
+                raise ValueError(f"Pan inválido para '{k}': {val} (esperado -1.0..1.0).")
+            out[k] = fv
+        return out

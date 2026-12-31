@@ -1,6 +1,7 @@
-use std::f64::consts::PI;
+use std::f64::consts::{LN_10, PI};
 
 pub const SQRT_2_INV: f64 = std::f64::consts::FRAC_1_SQRT_2;
+const DB_TO_LN: f64 = LN_10 / 20.0;
 
 /// Software flush-to-zero and non-finite guard (essential on wasm32 without MXCSR FTZ/DAZ).
 #[inline]
@@ -21,9 +22,9 @@ pub fn ftz_f32(x: f32) -> f32 {
     }
 }
 
-#[inline]
+#[inline(always)]
 pub fn db_to_lin(db: f64) -> f64 {
-    10.0_f64.powf(db / 20.0)
+    (db * DB_TO_LN).exp()
 }
 
 #[inline]
@@ -31,17 +32,34 @@ pub fn lin_to_db(lin: f64) -> f64 {
     20.0 * lin.max(1e-12).log10()
 }
 
+/// Strictly monotonic, C¹-continuous (C² at 0, C∞ on ℝ) tanh approximation bounded in [-1, 1].
+/// Uses exact (e^(|x|/2))^4 polynomial factor without cancellation near 0.
 #[inline(always)]
 pub fn fast_tanh(x: f64) -> f64 {
-    if x >= 4.0 {
-        return 1.0;
+    let ax = x.abs();
+    if ax >= 100.0 {
+        return x.signum();
     }
-    if x <= -4.0 {
-        return -1.0;
+    // d = s - 1 where s = 4th-order Taylor of exp(ax / 2)
+    let d = ax * (0.5 + ax * (0.125 + ax * ((1.0 / 48.0) + ax * (1.0 / 384.0))));
+    let s2_m1 = d * (2.0 + d);
+    let e_m1 = s2_m1 * (2.0 + s2_m1);
+    let t = e_m1 / (e_m1 + 2.0);
+    if x < 0.0 { -t } else { t }
+}
+
+#[inline(always)]
+fn trans_curve(u: f64) -> f64 {
+    0.42 * fast_tanh(u) + 0.43 * fast_tanh(u * 1.75) + 0.15 * (u / (1.0 + u.abs()))
+}
+
+#[inline(always)]
+fn tube_curve(u: f64, neg_asym: f64) -> f64 {
+    if u >= 0.0 {
+        fast_tanh(u)
+    } else {
+        fast_tanh(u * neg_asym)
     }
-    let x2 = x * x;
-    let x4 = x2 * x2;
-    x * (945.0 + 105.0 * x2 + x4) / (945.0 + 420.0 * x2 + 15.0 * x4)
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -50,8 +68,10 @@ pub struct EqSatBlockCtx {
     pub is_transistor: bool,
     pub k_drive: f64,
     pub bias: f64,
-    pub tanh_bias: f64,
+    pub neg_asym: f64,
+    pub base: f64,
     pub inv_norm: f64,
+    pub wet: f64,
     pub dc_r: f64,
 }
 
@@ -65,43 +85,54 @@ impl EqSatBlockCtx {
                 is_transistor,
                 k_drive: 1.0,
                 bias: 0.0,
-                tanh_bias: 0.0,
+                neg_asym: 1.0,
+                base: 0.0,
                 inv_norm: 1.0,
+                wet: 0.0,
                 dc_r: 0.998,
             };
         }
+        let wet = (d / 0.08).min(1.0);
         let dc_r = (1.0 - (2.0 * PI * 10.0 / sr.max(8000.0))).clamp(0.95, 0.9999);
         if is_transistor {
-            // Class-A solid-state: crisp symmetric blend of 0.78*tanh + 0.22*algebraic soft-clip
-            let k_drive = 1.0 + d * 3.6;
-            let bias = 0.02 * d;
-            let ref_t = fast_tanh(k_drive + bias);
-            let ref_a = (k_drive + bias) / (1.0 + (k_drive + bias).abs());
-            let base_t = fast_tanh(bias);
-            let base_a = bias / (1.0 + bias.abs());
-            let denom = (0.78 * (ref_t - base_t) + 0.22 * (ref_a - base_a)).max(1e-6);
+            // Aggressive Class-A solid-state console overdrive: crisp odd harmonics, steeper knee
+            let k_drive = 1.0 + d * 6.0 + d * d * 15.0;
+            let bias = 0.03 * d;
+            let base = trans_curve(bias);
+            let ref_pos = trans_curve(k_drive + bias) - base;
+            let ref_neg = base - trans_curve(-k_drive + bias);
+            let denom = (0.5 * (ref_pos + ref_neg)).max(1e-6);
+            let comp = 1.0 / (1.0 + 0.16 * (k_drive - 1.0)).powf(0.35);
             Self {
                 active: true,
                 is_transistor: true,
                 k_drive,
                 bias,
-                tanh_bias: base_t,
-                inv_norm: 1.0 / denom,
+                neg_asym: 1.0,
+                base,
+                inv_norm: comp / denom,
+                wet,
                 dc_r,
             }
         } else {
-            // Triode tube: warm asymmetric even-harmonic saturation
-            let k_drive = 1.0 + d * 2.8;
-            let bias = 0.14 * d;
-            let base_t = fast_tanh(bias);
-            let denom = (fast_tanh(k_drive + bias) - base_t).max(1e-6);
+            // Aggressive asymmetric triode tube overdrive: thick 2nd-harmonic warmth + asymmetric knee
+            let k_drive = 1.0 + d * 5.0 + d * d * 11.0;
+            let bias = 0.28 * d + 0.24 * d * d;
+            let neg_asym = 1.0 + 0.45 * d;
+            let base = tube_curve(bias, neg_asym);
+            let ref_pos = tube_curve(k_drive + bias, neg_asym) - base;
+            let ref_neg = base - tube_curve(-k_drive + bias, neg_asym);
+            let denom = (0.5 * (ref_pos + ref_neg)).max(1e-6);
+            let comp = 1.0 / (1.0 + 0.14 * (k_drive - 1.0)).powf(0.35);
             Self {
                 active: true,
                 is_transistor: false,
                 k_drive,
                 bias,
-                tanh_bias: base_t,
-                inv_norm: 1.0 / denom,
+                neg_asym,
+                base,
+                inv_norm: comp / denom,
+                wet,
                 dc_r,
             }
         }
@@ -111,15 +142,16 @@ impl EqSatBlockCtx {
 #[inline(always)]
 fn eval_eq_sat_curve(v: f64, ctx: &EqSatBlockCtx) -> f64 {
     let u = v * ctx.k_drive + ctx.bias;
-    if ctx.is_transistor {
-        let t = fast_tanh(u) - ctx.tanh_bias;
-        let a = u / (1.0 + u.abs()) - ctx.bias / (1.0 + ctx.bias.abs());
-        (0.78 * t + 0.22 * a) * ctx.inv_norm
+    let shaped = if ctx.is_transistor {
+        trans_curve(u)
     } else {
-        (fast_tanh(u) - ctx.tanh_bias) * ctx.inv_norm
-    }
+        tube_curve(u, ctx.neg_asym)
+    };
+    let sat = (shaped - ctx.base) * ctx.inv_norm;
+    v + (sat - v) * ctx.wet
 }
 
+/// 4x linear-oversampled Tube/Transistor waveshaper (keeps legacy symbol name for callers).
 #[inline(always)]
 pub fn eq_sat_sample_2x(
     x: f64,
@@ -128,11 +160,16 @@ pub fn eq_sat_sample_2x(
     dc_x: &mut f64,
     dc_y: &mut f64,
 ) -> f64 {
-    let mid = 0.5 * (*prev + x);
+    let p = *prev;
     *prev = x;
-    let y0 = eval_eq_sat_curve(mid, ctx);
-    let y1 = eval_eq_sat_curve(x, ctx);
-    let sat = 0.5 * (y0 + y1);
+    let s1 = p + 0.25 * (x - p);
+    let s2 = 0.5 * (p + x);
+    let s3 = p + 0.75 * (x - p);
+    let sat = 0.25
+        * (eval_eq_sat_curve(s1, ctx)
+            + eval_eq_sat_curve(s2, ctx)
+            + eval_eq_sat_curve(s3, ctx)
+            + eval_eq_sat_curve(x, ctx));
     let y = ftz(sat - *dc_x + ctx.dc_r * *dc_y);
     *dc_x = sat;
     *dc_y = y;
@@ -244,7 +281,7 @@ impl Biquad64 {
 
     pub fn set_notch(&mut self, sr: f64, hz: f64, q: f64) {
         let (sin_w, cos_w) = Self::clamped_omega(sr, hz);
-        let alpha = sin_w / (2.0 * q.max(0.1));
+        let alpha = sin_w / (2.0 * q.clamp(0.4, 30.0));
         self.set_normalized(1.0, -2.0 * cos_w, 1.0, 1.0 + alpha, -2.0 * cos_w, 1.0 - alpha);
     }
 
@@ -260,9 +297,9 @@ impl Biquad64 {
             self.set_identity();
             return;
         }
-        let a = 10.0_f64.powf(gain_db / 40.0);
+        let a = db_to_lin(gain_db * 0.5);
         let (sin_w, cos_w) = Self::clamped_omega(sr, hz);
-        let alpha = sin_w / (2.0 * q.max(0.25));
+        let alpha = sin_w / (2.0 * q.clamp(0.4, 1.4));
         let two_sqrt_a_alpha = 2.0 * a.sqrt() * alpha;
         let b0 = a * ((a + 1.0) - (a - 1.0) * cos_w + two_sqrt_a_alpha);
         let b1 = 2.0 * a * ((a - 1.0) - (a + 1.0) * cos_w);
@@ -278,9 +315,9 @@ impl Biquad64 {
             self.set_identity();
             return;
         }
-        let a = 10.0_f64.powf(gain_db / 40.0);
+        let a = db_to_lin(gain_db * 0.5);
         let (sin_w, cos_w) = Self::clamped_omega(sr, hz);
-        let alpha = sin_w / (2.0 * q.max(0.25));
+        let alpha = sin_w / (2.0 * q.clamp(0.4, 1.4));
         let two_sqrt_a_alpha = 2.0 * a.sqrt() * alpha;
         let b0 = a * ((a + 1.0) + (a - 1.0) * cos_w + two_sqrt_a_alpha);
         let b1 = -2.0 * a * ((a - 1.0) + (a + 1.0) * cos_w);
@@ -346,7 +383,7 @@ impl Biquad64 {
         }
         let a = 10.0_f64.powf(gain_db / 40.0);
         let (sin_w, cos_w) = Self::clamped_omega(sr, hz);
-        let alpha = sin_w / (2.0 * q.max(0.1));
+        let alpha = sin_w / (2.0 * q.clamp(0.4, 12.0));
         let b0 = 1.0 + alpha * a;
         let b1 = -2.0 * cos_w;
         let b2 = 1.0 - alpha * a;
@@ -374,8 +411,80 @@ impl Biquad64 {
     }
 }
 
+const BUTTER6_QS: [f64; 3] = [
+    0.5176380902050415,
+    SQRT_2_INV,
+    1.9318516525781366,
+];
+
+const BUTTER8_QS: [f64; 4] = [
+    0.5097955791041592,
+    0.6013448869350453,
+    0.8999762231364157,
+    2.562915447741506,
+];
+
+/// Configure a 4-biquad HPF bank for slopes 0..=7:
+/// 0=6dB/oct, 1=12dB/oct Butter, 2=LR12 (Q=0.5), 3=18dB/oct Butter,
+/// 4=24dB/oct Butter, 5=LR24, 6=48dB/oct Butter (8th-order), 7=36dB/oct Butter (6th-order).
+pub fn configure_hpf_bank(stages: &mut [Biquad64; 4], sr: f64, hz: f64, slope_code: u8) {
+    if hz <= 20.5 {
+        for s in stages.iter_mut() {
+            s.set_identity();
+        }
+        return;
+    }
+    if slope_code == 6 {
+        for (i, &q) in BUTTER8_QS.iter().enumerate() {
+            stages[i].set_hpf(sr, hz, q);
+        }
+        return;
+    }
+    if slope_code == 7 {
+        for (i, &q) in BUTTER6_QS.iter().enumerate() {
+            stages[i].set_hpf(sr, hz, q);
+        }
+        stages[3].set_identity();
+        return;
+    }
+    let (s0, rest) = stages.split_at_mut(1);
+    configure_hpf_pair(&mut s0[0], &mut rest[0], sr, hz, slope_code);
+    rest[1].set_identity();
+    rest[2].set_identity();
+}
+
+/// Configure a 4-biquad LPF bank for slopes 0..=7:
+/// 0=6dB/oct, 1=12dB/oct Butter, 2=LR12 (Q=0.5), 3=18dB/oct Butter,
+/// 4=24dB/oct Butter, 5=LR24, 6=48dB/oct Butter (8th-order), 7=36dB/oct Butter (6th-order).
+pub fn configure_lpf_bank(stages: &mut [Biquad64; 4], sr: f64, hz: f64, slope_code: u8) {
+    if hz >= 19900.0 {
+        for s in stages.iter_mut() {
+            s.set_identity();
+        }
+        return;
+    }
+    if slope_code == 6 {
+        for (i, &q) in BUTTER8_QS.iter().enumerate() {
+            stages[i].set_lpf(sr, hz, q);
+        }
+        return;
+    }
+    if slope_code == 7 {
+        for (i, &q) in BUTTER6_QS.iter().enumerate() {
+            stages[i].set_lpf(sr, hz, q);
+        }
+        stages[3].set_identity();
+        return;
+    }
+    let (s0, rest) = stages.split_at_mut(1);
+    configure_lpf_pair(&mut s0[0], &mut rest[0], sr, hz, slope_code);
+    rest[1].set_identity();
+    rest[2].set_identity();
+}
+
 /// Configure a 2-biquad HPF pair for slopes 0..=5:
 /// 0=6dB/oct, 1=12dB/oct Butter, 2=LR12 (Q=0.5), 3=18dB/oct Butter, 4=24dB/oct Butter, 5=LR24.
+#[allow(dead_code)]
 pub fn configure_hpf_pair(s1: &mut Biquad64, s2: &mut Biquad64, sr: f64, hz: f64, slope_code: u8) {
     if hz <= 20.5 {
         s1.set_identity();
@@ -412,6 +521,7 @@ pub fn configure_hpf_pair(s1: &mut Biquad64, s2: &mut Biquad64, sr: f64, hz: f64
 
 /// Configure a 2-biquad LPF pair for slopes 0..=5:
 /// 0=6dB/oct, 1=12dB/oct Butter, 2=LR12 (Q=0.5), 3=18dB/oct Butter, 4=24dB/oct Butter, 5=LR24.
+#[allow(dead_code)]
 pub fn configure_lpf_pair(s1: &mut Biquad64, s2: &mut Biquad64, sr: f64, hz: f64, slope_code: u8) {
     if hz >= 19900.0 {
         s1.set_identity();
@@ -464,47 +574,66 @@ pub fn configure_eq_band(
     }
 }
 
-/// Phase-compensated 3-band Linkwitz-Riley 4th-order (LR4) crossover in Float64.
-/// Identity: AP2(f_high)*LP4(f_low) + LP4(f_high)*HP4(f_low) + HP4(f_high)*HP4(f_low)
-///         = AP2(f_high)*AP2(f_low), yielding exact unity magnitude across 20 Hz - 20 kHz.
+/// Phase-compensated 4-band Linkwitz-Riley 4th-order (LR4) crossover in Float64.
+/// Balanced tree split at f_mid, with AP2 phase alignment on each half before sub-splits:
+///   (lo, lmid) = split(AP2(f_high) * LP4(f_mid) * x, f_low)
+///   (hmid, hi) = split(AP2(f_low)  * HP4(f_mid) * x, f_high)
+/// Exact sum identity: lo + lmid + hmid + hi = AP2(f_low) * AP2(f_high) * AP2(f_mid) * x,
+/// yielding exact unity magnitude across 20 Hz - 20 kHz.
 #[derive(Copy, Clone, Debug)]
-pub struct Lr4Crossover3Band {
+pub struct Lr4Crossover4Band {
+    lp_mid_1: Biquad64,
+    lp_mid_2: Biquad64,
+    hp_mid_1: Biquad64,
+    hp_mid_2: Biquad64,
+    ap_hi_on_lo: Biquad64,
+    ap_lo_on_hi: Biquad64,
     lp_lo_1: Biquad64,
     lp_lo_2: Biquad64,
     hp_lo_1: Biquad64,
     hp_lo_2: Biquad64,
-    ap_hi_on_lo: Biquad64,
     lp_hi_1: Biquad64,
     lp_hi_2: Biquad64,
     hp_hi_1: Biquad64,
     hp_hi_2: Biquad64,
 }
 
-impl Lr4Crossover3Band {
-    pub fn new(sr: f64, f_low: f64, f_high: f64) -> Self {
+impl Lr4Crossover4Band {
+    pub fn new(sr: f64, f_low: f64, f_mid: f64, f_high: f64) -> Self {
         let mut s = Self {
+            lp_mid_1: Biquad64::identity(),
+            lp_mid_2: Biquad64::identity(),
+            hp_mid_1: Biquad64::identity(),
+            hp_mid_2: Biquad64::identity(),
+            ap_hi_on_lo: Biquad64::identity(),
+            ap_lo_on_hi: Biquad64::identity(),
             lp_lo_1: Biquad64::identity(),
             lp_lo_2: Biquad64::identity(),
             hp_lo_1: Biquad64::identity(),
             hp_lo_2: Biquad64::identity(),
-            ap_hi_on_lo: Biquad64::identity(),
             lp_hi_1: Biquad64::identity(),
             lp_hi_2: Biquad64::identity(),
             hp_hi_1: Biquad64::identity(),
             hp_hi_2: Biquad64::identity(),
         };
-        s.set_frequencies(sr, f_low, f_high);
+        s.set_frequencies(sr, f_low, f_mid, f_high);
         s
     }
 
-    pub fn set_frequencies(&mut self, sr: f64, f_low: f64, f_high: f64) {
-        let fl = f_low.clamp(60.0, 800.0);
-        let fh = f_high.max(fl * 2.0).clamp(1000.0, (sr * 0.45).min(12000.0));
+    pub fn set_frequencies(&mut self, sr: f64, f_low: f64, f_mid: f64, f_high: f64) {
+        let fl = f_low.clamp(60.0, 600.0);
+        let fm = f_mid.max(fl * 1.5).clamp(250.0, 3000.0);
+        let fh = f_high.max(fm * 1.5).clamp(1200.0, (sr * 0.45).min(12000.0));
+        self.lp_mid_1.set_lpf(sr, fm, SQRT_2_INV);
+        self.lp_mid_2.set_lpf(sr, fm, SQRT_2_INV);
+        self.hp_mid_1.set_hpf(sr, fm, SQRT_2_INV);
+        self.hp_mid_2.set_hpf(sr, fm, SQRT_2_INV);
+        self.ap_hi_on_lo.set_allpass(sr, fh, SQRT_2_INV);
+        self.ap_lo_on_hi.set_allpass(sr, fl, SQRT_2_INV);
         self.lp_lo_1.set_lpf(sr, fl, SQRT_2_INV);
         self.lp_lo_2.set_lpf(sr, fl, SQRT_2_INV);
         self.hp_lo_1.set_hpf(sr, fl, SQRT_2_INV);
         self.hp_lo_2.set_hpf(sr, fl, SQRT_2_INV);
-        self.ap_hi_on_lo.set_allpass(sr, fh, SQRT_2_INV);
         self.lp_hi_1.set_lpf(sr, fh, SQRT_2_INV);
         self.lp_hi_2.set_lpf(sr, fh, SQRT_2_INV);
         self.hp_hi_1.set_hpf(sr, fh, SQRT_2_INV);
@@ -512,11 +641,16 @@ impl Lr4Crossover3Band {
     }
 
     pub fn reset(&mut self) {
+        self.lp_mid_1.reset();
+        self.lp_mid_2.reset();
+        self.hp_mid_1.reset();
+        self.hp_mid_2.reset();
+        self.ap_hi_on_lo.reset();
+        self.ap_lo_on_hi.reset();
         self.lp_lo_1.reset();
         self.lp_lo_2.reset();
         self.hp_lo_1.reset();
         self.hp_lo_2.reset();
-        self.ap_hi_on_lo.reset();
         self.lp_hi_1.reset();
         self.lp_hi_2.reset();
         self.hp_hi_1.reset();
@@ -524,11 +658,16 @@ impl Lr4Crossover3Band {
     }
 
     pub fn flush_denormals(&mut self) {
+        self.lp_mid_1.flush_denormals();
+        self.lp_mid_2.flush_denormals();
+        self.hp_mid_1.flush_denormals();
+        self.hp_mid_2.flush_denormals();
+        self.ap_hi_on_lo.flush_denormals();
+        self.ap_lo_on_hi.flush_denormals();
         self.lp_lo_1.flush_denormals();
         self.lp_lo_2.flush_denormals();
         self.hp_lo_1.flush_denormals();
         self.hp_lo_2.flush_denormals();
-        self.ap_hi_on_lo.flush_denormals();
         self.lp_hi_1.flush_denormals();
         self.lp_hi_2.flush_denormals();
         self.hp_hi_1.flush_denormals();
@@ -536,13 +675,14 @@ impl Lr4Crossover3Band {
     }
 
     #[inline]
-    pub fn process(&mut self, x: f64) -> (f64, f64, f64) {
-        let lo_raw = self.lp_lo_2.process(self.lp_lo_1.process(x));
-        let lo = self.ap_hi_on_lo.process(lo_raw);
-        let mh = self.hp_lo_2.process(self.hp_lo_1.process(x));
-        let mid = self.lp_hi_2.process(self.lp_hi_1.process(mh));
-        let hi = self.hp_hi_2.process(self.hp_hi_1.process(mh));
-        (lo, mid, hi)
+    pub fn process(&mut self, x: f64) -> (f64, f64, f64, f64) {
+        let lo_branch = self.ap_hi_on_lo.process(self.lp_mid_2.process(self.lp_mid_1.process(x)));
+        let hi_branch = self.ap_lo_on_hi.process(self.hp_mid_2.process(self.hp_mid_1.process(x)));
+        let low = self.lp_lo_2.process(self.lp_lo_1.process(lo_branch));
+        let low_mid = self.hp_lo_2.process(self.hp_lo_1.process(lo_branch));
+        let high_mid = self.lp_hi_2.process(self.lp_hi_1.process(hi_branch));
+        let high = self.hp_hi_2.process(self.hp_hi_1.process(hi_branch));
+        (low, low_mid, high_mid, high)
     }
 }
 
@@ -598,12 +738,18 @@ impl LinearRamp {
     pub fn is_settled_at(&self, v: f64) -> bool {
         (self.current - v).abs() < 1e-9 && (self.target - v).abs() < 1e-9
     }
+
+    #[inline]
+    pub fn is_settled(&self) -> bool {
+        self.step == 0.0 && (self.target - self.current).abs() < 1e-12
+    }
 }
 
 /// Precomputed per-block smoothing coefficients for bidirectional Auto Makeup Gain (64-sample stride).
 #[derive(Copy, Clone, Debug)]
 pub struct AutoMakeupCoeffs {
     pub rms_c64: f64,
+    pub gate_c64: f64,
     pub smooth_c64: f64,
 }
 
@@ -613,17 +759,19 @@ impl AutoMakeupCoeffs {
         let safe_sr = sr.max(8000.0);
         Self {
             rms_c64: (-64.0 / (safe_sr * 0.25).max(1.0)).exp(),
+            gate_c64: (-64.0 / (safe_sr * 0.03).max(1.0)).exp(),
             smooth_c64: (-64.0 / (safe_sr * 0.12).max(1.0)).exp(),
         }
     }
 }
 
-/// Bidirectional RMS-matched Auto Makeup Gain (±18 dB) with -48 dBFS silence gate.
+/// Bidirectional RMS-matched Auto Makeup Gain (±18 dB) with -48 dBFS silence gate and decay.
 /// Uses 64-sample block accumulation + linear gain interpolation to stay well inside RT CPU budgets.
 #[derive(Copy, Clone, Debug)]
 pub struct AutoMakeupStage {
     in_pwr: f64,
     out_pwr: f64,
+    gate_pwr: f64,
     p_in_acc: f64,
     p_out_acc: f64,
     target_gain: f64,
@@ -637,6 +785,7 @@ impl AutoMakeupStage {
         Self {
             in_pwr: 0.0,
             out_pwr: 0.0,
+            gate_pwr: 0.0,
             p_in_acc: 0.0,
             p_out_acc: 0.0,
             target_gain: 1.0,
@@ -646,15 +795,45 @@ impl AutoMakeupStage {
         }
     }
 
+    #[inline]
     pub fn reset(&mut self) {
+        if self.counter == 0
+            && self.gain == 1.0
+            && self.target_gain == 1.0
+            && self.gain_step == 0.0
+            && self.in_pwr == 0.0
+            && self.out_pwr == 0.0
+            && self.gate_pwr == 0.0
+            && self.p_in_acc == 0.0
+            && self.p_out_acc == 0.0
+        {
+            return;
+        }
         self.in_pwr = 0.0;
         self.out_pwr = 0.0;
+        self.gate_pwr = 0.0;
         self.p_in_acc = 0.0;
         self.p_out_acc = 0.0;
         self.target_gain = 1.0;
         self.gain = 1.0;
         self.gain_step = 0.0;
         self.counter = 0;
+    }
+
+    #[inline]
+    pub fn flush_denormals(&mut self) {
+        self.in_pwr = ftz(self.in_pwr);
+        self.out_pwr = ftz(self.out_pwr);
+        self.gate_pwr = ftz(self.gate_pwr);
+        self.p_in_acc = ftz(self.p_in_acc);
+        self.p_out_acc = ftz(self.p_out_acc);
+        self.gain_step = ftz(self.gain_step);
+        if !self.target_gain.is_finite() {
+            self.target_gain = 1.0;
+        }
+        if !self.gain.is_finite() {
+            self.gain = 1.0;
+        }
     }
 
     #[inline(always)]
@@ -668,6 +847,7 @@ impl AutoMakeupStage {
         coeffs: AutoMakeupCoeffs,
     ) -> (f64, f64) {
         if !enabled && (self.gain - 1.0).abs() < 1e-6 && (self.target_gain - 1.0).abs() < 1e-6 {
+            self.reset();
             return (out_l, out_r);
         }
         self.p_in_acc += 0.5 * (in_l * in_l + in_r * in_r);
@@ -683,19 +863,52 @@ impl AutoMakeupStage {
             let one_minus_rms = 1.0 - coeffs.rms_c64;
             self.in_pwr = ftz(coeffs.rms_c64 * self.in_pwr + one_minus_rms * avg_in);
             self.out_pwr = ftz(coeffs.rms_c64 * self.out_pwr + one_minus_rms * avg_out);
+            self.gate_pwr = ftz(coeffs.gate_c64 * self.gate_pwr + (1.0 - coeffs.gate_c64) * avg_in);
             if enabled {
-                if self.in_pwr > 1.585e-5 && self.out_pwr > 1e-9 {
-                    self.target_gain = (self.in_pwr / self.out_pwr)
-                        .sqrt()
-                        .clamp(0.12589254, 7.94328235); // -18 dB .. +18 dB
+                if self.gate_pwr > 1.585e-5 && self.in_pwr > 1.585e-5 && self.out_pwr > 1e-6 {
+                    if self.out_pwr < 1e-5 * self.in_pwr {
+                        // Extreme attenuation (>50 dB cut, e.g. steep HPF): decay toward 1.0 instead of slamming +24 dB
+                        let decayed = coeffs.rms_c64 * self.target_gain + one_minus_rms * 1.0;
+                        self.target_gain = if decayed.is_finite() {
+                            decayed.clamp(0.0630957344, 1.0)
+                        } else {
+                            1.0
+                        };
+                    } else {
+                        let eff_out_pwr = if self.out_pwr < self.in_pwr * 0.25 {
+                            self.out_pwr.max(avg_out * 0.25).min(self.in_pwr)
+                        } else {
+                            self.out_pwr
+                        };
+                        let ratio = (self.in_pwr / eff_out_pwr).sqrt();
+                        self.target_gain = if ratio.is_finite() {
+                            ratio.clamp(0.0630957344, 15.84893192) // -24 dB .. +24 dB
+                        } else {
+                            1.0
+                        };
+                    }
+                } else {
+                    // Below -48 dBFS input or -60 dBFS output: slowly decay target_gain toward 1.0
+                    let decayed = coeffs.rms_c64 * self.target_gain + one_minus_rms * 1.0;
+                    self.target_gain = if decayed.is_finite() {
+                        decayed.clamp(0.0630957344, 15.84893192)
+                    } else {
+                        1.0
+                    };
                 }
             } else {
                 self.target_gain = 1.0;
             }
-            let next_g = ftz(
-                coeffs.smooth_c64 * self.gain + (1.0 - coeffs.smooth_c64) * self.target_gain,
-            );
-            self.gain_step = (next_g - self.gain) * (1.0 / 64.0);
+            if !self.gain.is_finite() {
+                self.gain = 1.0;
+            }
+            let raw_next = coeffs.smooth_c64 * self.gain + (1.0 - coeffs.smooth_c64) * self.target_gain;
+            let next_g = if raw_next.is_finite() {
+                raw_next.clamp(0.0630957344, 15.84893192)
+            } else {
+                1.0
+            };
+            self.gain_step = ftz((next_g - self.gain) * (1.0 / 64.0));
         }
         self.gain += self.gain_step;
         (out_l * self.gain, out_r * self.gain)

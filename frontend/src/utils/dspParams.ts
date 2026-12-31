@@ -57,7 +57,7 @@ export const EQ_BAND_META = [
     key: "b1",
     label: "Low",
     hz: 100,
-    q: 0.7,
+    q: 1.0,
     minHz: 20,
     maxHz: 400,
     accent: "ssl-brown" as const,
@@ -68,7 +68,7 @@ export const EQ_BAND_META = [
     key: "b2",
     label: "Low-Mid",
     hz: 400,
-    q: 0.8,
+    q: 1.0,
     minHz: 120,
     maxHz: 1200,
     accent: "ssl-blue" as const,
@@ -79,7 +79,7 @@ export const EQ_BAND_META = [
     key: "b3",
     label: "High-Mid",
     hz: 1800,
-    q: 0.8,
+    q: 1.0,
     minHz: 600,
     maxHz: 6000,
     accent: "ssl-green" as const,
@@ -90,7 +90,7 @@ export const EQ_BAND_META = [
     key: "b4",
     label: "High",
     hz: 6500,
-    q: 0.7,
+    q: 1.0,
     minHz: 2000,
     maxHz: 16000,
     accent: "ssl-red" as const,
@@ -99,11 +99,22 @@ export const EQ_BAND_META = [
   },
 ] as const;
 
+export const EQ_SLOPE_STEPS: readonly EqFilterSlope[] = [
+  "6db",
+  "12db",
+  "18db",
+  "24db",
+  "36db",
+  "48db",
+];
+
 export const EQ_SLOPE_OPTIONS: readonly { value: EqFilterSlope; label: string }[] = [
   { value: "6db", label: "6 dB/oct" },
   { value: "12db", label: "12 dB/oct" },
   { value: "18db", label: "18 dB/oct" },
   { value: "24db", label: "24 dB/oct" },
+  { value: "36db", label: "36 dB/oct" },
+  { value: "48db", label: "48 dB/oct" },
 ];
 
 export const EQ_SLOPE_TO_INDEX: Record<EqFilterSlope, number> = {
@@ -113,7 +124,60 @@ export const EQ_SLOPE_TO_INDEX: Record<EqFilterSlope, number> = {
   "18db": 3,
   "24db": 4,
   lr24: 5,
+  "48db": 6,
+  "36db": 7,
 };
+
+export function canonicalEqSlope(raw: unknown): EqFilterSlope {
+  if (raw === "lr12") return "12db";
+  if (raw === "lr24") return "24db";
+  if (
+    raw === "6db" ||
+    raw === "12db" ||
+    raw === "18db" ||
+    raw === "24db" ||
+    raw === "36db" ||
+    raw === "48db"
+  ) {
+    return raw;
+  }
+  return "18db";
+}
+
+export function stepEqSlope(current: unknown, dir: 1 | -1): EqFilterSlope {
+  const canon = canonicalEqSlope(current);
+  const idx = EQ_SLOPE_STEPS.indexOf(canon);
+  const baseIdx = idx >= 0 ? idx : 2;
+  const nextIdx = Math.max(0, Math.min(EQ_SLOPE_STEPS.length - 1, baseIdx + dir));
+  return EQ_SLOPE_STEPS[nextIdx];
+}
+
+export function cycleEqSlope(current: unknown): EqFilterSlope {
+  const canon = canonicalEqSlope(current);
+  const idx = EQ_SLOPE_STEPS.indexOf(canon);
+  const baseIdx = idx >= 0 ? idx : 2;
+  return EQ_SLOPE_STEPS[(baseIdx + 1) % EQ_SLOPE_STEPS.length];
+}
+
+export function formatEqSlopeLabel(slope: unknown): string {
+  const canon = canonicalEqSlope(slope);
+  if (canon === "6db") return "6 dB/oct";
+  if (canon === "12db") return "12 dB/oct";
+  if (canon === "24db") return "24 dB/oct";
+  if (canon === "36db") return "36 dB/oct";
+  if (canon === "48db") return "48 dB/oct";
+  return "18 dB/oct";
+}
+
+export function formatEqSlopeShort(slope: unknown): string {
+  const canon = canonicalEqSlope(slope);
+  if (canon === "6db") return "6 dB";
+  if (canon === "12db") return "12 dB";
+  if (canon === "24db") return "24 dB";
+  if (canon === "36db") return "36 dB";
+  if (canon === "48db") return "48 dB";
+  return "18 dB";
+}
 
 export const EQ_BAND_TYPE_OPTIONS: readonly { value: EqBandFilterType; label: string }[] = [
   { value: "bell", label: "Bell" },
@@ -188,13 +252,56 @@ export function createDefaultEqBands(): EqBandSettings[] {
   return EQ_BAND_META.map((m) => ({ hz: m.hz, gain_db: 0, q: m.q, filter_type: "bell" }));
 }
 
+export function isEqHpfEnabled(eq: Pick<EqParams | MasterEqParams, "hpf_hz" | "hpf_enabled">): boolean {
+  return eq.hpf_enabled !== undefined ? Boolean(eq.hpf_enabled) : eq.hpf_hz > 20.5;
+}
+
+export function isEqLpfEnabled(eq: Pick<EqParams | MasterEqParams, "lpf_hz" | "lpf_enabled">): boolean {
+  return eq.lpf_enabled !== undefined ? Boolean(eq.lpf_enabled) : eq.lpf_hz < 19900;
+}
+
+export function isEqSatEnabled(eq: Pick<EqParams | MasterEqParams, "sat_drive" | "sat_enabled">): boolean {
+  return eq.sat_enabled !== undefined ? Boolean(eq.sat_enabled) : (eq.sat_drive ?? 0) > 0.005;
+}
+
+export function isEqHpfActive(eq: Pick<EqParams | MasterEqParams, "hpf_hz" | "hpf_enabled">): boolean {
+  return isEqHpfEnabled(eq) && eq.hpf_hz > 20.5;
+}
+
+export function isEqLpfActive(eq: Pick<EqParams | MasterEqParams, "lpf_hz" | "lpf_enabled">): boolean {
+  return isEqLpfEnabled(eq) && eq.lpf_hz < 19900;
+}
+
+export function isEqSatActive(eq: Pick<EqParams | MasterEqParams, "sat_drive" | "sat_enabled">): boolean {
+  return isEqSatEnabled(eq) && (eq.sat_drive ?? 0) > 0.005;
+}
+
+export function isTapeMonoBassEnabled(
+  tape: Pick<NonNullable<MasterChainSettings["tape"]>, "mono_bass_hz" | "mono_bass_enabled">
+): boolean {
+  return tape.mono_bass_enabled !== undefined
+    ? Boolean(tape.mono_bass_enabled)
+    : tape.mono_bass_hz > 20.5;
+}
+
+export function isBusCompScHpfEnabled(
+  bus: Pick<NonNullable<MasterChainSettings["bus_comp"]>, "sc_hpf_hz" | "sc_hpf_enabled">
+): boolean {
+  return bus.sc_hpf_enabled !== undefined
+    ? Boolean(bus.sc_hpf_enabled)
+    : bus.sc_hpf_hz > 20.5;
+}
+
 export function createDefaultTrackEq(): EqParams {
   return {
     enabled: false,
+    hpf_enabled: false,
     hpf_hz: 20,
     hpf_slope: "18db",
+    lpf_enabled: false,
     lpf_hz: 20000,
     lpf_slope: "18db",
+    sat_enabled: false,
     sat_drive: 0,
     sat_mode: "transistor",
     auto_makeup: true,
@@ -205,10 +312,13 @@ export function createDefaultTrackEq(): EqParams {
 export function createDefaultMasterEq(): MasterEqParams {
   return {
     enabled: false,
+    hpf_enabled: false,
     hpf_hz: 20,
     hpf_slope: "18db",
+    lpf_enabled: false,
     lpf_hz: 20000,
     lpf_slope: "18db",
+    sat_enabled: false,
     sat_drive: 0,
     sat_mode: "tube",
     auto_makeup: true,
@@ -264,6 +374,7 @@ export function createDefaultMasterChain(): MasterChainSettings {
       drive: 0.25,
       tone: 0,
       width: 1.0,
+      mono_bass_enabled: true,
       mono_bass_hz: 120,
       auto_makeup: true,
     },
@@ -275,16 +386,19 @@ export function createDefaultMasterChain(): MasterChainSettings {
       attack_ms: 10,
       release_ms: 300,
       makeup_db: 0,
+      sc_hpf_enabled: true,
       sc_hpf_hz: 80,
       mix: 1.0,
       auto_makeup: true,
     },
     mb_enabled: false,
     mb_auto_makeup: true,
-    mb_f_low_hz: 200,
-    mb_f_high_hz: 2500,
+    mb_f_low_hz: 160,
+    mb_f_mid_hz: 800,
+    mb_f_high_hz: 3500,
     band_low: { threshold_db: -6, ratio: 4, attack_ms: 12, release_ms: 140, makeup_db: 0 },
-    band_mid: { threshold_db: -6, ratio: 4, attack_ms: 8, release_ms: 110, makeup_db: 0 },
+    band_mid: { threshold_db: -6, ratio: 4, attack_ms: 9, release_ms: 120, makeup_db: 0 },
+    band_high_mid: { threshold_db: -6, ratio: 4, attack_ms: 6, release_ms: 95, makeup_db: 0 },
     band_high: { threshold_db: -6, ratio: 4, attack_ms: 4, release_ms: 80, makeup_db: 0 },
     limiter_enabled: true,
     limiter_ceiling_dbtp: -1.0,
@@ -338,13 +452,21 @@ export function normalizeMasterOrder(raw: unknown): MasterInsertId[] {
 
 export function normalizeEqSettings(
   raw: unknown,
-  maxGainDb = 18,
+  maxGainDb = 24,
   defaultSatMode: EqSatMode = "transistor"
 ): EqParams {
   const def = createDefaultTrackEq();
   if (!raw || typeof raw !== "object") return { ...def, sat_mode: defaultSatMode };
   const r = raw as Record<string, unknown>;
   const autoMakeup = r.auto_makeup === undefined ? true : Boolean(r.auto_makeup);
+  const hpfHz = clamp(Number(r.hpf_hz ?? 20), 20, 400);
+  const lpfHz = clamp(Number(r.lpf_hz ?? 20000), 1500, 20000);
+  const satDrive = clamp(Number(r.sat_drive ?? 0), 0, 1);
+  const hpfEnabled = typeof r.hpf_enabled === "boolean" ? r.hpf_enabled : hpfHz > 20.5;
+  const lpfEnabled = typeof r.lpf_enabled === "boolean" ? r.lpf_enabled : lpfHz < 19900;
+  const satEnabled = typeof r.sat_enabled === "boolean" ? r.sat_enabled : satDrive > 0.005;
+  const hpfSlope = canonicalEqSlope(r.hpf_slope);
+  const lpfSlope = canonicalEqSlope(r.lpf_slope);
   if (Array.isArray(r.bands) && r.bands.length === 4) {
     const bands: EqBandSettings[] = EQ_BAND_META.map((meta, i) => {
       const b = (r.bands as unknown[])[i];
@@ -355,17 +477,20 @@ export function normalizeEqSettings(
       return {
         hz: clamp(Number(bo.hz ?? meta.hz), meta.minHz, meta.maxHz),
         gain_db: clamp(Number(bo.gain_db ?? 0), -maxGainDb, maxGainDb),
-        q: clamp(Number(bo.q ?? meta.q), 0.4, 6.0),
+        q: clamp(Number(bo.q ?? meta.q), 0.4, 30.0),
         filter_type: normalizeEqBandType(bo.filter_type),
       };
     });
     return {
       enabled: Boolean(r.enabled),
-      hpf_hz: clamp(Number(r.hpf_hz ?? 20), 20, 400),
-      hpf_slope: "18db",
-      lpf_hz: clamp(Number(r.lpf_hz ?? 20000), 1500, 20000),
-      lpf_slope: "18db",
-      sat_drive: clamp(Number(r.sat_drive ?? 0), 0, 1),
+      hpf_enabled: hpfEnabled,
+      hpf_hz: hpfHz,
+      hpf_slope: hpfSlope,
+      lpf_enabled: lpfEnabled,
+      lpf_hz: lpfHz,
+      lpf_slope: lpfSlope,
+      sat_enabled: satEnabled,
+      sat_drive: satDrive,
       sat_mode: normalizeEqSatMode(r.sat_mode, defaultSatMode),
       auto_makeup: autoMakeup,
       bands,
@@ -387,11 +512,14 @@ export function normalizeEqSettings(
   }
   return {
     enabled: Boolean(r.enabled),
-    hpf_hz: clamp(Number(r.hpf_hz ?? 20), 20, 400),
-    hpf_slope: "18db",
-    lpf_hz: clamp(Number(r.lpf_hz ?? 20000), 1500, 20000),
-    lpf_slope: "18db",
-    sat_drive: clamp(Number(r.sat_drive ?? 0), 0, 1),
+    hpf_enabled: hpfEnabled,
+    hpf_hz: hpfHz,
+    hpf_slope: hpfSlope,
+    lpf_enabled: lpfEnabled,
+    lpf_hz: lpfHz,
+    lpf_slope: lpfSlope,
+    sat_enabled: satEnabled,
+    sat_drive: satDrive,
     sat_mode: normalizeEqSatMode(r.sat_mode, defaultSatMode),
     auto_makeup: autoMakeup,
     bands,
@@ -403,22 +531,28 @@ export function normalizeMasterEqSettings(raw: unknown): MasterEqParams {
   if (!raw || typeof raw !== "object") return def;
   const r = raw as Record<string, unknown>;
   if (Array.isArray(r.bands) && r.bands.length === 4) {
-    return normalizeEqSettings(r, 18, "tube");
+    return normalizeEqSettings(r, 24, "tube");
   }
   // Lossless legacy migration from { low_cut_hz, tilt_db, low_db, high_db }
   const tilt = Number(r.tilt_db ?? 0);
   const lowDb = Number(r.low_db ?? 0);
   const highDb = Number(r.high_db ?? 0);
   const bands = createDefaultEqBands();
-  bands[0].gain_db = clamp(lowDb - 0.5 * tilt, -18, 18);
-  bands[3].gain_db = clamp(highDb + 0.5 * tilt, -18, 18);
+  bands[0].gain_db = clamp(lowDb - 0.5 * tilt, -24, 24);
+  bands[3].gain_db = clamp(highDb + 0.5 * tilt, -24, 24);
+  const hpfHz = clamp(Number(r.low_cut_hz ?? r.hpf_hz ?? 20), 20, 400);
+  const lpfHz = clamp(Number(r.lpf_hz ?? 20000), 1500, 20000);
+  const satDrive = clamp(Number(r.sat_drive ?? 0), 0, 1);
   return {
     enabled: Boolean(r.enabled),
-    hpf_hz: clamp(Number(r.low_cut_hz ?? r.hpf_hz ?? 20), 20, 400),
-    hpf_slope: "18db",
-    lpf_hz: clamp(Number(r.lpf_hz ?? 20000), 1500, 20000),
-    lpf_slope: "18db",
-    sat_drive: clamp(Number(r.sat_drive ?? 0), 0, 1),
+    hpf_enabled: typeof r.hpf_enabled === "boolean" ? r.hpf_enabled : hpfHz > 20.5,
+    hpf_hz: hpfHz,
+    hpf_slope: canonicalEqSlope(r.hpf_slope),
+    lpf_enabled: typeof r.lpf_enabled === "boolean" ? r.lpf_enabled : lpfHz < 19900,
+    lpf_hz: lpfHz,
+    lpf_slope: canonicalEqSlope(r.lpf_slope),
+    sat_enabled: typeof r.sat_enabled === "boolean" ? r.sat_enabled : satDrive > 0.005,
+    sat_drive: satDrive,
     sat_mode: normalizeEqSatMode(r.sat_mode, "tube"),
     auto_makeup: r.auto_makeup === undefined ? true : Boolean(r.auto_makeup),
     bands,
@@ -447,7 +581,7 @@ export function normalizeTrackDsp(raw?: TrackDspSettings | null): TrackDspSettin
       reverb_send_override: ov < 0 ? 0 : clamp(ov, 0, 0.5),
       auto_makeup: rawPol.auto_makeup === undefined ? true : Boolean(rawPol.auto_makeup),
     },
-    eq: normalizeEqSettings(raw.eq, 18, "transistor"),
+    eq: normalizeEqSettings(raw.eq, 24, "transistor"),
     gate: { ...def.gate, ...(raw.gate ?? {}) },
     comp: {
       ...def.comp,
@@ -461,10 +595,22 @@ export function normalizeMasterChain(raw?: MasterChainSettings | null): MasterCh
   const def = createDefaultMasterChain();
   if (!raw || typeof raw !== "object") return def;
   const enabled = Boolean(raw.enabled);
-  const fl = clamp(Number(raw.mb_f_low_hz ?? def.mb_f_low_hz), 60, 800);
-  const fh = Math.max(fl * 2, clamp(Number(raw.mb_f_high_hz ?? def.mb_f_high_hz), 1000, 12000));
+  const fl = clamp(Number(raw.mb_f_low_hz ?? def.mb_f_low_hz), 60, 600);
+  const fhRaw = clamp(Number(raw.mb_f_high_hz ?? def.mb_f_high_hz), 1200, 12000);
+  const rawMid =
+    raw.mb_f_mid_hz !== undefined && Number.isFinite(Number(raw.mb_f_mid_hz))
+      ? Number(raw.mb_f_mid_hz)
+      : Math.round(Math.sqrt(fl * fhRaw));
+  const fm = clamp(Math.max(fl * 1.5, rawMid), 250, 3000);
+  const fh = clamp(Math.max(fm * 1.5, fhRaw), 1200, 12000);
+  const rawBandMid = { ...def.band_mid, ...(raw.band_mid ?? {}) };
+  const rawBandHighMid = raw.band_high_mid
+    ? { ...def.band_high_mid!, ...raw.band_high_mid }
+    : { ...def.band_high_mid!, ...(raw.band_mid ?? {}) };
   const rawTape = raw.tape ?? def.tape!;
   const rawBus = raw.bus_comp ?? def.bus_comp!;
+  const monoBassHz = clamp(Number(rawTape.mono_bass_hz ?? def.tape!.mono_bass_hz), 20, 250);
+  const scHpfHz = clamp(Number(rawBus.sc_hpf_hz ?? def.bus_comp!.sc_hpf_hz), 20, 250);
   return {
     enabled,
     customized: Boolean(raw.customized),
@@ -474,7 +620,11 @@ export function normalizeMasterChain(raw?: MasterChainSettings | null): MasterCh
       drive: clamp(Number(rawTape.drive ?? def.tape!.drive), 0, 1),
       tone: clamp(Number(rawTape.tone ?? def.tape!.tone), -1, 1),
       width: clamp(Number(rawTape.width ?? def.tape!.width), 0, 2),
-      mono_bass_hz: clamp(Number(rawTape.mono_bass_hz ?? def.tape!.mono_bass_hz), 20, 250),
+      mono_bass_enabled:
+        typeof rawTape.mono_bass_enabled === "boolean"
+          ? rawTape.mono_bass_enabled
+          : monoBassHz > 20.5,
+      mono_bass_hz: monoBassHz,
       auto_makeup: rawTape.auto_makeup === undefined ? true : Boolean(rawTape.auto_makeup),
     },
     eq: normalizeMasterEqSettings(raw.eq),
@@ -485,16 +635,20 @@ export function normalizeMasterChain(raw?: MasterChainSettings | null): MasterCh
       attack_ms: clamp(Number(rawBus.attack_ms ?? def.bus_comp!.attack_ms), 0.1, 30),
       release_ms: clamp(Number(rawBus.release_ms ?? def.bus_comp!.release_ms), 50, 1200),
       makeup_db: clamp(Number(rawBus.makeup_db ?? def.bus_comp!.makeup_db), -6, 12),
-      sc_hpf_hz: clamp(Number(rawBus.sc_hpf_hz ?? def.bus_comp!.sc_hpf_hz), 20, 250),
+      sc_hpf_enabled:
+        typeof rawBus.sc_hpf_enabled === "boolean" ? rawBus.sc_hpf_enabled : scHpfHz > 20.5,
+      sc_hpf_hz: scHpfHz,
       mix: clamp(Number(rawBus.mix ?? def.bus_comp!.mix), 0, 1),
       auto_makeup: rawBus.auto_makeup === undefined ? true : Boolean(rawBus.auto_makeup),
     },
     mb_enabled: Boolean(raw.mb_enabled),
     mb_auto_makeup: raw.mb_auto_makeup === undefined ? true : Boolean(raw.mb_auto_makeup),
     mb_f_low_hz: fl,
+    mb_f_mid_hz: fm,
     mb_f_high_hz: fh,
     band_low: { ...def.band_low, ...(raw.band_low ?? {}) },
-    band_mid: { ...def.band_mid, ...(raw.band_mid ?? {}) },
+    band_mid: rawBandMid,
+    band_high_mid: rawBandHighMid,
     band_high: { ...def.band_high, ...(raw.band_high ?? {}) },
     // Decision 2: pinned limiter is always enabled whenever Master is enabled
     limiter_enabled: enabled ? true : Boolean(raw.limiter_enabled ?? true),
@@ -541,11 +695,11 @@ export function trackDspToFloat64Array(
   out[STRIP_IDX.POLISH_ENABLED] = c.polish.enabled ? 1 : 0;
   out[STRIP_IDX.POLISH_AMOUNT] = c.polish.amount;
   out[STRIP_IDX.EQ_ENABLED] = c.eq.enabled ? 1 : 0;
-  out[STRIP_IDX.EQ_HPF_HZ] = c.eq.hpf_hz;
-  out[STRIP_IDX.EQ_HPF_SLOPE] = EQ_SLOPE_TO_INDEX["18db"];
-  out[STRIP_IDX.EQ_LPF_HZ] = c.eq.lpf_hz;
-  out[STRIP_IDX.EQ_LPF_SLOPE] = EQ_SLOPE_TO_INDEX["18db"];
-  out[STRIP_IDX.EQ_SAT_DRIVE] = clamp(Number(c.eq.sat_drive ?? 0), 0, 1);
+  out[STRIP_IDX.EQ_HPF_HZ] = isEqHpfActive(c.eq) ? c.eq.hpf_hz : 20;
+  out[STRIP_IDX.EQ_HPF_SLOPE] = EQ_SLOPE_TO_INDEX[canonicalEqSlope(c.eq.hpf_slope)];
+  out[STRIP_IDX.EQ_LPF_HZ] = isEqLpfActive(c.eq) ? c.eq.lpf_hz : 20000;
+  out[STRIP_IDX.EQ_LPF_SLOPE] = EQ_SLOPE_TO_INDEX[canonicalEqSlope(c.eq.lpf_slope)];
+  out[STRIP_IDX.EQ_SAT_DRIVE] = isEqSatActive(c.eq) ? clamp(Number(c.eq.sat_drive ?? 0), 0, 1) : 0;
   out[STRIP_IDX.EQ_SAT_MODE] = EQ_SAT_MODE_TO_INDEX[normalizeEqSatMode(c.eq.sat_mode, "transistor")];
   c.eq.bands.forEach((b, i) => {
     const n = (i + 1) as 1 | 2 | 3 | 4;
@@ -592,11 +746,11 @@ export function masterChainToFloat64Array(
   const out = new Float64Array(MASTER_PARAM_COUNT);
   out[MASTER_IDX.ENABLED] = c.enabled ? 1 : 0;
   out[MASTER_IDX.EQ_ENABLED] = c.eq.enabled ? 1 : 0;
-  out[MASTER_IDX.EQ_HPF_HZ] = c.eq.hpf_hz;
-  out[MASTER_IDX.EQ_HPF_SLOPE] = EQ_SLOPE_TO_INDEX["18db"];
-  out[MASTER_IDX.EQ_LPF_HZ] = c.eq.lpf_hz;
-  out[MASTER_IDX.EQ_LPF_SLOPE] = EQ_SLOPE_TO_INDEX["18db"];
-  out[MASTER_IDX.EQ_SAT_DRIVE] = clamp(Number(c.eq.sat_drive ?? 0), 0, 1);
+  out[MASTER_IDX.EQ_HPF_HZ] = isEqHpfActive(c.eq) ? c.eq.hpf_hz : 20;
+  out[MASTER_IDX.EQ_HPF_SLOPE] = EQ_SLOPE_TO_INDEX[canonicalEqSlope(c.eq.hpf_slope)];
+  out[MASTER_IDX.EQ_LPF_HZ] = isEqLpfActive(c.eq) ? c.eq.lpf_hz : 20000;
+  out[MASTER_IDX.EQ_LPF_SLOPE] = EQ_SLOPE_TO_INDEX[canonicalEqSlope(c.eq.lpf_slope)];
+  out[MASTER_IDX.EQ_SAT_DRIVE] = isEqSatActive(c.eq) ? clamp(Number(c.eq.sat_drive ?? 0), 0, 1) : 0;
   out[MASTER_IDX.EQ_SAT_MODE] = EQ_SAT_MODE_TO_INDEX[normalizeEqSatMode(c.eq.sat_mode, "tube")];
   c.eq.bands.forEach((b, i) => {
     const n = (i + 1) as 1 | 2 | 3 | 4;
@@ -605,9 +759,13 @@ export function masterChainToFloat64Array(
     out[MASTER_IDX[`EQ_B${n}_Q`]] = b.q;
     out[MASTER_IDX[`EQ_B${n}_TYPE`]] = EQ_BAND_TYPE_TO_INDEX[normalizeEqBandType(b.filter_type)];
   });
+  const fm = Math.max(c.mb_f_mid_hz ?? 800, c.mb_f_low_hz * 1.5);
+  const fh = Math.max(c.mb_f_high_hz, fm * 1.5);
+  const bandHighMid = c.band_high_mid ?? c.band_mid;
   out[MASTER_IDX.MB_ENABLED] = c.mb_enabled ? 1 : 0;
   out[MASTER_IDX.MB_F_LOW_HZ] = c.mb_f_low_hz;
-  out[MASTER_IDX.MB_F_HIGH_HZ] = Math.max(c.mb_f_high_hz, c.mb_f_low_hz * 2);
+  out[MASTER_IDX.MB_F_MID_HZ] = fm;
+  out[MASTER_IDX.MB_F_HIGH_HZ] = fh;
   out[MASTER_IDX.BAND_LOW_THRESHOLD_DB] = c.band_low.threshold_db;
   out[MASTER_IDX.BAND_LOW_RATIO] = c.band_low.ratio;
   out[MASTER_IDX.BAND_LOW_ATTACK_MS] = c.band_low.attack_ms;
@@ -618,6 +776,11 @@ export function masterChainToFloat64Array(
   out[MASTER_IDX.BAND_MID_ATTACK_MS] = c.band_mid.attack_ms;
   out[MASTER_IDX.BAND_MID_RELEASE_MS] = c.band_mid.release_ms;
   out[MASTER_IDX.BAND_MID_MAKEUP_DB] = c.band_mid.makeup_db;
+  out[MASTER_IDX.BAND_HIGH_MID_THRESHOLD_DB] = bandHighMid.threshold_db;
+  out[MASTER_IDX.BAND_HIGH_MID_RATIO] = bandHighMid.ratio;
+  out[MASTER_IDX.BAND_HIGH_MID_ATTACK_MS] = bandHighMid.attack_ms;
+  out[MASTER_IDX.BAND_HIGH_MID_RELEASE_MS] = bandHighMid.release_ms;
+  out[MASTER_IDX.BAND_HIGH_MID_MAKEUP_DB] = bandHighMid.makeup_db;
   out[MASTER_IDX.BAND_HIGH_THRESHOLD_DB] = c.band_high.threshold_db;
   out[MASTER_IDX.BAND_HIGH_RATIO] = c.band_high.ratio;
   out[MASTER_IDX.BAND_HIGH_ATTACK_MS] = c.band_high.attack_ms;
@@ -635,7 +798,8 @@ export function masterChainToFloat64Array(
   out[MASTER_IDX.TAPE_DRIVE] = tape.drive;
   out[MASTER_IDX.TAPE_TONE] = tape.tone;
   out[MASTER_IDX.STEREO_WIDTH] = tape.width;
-  out[MASTER_IDX.MONO_BASS_HZ] = tape.mono_bass_hz;
+  out[MASTER_IDX.MONO_BASS_HZ] =
+    isTapeMonoBassEnabled(tape) && tape.mono_bass_hz > 20.5 ? tape.mono_bass_hz : 20;
   const bus = c.bus_comp!;
   out[MASTER_IDX.BUS_COMP_ENABLED] = bus.enabled ? 1 : 0;
   out[MASTER_IDX.BUS_COMP_THRESHOLD_DB] = bus.threshold_db;
@@ -643,7 +807,8 @@ export function masterChainToFloat64Array(
   out[MASTER_IDX.BUS_COMP_ATTACK_MS] = bus.attack_ms;
   out[MASTER_IDX.BUS_COMP_RELEASE_MS] = bus.release_ms;
   out[MASTER_IDX.BUS_COMP_MAKEUP_DB] = bus.makeup_db;
-  out[MASTER_IDX.BUS_COMP_SC_HPF_HZ] = bus.sc_hpf_hz;
+  out[MASTER_IDX.BUS_COMP_SC_HPF_HZ] =
+    isBusCompScHpfEnabled(bus) && bus.sc_hpf_hz > 20.5 ? bus.sc_hpf_hz : 20;
   out[MASTER_IDX.BUS_COMP_MIX] = bus.mix;
   out[MASTER_IDX.TAPE_AUTO_MAKEUP] = tape.auto_makeup !== false ? 1 : 0;
   out[MASTER_IDX.EQ_AUTO_MAKEUP] = c.eq.auto_makeup !== false ? 1 : 0;
@@ -690,6 +855,7 @@ export function resetMasterChainSection(
     bus_comp: { ...cur.bus_comp! },
     band_low: { ...cur.band_low },
     band_mid: { ...cur.band_mid },
+    band_high_mid: { ...(cur.band_high_mid ?? def.band_high_mid!) },
     band_high: { ...cur.band_high },
   };
   if (section === "tape") {
@@ -702,9 +868,11 @@ export function resetMasterChainSection(
     next.mb_enabled = false;
     next.mb_auto_makeup = true;
     next.mb_f_low_hz = def.mb_f_low_hz;
+    next.mb_f_mid_hz = def.mb_f_mid_hz;
     next.mb_f_high_hz = def.mb_f_high_hz;
     next.band_low = def.band_low;
     next.band_mid = def.band_mid;
+    next.band_high_mid = def.band_high_mid;
     next.band_high = def.band_high;
   } else if (section === "limiter") {
     // Safety invariant: resetting limiter always keeps protection enabled at -1.0 dBTP
@@ -723,27 +891,33 @@ export function isTrackSectionCustomized(
 ): boolean {
   const c = normalizeTrackDsp(cfg);
   const m = EASY_TO_PRO_MACROS.track;
+  // All 5 Polimento knobs + Tune are first-class Básico controls
   if (section === "polish") {
-    return (
-      (c.polish.body ?? 0) > 0.005 ||
-      Math.abs(c.polish.punch ?? 0) > 0.005 ||
-      (c.polish.de_harsh ?? 0) > 0.005 ||
-      (c.polish.tune_hz ?? 0) >= 800
-    );
+    return false;
   }
   if (section === "eq") {
-    if (c.eq.hpf_hz > 20.5 || c.eq.lpf_hz < 19900 || (c.eq.sat_drive ?? 0) > 0.005) return true;
+    if (isEqHpfActive(c.eq) || isEqLpfActive(c.eq) || isEqSatActive(c.eq)) return true;
     return c.eq.bands.some((b, i) => {
       const meta = EQ_BAND_META[i];
-      return (
-        Math.abs(b.hz - meta.hz) > 0.5 ||
-        Math.abs(b.q - meta.q) > 0.02 ||
-        normalizeEqBandType(b.filter_type) !== "bell"
-      );
+      const t = normalizeEqBandType(b.filter_type);
+      const typeAllowed =
+        i === 0
+          ? t === "bell" || t === "low_shelf"
+          : i === 3
+            ? t === "bell" || t === "high_shelf"
+            : t === "bell";
+      return Math.abs(b.q - meta.q) > 0.02 || !typeAllowed;
     });
   }
   if (section === "gate") {
-    if (!c.gate.enabled) return false;
+    const isFactoryDefault =
+      !c.gate.enabled &&
+      Math.abs(c.gate.threshold_db - -48) <= 0.2 &&
+      Math.abs(c.gate.range_db - -12) <= 0.2 &&
+      Math.abs(c.gate.attack_ms - 3) <= 0.1 &&
+      Math.abs(c.gate.hold_ms - 40) <= 0.5 &&
+      Math.abs(c.gate.release_ms - 120) <= 1.0;
+    if (isFactoryDefault) return false;
     const t = clamp(
       (c.gate.threshold_db - m.leak_clean.threshold_db_min) /
         (m.leak_clean.threshold_db_max - m.leak_clean.threshold_db_min),
@@ -758,7 +932,16 @@ export function isTrackSectionCustomized(
       Math.abs(c.gate.release_ms - m.leak_clean.release_ms) > 2.0
     );
   }
-  if (!c.comp.enabled) return false;
+  const isFactoryDefault =
+    !c.comp.enabled &&
+    Math.abs(c.comp.threshold_db - -16) <= 0.2 &&
+    Math.abs(c.comp.ratio - 3.0) <= 0.1 &&
+    Math.abs(c.comp.knee_db - 4.0) <= 0.2 &&
+    Math.abs(c.comp.attack_ms - 10) <= 0.2 &&
+    Math.abs(c.comp.release_ms - 120) <= 1.0 &&
+    Math.abs(c.comp.makeup_db - 0) <= 0.1 &&
+    !c.comp.peak_clamp;
+  if (isFactoryDefault) return false;
   const t = clamp(
     (c.comp.threshold_db - m.dynamics.threshold_db_min) /
       (m.dynamics.threshold_db_max - m.dynamics.threshold_db_min),
@@ -766,11 +949,16 @@ export function isTrackSectionCustomized(
     1
   );
   const expectedRatio = lerp(m.dynamics.ratio_min, m.dynamics.ratio_max, t);
+  const expectedMakeup =
+    c.comp.auto_makeup === false ? Math.round(t * m.dynamics.makeup_db_max * 10) / 10 : 0;
+  const expectedPeakClamp = t >= 0.85;
   return (
     Math.abs(c.comp.ratio - expectedRatio) > 0.2 ||
     Math.abs(c.comp.attack_ms - m.dynamics.attack_ms) > 0.3 ||
     Math.abs(c.comp.release_ms - m.dynamics.release_ms) > 2.0 ||
-    Math.abs(c.comp.knee_db - m.dynamics.knee_db) > 0.3
+    Math.abs(c.comp.knee_db - m.dynamics.knee_db) > 0.3 ||
+    Math.abs(c.comp.makeup_db - expectedMakeup) > 0.2 ||
+    Boolean(c.comp.peak_clamp) !== expectedPeakClamp
   );
 }
 
@@ -779,39 +967,76 @@ export function isMasterSectionCustomized(
   section: MasterSectionId
 ): boolean {
   const c = normalizeMasterChain(cfg);
+  const bg = EASY_TO_PRO_MACROS.master.bus_glue;
   if (section === "tape") {
     const t = c.tape!;
     return (
       Math.abs(t.tone) > 0.02 ||
+      !isTapeMonoBassEnabled(t) ||
       Math.abs(t.mono_bass_hz - 120) > 1
     );
   }
   if (section === "buscomp") {
     const b = c.bus_comp!;
-    if (!b.enabled) return false;
+    const isFactoryDefault =
+      !b.enabled &&
+      Math.abs(b.threshold_db - -12) <= 0.2 &&
+      Math.abs(b.ratio - 2.0) <= 0.1 &&
+      Math.abs(b.attack_ms - 10) <= 0.2 &&
+      Math.abs(b.release_ms - 300) <= 2.0 &&
+      Math.abs(b.makeup_db - 0) <= 0.1 &&
+      isBusCompScHpfEnabled(b) &&
+      Math.abs(b.sc_hpf_hz - 80) <= 1.0 &&
+      Math.abs(b.mix - 1.0) <= 0.02;
+    if (isFactoryDefault) return false;
+    const t = clamp(
+      (b.threshold_db - bg.threshold_db_min) / (bg.threshold_db_max - bg.threshold_db_min),
+      0,
+      1
+    );
+    const expectedRatio = lerp(bg.ratio_min, bg.ratio_max, t);
+    const expectedMakeup =
+      b.auto_makeup === false ? Math.round(t * bg.makeup_db_max * 10) / 10 : 0;
     return (
-      Math.abs(b.attack_ms - 10) > 0.2 ||
-      Math.abs(b.release_ms - 300) > 5 ||
-      Math.abs(b.sc_hpf_hz - 80) > 1 ||
+      Math.abs(b.ratio - expectedRatio) > 0.2 ||
+      Math.abs(b.attack_ms - bg.attack_ms) > 0.2 ||
+      Math.abs(b.release_ms - bg.release_ms) > 5 ||
+      !isBusCompScHpfEnabled(b) ||
+      Math.abs(b.sc_hpf_hz - bg.sc_hpf_hz) > 1 ||
+      Math.abs(b.makeup_db - expectedMakeup) > 0.2 ||
       Math.abs(b.mix - 1.0) > 0.02
     );
   }
   if (section === "eq") {
-    if (c.eq.hpf_hz > 20.5 || c.eq.lpf_hz < 19900 || (c.eq.sat_drive ?? 0) > 0.005) return true;
+    if (isEqHpfActive(c.eq) || isEqLpfActive(c.eq) || isEqSatActive(c.eq)) return true;
     return c.eq.bands.some((b, i) => {
       const meta = EQ_BAND_META[i];
-      return (
-        Math.abs(b.hz - meta.hz) > 0.5 ||
-        Math.abs(b.q - meta.q) > 0.02 ||
-        normalizeEqBandType(b.filter_type) !== "bell"
-      );
+      const t = normalizeEqBandType(b.filter_type);
+      const typeAllowed =
+        i === 0
+          ? t === "bell" || t === "low_shelf"
+          : i === 3
+            ? t === "bell" || t === "high_shelf"
+            : t === "bell";
+      return Math.abs(b.q - meta.q) > 0.02 || !typeAllowed;
     });
   }
   if (section === "multiband") {
-    if (Math.abs(c.mb_f_low_hz - 200) > 1 || Math.abs(c.mb_f_high_hz - 2500) > 5) return true;
+    const hmid = c.band_high_mid ?? c.band_mid;
+    if (
+      Math.abs(c.mb_f_low_hz - 160) > 1 ||
+      Math.abs((c.mb_f_mid_hz ?? 800) - 800) > 2 ||
+      Math.abs(c.mb_f_high_hz - 3500) > 5
+    ) {
+      return true;
+    }
     return (
       Math.abs(c.band_low.threshold_db - c.band_mid.threshold_db) > 0.5 ||
-      Math.abs(c.band_high.threshold_db - c.band_mid.threshold_db) > 0.5
+      Math.abs(hmid.threshold_db - c.band_mid.threshold_db) > 0.5 ||
+      Math.abs(c.band_high.threshold_db - c.band_mid.threshold_db) > 0.5 ||
+      Math.abs(c.band_low.ratio - c.band_mid.ratio) > 0.2 ||
+      Math.abs(hmid.ratio - c.band_mid.ratio) > 0.2 ||
+      Math.abs(c.band_high.ratio - c.band_mid.ratio) > 0.2
     );
   }
   return false;
@@ -825,29 +1050,25 @@ export function deriveSimpleTrackValues(cfg: TrackDspSettings): {
 } {
   const c = normalizeTrackDsp(cfg);
   const m = EASY_TO_PRO_MACROS.track;
-  const leakT = c.gate.enabled
-    ? clamp(
-        (c.gate.threshold_db - m.leak_clean.threshold_db_min) /
-          (m.leak_clean.threshold_db_max - m.leak_clean.threshold_db_min),
-        0,
-        1
-      )
-    : 0;
-  const dynT = c.comp.enabled
-    ? clamp(
-        (c.comp.threshold_db - m.dynamics.threshold_db_min) /
-          (m.dynamics.threshold_db_max - m.dynamics.threshold_db_min),
-        0,
-        1
-      )
-    : 0;
+  const leakT = clamp(
+    (c.gate.threshold_db - m.leak_clean.threshold_db_min) /
+      (m.leak_clean.threshold_db_max - m.leak_clean.threshold_db_min),
+    0,
+    1
+  );
+  const dynT = clamp(
+    (c.comp.threshold_db - m.dynamics.threshold_db_min) /
+      (m.dynamics.threshold_db_max - m.dynamics.threshold_db_min),
+    0,
+    1
+  );
   return {
-    polish: c.polish.enabled ? c.polish.amount : 0,
+    polish: c.polish.amount,
     bandGains: [
-      c.eq.enabled ? c.eq.bands[0].gain_db : 0,
-      c.eq.enabled ? c.eq.bands[1].gain_db : 0,
-      c.eq.enabled ? c.eq.bands[2].gain_db : 0,
-      c.eq.enabled ? c.eq.bands[3].gain_db : 0,
+      c.eq.bands[0].gain_db,
+      c.eq.bands[1].gain_db,
+      c.eq.bands[2].gain_db,
+      c.eq.bands[3].gain_db,
     ],
     leakClean: Math.round(leakT * 100) / 100,
     dynamics: Math.round(dynT * 100) / 100,
@@ -865,33 +1086,27 @@ export function deriveSimpleMasterValues(cfg: MasterChainSettings): {
   const p = EASY_TO_PRO_MACROS.master.protection;
   const tw = EASY_TO_PRO_MACROS.master.tape_warmth;
   const bg = EASY_TO_PRO_MACROS.master.bus_glue;
-  const tapeWarmth = c.tape!.enabled
-    ? clamp((c.tape!.drive - tw.drive_min) / (tw.drive_max - tw.drive_min), 0, 1)
-    : 0;
-  const busGlue = c.bus_comp!.enabled
-    ? clamp(
-        (c.bus_comp!.threshold_db - bg.threshold_db_min) /
-          (bg.threshold_db_max - bg.threshold_db_min),
-        0,
-        1
-      )
-    : 0;
-  const protT = c.mb_enabled
-    ? clamp(
-        (c.band_mid.threshold_db - p.threshold_db_min) /
-          (p.threshold_db_max - p.threshold_db_min),
-        0,
-        1
-      )
-    : 0;
+  const tapeWarmth = clamp((c.tape!.drive - tw.drive_min) / (tw.drive_max - tw.drive_min), 0, 1);
+  const busGlue = clamp(
+    (c.bus_comp!.threshold_db - bg.threshold_db_min) /
+      (bg.threshold_db_max - bg.threshold_db_min),
+    0,
+    1
+  );
+  const protT = clamp(
+    (c.band_mid.threshold_db - p.threshold_db_min) /
+      (p.threshold_db_max - p.threshold_db_min),
+    0,
+    1
+  );
   return {
     tapeWarmth: Math.round(tapeWarmth * 100) / 100,
     tapeWidth: c.tape!.width,
     bandGains: [
-      c.eq.enabled ? c.eq.bands[0].gain_db : 0,
-      c.eq.enabled ? c.eq.bands[1].gain_db : 0,
-      c.eq.enabled ? c.eq.bands[2].gain_db : 0,
-      c.eq.enabled ? c.eq.bands[3].gain_db : 0,
+      c.eq.bands[0].gain_db,
+      c.eq.bands[1].gain_db,
+      c.eq.bands[2].gain_db,
+      c.eq.bands[3].gain_db,
     ],
     busGlue: Math.round(busGlue * 100) / 100,
     protection: Math.round(protT * 100) / 100,
@@ -900,9 +1115,9 @@ export function deriveSimpleMasterValues(cfg: MasterChainSettings): {
 
 function hasAnyEqActive(eq: EqParams): boolean {
   return (
-    eq.hpf_hz > 20.5 ||
-    eq.lpf_hz < 19900 ||
-    (eq.sat_drive ?? 0) > 0.005 ||
+    isEqHpfActive(eq) ||
+    isEqLpfActive(eq) ||
+    isEqSatActive(eq) ||
     eq.bands.some(
       (b) => Math.abs(b.gain_db) > 0.05 || normalizeEqBandType(b.filter_type) === "notch"
     )
@@ -919,9 +1134,16 @@ export function applySimpleTrackEqBandGain(
   gainDb: number
 ): TrackDspSettings {
   const c = normalizeTrackDsp(current);
-  const bands = c.eq.bands.map((b, i) =>
-    i === bandIdx ? { ...b, gain_db: Math.round(clamp(gainDb, -18, 18) * 10) / 10 } : { ...b }
-  );
+  const bands = c.eq.bands.map((b, i) => {
+    if (i !== bandIdx) return { ...b };
+    const nextType: EqBandFilterType | undefined =
+      bandIdx === 0 ? "low_shelf" : bandIdx === 3 ? "high_shelf" : b.filter_type;
+    return {
+      ...b,
+      gain_db: Math.round(clamp(gainDb, -24, 24) * 10) / 10,
+      ...(nextType ? { filter_type: nextType } : {}),
+    };
+  });
   const eq: EqParams = { ...c.eq, bands };
   eq.enabled = hasAnyEqActive(eq);
   return {
@@ -940,9 +1162,16 @@ export function applySimpleMasterEqBandGain(
   gainDb: number
 ): MasterChainSettings {
   const c = normalizeMasterChain(current);
-  const bands = c.eq.bands.map((b, i) =>
-    i === bandIdx ? { ...b, gain_db: Math.round(clamp(gainDb, -18, 18) * 10) / 10 } : { ...b }
-  );
+  const bands = c.eq.bands.map((b, i) => {
+    if (i !== bandIdx) return { ...b };
+    const nextType: EqBandFilterType | undefined =
+      bandIdx === 0 ? "low_shelf" : bandIdx === 3 ? "high_shelf" : b.filter_type;
+    return {
+      ...b,
+      gain_db: Math.round(clamp(gainDb, -24, 24) * 10) / 10,
+      ...(nextType ? { filter_type: nextType } : {}),
+    };
+  });
   const eq: MasterEqParams = { ...c.eq, bands };
   eq.enabled = hasAnyEqActive(eq);
   const next: MasterChainSettings = { ...c, enabled: true, limiter_enabled: true, eq };
@@ -1046,17 +1275,26 @@ export function applySimpleMasterMacro(
     bus_comp: { ...c.bus_comp! },
     band_low: { ...c.band_low },
     band_mid: { ...c.band_mid },
+    band_high_mid: { ...(c.band_high_mid ?? c.band_mid) },
     band_high: { ...c.band_high },
   };
   if (patch.tapeWarmth !== undefined) {
     const t = clamp(patch.tapeWarmth, 0, 1);
-    next.tape!.enabled = t > 1e-4 || Math.abs(next.tape!.width - 1.0) > 0.01;
     next.tape!.drive = Math.round(lerp(tw.drive_min, tw.drive_max, t) * 100) / 100;
+    next.tape!.enabled =
+      t > 1e-4 ||
+      Math.abs(next.tape!.width - 1.0) > 0.01 ||
+      Math.abs(next.tape!.tone) > 0.01 ||
+      Math.abs(next.tape!.mono_bass_hz - 120) > 1;
   }
   if (patch.tapeWidth !== undefined) {
     const w = clamp(patch.tapeWidth, 0, 2);
     next.tape!.width = Math.round(w * 100) / 100;
-    next.tape!.enabled = next.tape!.drive > 1e-4 || Math.abs(w - 1.0) > 0.01;
+    next.tape!.enabled =
+      next.tape!.drive > 1e-4 ||
+      Math.abs(w - 1.0) > 0.01 ||
+      Math.abs(next.tape!.tone) > 0.01 ||
+      Math.abs(next.tape!.mono_bass_hz - 120) > 1;
   }
   if (patch.busGlue !== undefined) {
     const t = clamp(patch.busGlue, 0, 1);
@@ -1082,13 +1320,16 @@ export function applySimpleMasterMacro(
     const newTh = Math.round(lerp(p.threshold_db_min, p.threshold_db_max, t) * 10) / 10;
     const delta = newTh - prevMid;
     if (custom) {
+      const hmidTh = (c.band_high_mid ?? c.band_mid).threshold_db;
       next.band_low.threshold_db = Math.round(clamp(c.band_low.threshold_db + delta, -36, 0) * 10) / 10;
       next.band_mid.threshold_db = newTh;
+      next.band_high_mid!.threshold_db = Math.round(clamp(hmidTh + delta, -36, 0) * 10) / 10;
       next.band_high.threshold_db = Math.round(clamp(c.band_high.threshold_db + delta, -36, 0) * 10) / 10;
     } else {
       const ratio = Math.round(lerp(p.ratio_min, p.ratio_max, t) * 10) / 10;
       next.band_low = { ...next.band_low, threshold_db: newTh, ratio };
       next.band_mid = { ...next.band_mid, threshold_db: newTh, ratio };
+      next.band_high_mid = { ...next.band_high_mid!, threshold_db: newTh, ratio };
       next.band_high = { ...next.band_high, threshold_db: newTh, ratio };
     }
   }

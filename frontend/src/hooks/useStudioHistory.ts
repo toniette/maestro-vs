@@ -104,6 +104,22 @@ export function useStudioHistory(activeProjectId: string | null) {
         after: { domain: "click", click: cloneStudioValue(after) },
       });
     },
+    beginClickGesture: (key: string, before: ClickSettings) => {
+      stack.beginGesture(key, {
+        domain: "click",
+        click: cloneStudioValue(before),
+      });
+    },
+    commitClickGesture: (key: string, label: string, after: ClickSettings) => {
+      return stack.commitGesture(
+        key,
+        {
+          domain: "click",
+          click: cloneStudioValue(after),
+        },
+        label
+      );
+    },
     pushTrim: (label: string, before: TrimSettings, after: TrimSettings) => {
       stack.push({
         label,

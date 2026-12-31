@@ -18,7 +18,7 @@ fn xorshift64_next(state: &mut u64) -> f64 {
 }
 
 pub fn room_ir_frame_count(sample_rate: u32) -> usize {
-    ((sample_rate.max(1) as f64) * ROOM_IR_DURATION_SEC).round() as usize
+    ((sample_rate.max(8000) as f64) * ROOM_IR_DURATION_SEC).round() as usize
 }
 
 /// Generate the deterministic stereo room impulse response (`normalize = false`).

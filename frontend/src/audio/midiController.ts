@@ -36,13 +36,49 @@ export interface MidiMapping {
 
 export const MIDI_MAPPINGS_STORAGE_KEY = "maestro_midi_mappings_v1";
 const BOUNCE_MS = 100;
+const VALID_MIDI_ACTIONS = new Set<MidiActionId>(MIDI_ACTIONS.map((a) => a.id));
+const VALID_MIDI_MSG_TYPES = new Set<MidiMsgType>(["cc", "note", "pc"]);
+
+function isValidMidiMapping(entry: unknown): entry is MidiMapping {
+  if (!entry || typeof entry !== "object") return false;
+  const m = entry as Record<string, unknown>;
+  if (typeof m.action !== "string" || !VALID_MIDI_ACTIONS.has(m.action as MidiActionId)) return false;
+  if (m.deviceId !== null && typeof m.deviceId !== "string") return false;
+  if (typeof m.channel !== "number" || !Number.isInteger(m.channel) || m.channel < 0 || m.channel > 15) {
+    return false;
+  }
+  if (typeof m.msgType !== "string" || !VALID_MIDI_MSG_TYPES.has(m.msgType as MidiMsgType)) return false;
+  if (typeof m.control !== "number" || !Number.isInteger(m.control) || m.control < 0 || m.control > 127) {
+    return false;
+  }
+  if (m.triggerMode !== undefined && m.triggerMode !== "toggle" && m.triggerMode !== "momentary") {
+    return false;
+  }
+  return true;
+}
 
 export function loadMidiMappings(): MidiMapping[] {
   try {
     const raw = typeof localStorage !== "undefined" ? localStorage.getItem(MIDI_MAPPINGS_STORAGE_KEY) : null;
     if (!raw) return [];
     const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? (parsed as MidiMapping[]) : [];
+    if (!Array.isArray(parsed)) return [];
+    const valid: MidiMapping[] = [];
+    for (const item of parsed) {
+      if (!isValidMidiMapping(item)) continue;
+      valid.push({
+        action: item.action,
+        deviceId: item.deviceId,
+        channel: item.channel,
+        msgType: item.msgType,
+        control: item.control,
+        triggerMode:
+          item.action === "toggle_section_loop"
+            ? (item.triggerMode ?? "toggle")
+            : undefined,
+      });
+    }
+    return valid;
   } catch {
     return [];
   }
@@ -81,6 +117,7 @@ interface MinimalMIDIMessageEvent {
 interface MinimalMIDIInput {
   id: string;
   name?: string | null;
+  state?: string;
   onmidimessage: ((evt: MinimalMIDIMessageEvent) => void) | null;
 }
 
@@ -103,6 +140,8 @@ export class MidiController {
   private ccPrevValues = new Map<string, number>();
   private lastTriggerMs = new Map<string, number>();
   private boundInputs = new Map<string, MinimalMIDIInput>();
+  private activeMomentary = new Map<string, { deviceId: string; action: MidiActionId }>();
+  private disposed = false;
 
   constructor(callbacks: MidiControllerCallbacks) {
     this.callbacks = callbacks;
@@ -147,12 +186,13 @@ export class MidiController {
   }
 
   async init(): Promise<boolean> {
-    if (!this.isSupported()) return false;
+    if (this.disposed || !this.isSupported()) return false;
     try {
       const nav = navigator as Navigator & {
         requestMIDIAccess: (opts?: { sysex?: boolean }) => Promise<MinimalMIDIAccess>;
       };
       const acc = await nav.requestMIDIAccess({ sysex: false });
+      if (this.disposed) return false;
       this.access = acc as unknown as MinimalMIDIAccess;
       this.rebindInputs();
       this.access.onstatechange = () => this.rebindInputs();
@@ -163,13 +203,15 @@ export class MidiController {
   }
 
   attachAccessForTest(access: MinimalMIDIAccess): void {
+    if (this.disposed) return;
     this.access = access;
     this.rebindInputs();
     this.access.onstatechange = () => this.rebindInputs();
   }
 
   private rebindInputs(): void {
-    if (!this.access) return;
+    if (!this.access || this.disposed) return;
+    const prevIds = new Set(this.boundInputs.keys());
     // Clear old handlers so hotplug never duplicates listeners
     for (const inp of this.boundInputs.values()) {
       inp.onmidimessage = null;
@@ -178,10 +220,29 @@ export class MidiController {
 
     const list: Array<{ id: string; name: string }> = [];
     this.access.inputs.forEach((inp, id) => {
+      if (inp.state === "disconnected") return;
       this.boundInputs.set(id, inp);
       inp.onmidimessage = (evt) => this.handleRawMessage(id, evt.data);
       list.push({ id, name: inp.name || `Controlador ${list.length + 1}` });
     });
+
+    // Prune stale CC state and release active momentary holds for disconnected devices
+    for (const oldId of prevIds) {
+      if (this.boundInputs.has(oldId)) continue;
+      const prefix = `${oldId}:`;
+      for (const ccKey of Array.from(this.ccPrevValues.keys())) {
+        if (ccKey.startsWith(prefix)) {
+          this.ccPrevValues.delete(ccKey);
+        }
+      }
+    }
+    for (const [momKey, entry] of Array.from(this.activeMomentary.entries())) {
+      if (!this.boundInputs.has(entry.deviceId)) {
+        this.activeMomentary.delete(momKey);
+        this.callbacks.onAction(entry.action, "falling");
+      }
+    }
+
     this.callbacks.onDevicesChanged?.(list);
   }
 
@@ -231,11 +292,19 @@ export class MidiController {
       if (m.deviceId !== null && m.deviceId !== parsed.deviceId) continue;
       if (m.msgType !== parsed.msgType || m.channel !== parsed.channel || m.control !== parsed.control) continue;
 
+      const isMomentaryLoop = m.action === "toggle_section_loop" && m.triggerMode === "momentary";
+      const momKey = `${parsed.deviceId}:${m.action}:${m.msgType}:${m.channel}:${m.control}`;
+
       if (parsed.kind === "falling") {
-        // Note Off / CC fall only applies to momentary toggle_section_loop
-        if (m.action === "toggle_section_loop" && m.triggerMode === "momentary") {
+        // Note Off / CC fall only applies to active momentary toggle_section_loop holds
+        if (isMomentaryLoop && this.activeMomentary.has(momKey)) {
+          this.activeMomentary.delete(momKey);
           this.callbacks.onAction(m.action, "falling");
         }
+        continue;
+      }
+
+      if (isMomentaryLoop && this.activeMomentary.has(momKey)) {
         continue;
       }
 
@@ -244,6 +313,9 @@ export class MidiController {
       const last = this.lastTriggerMs.get(key) ?? -Infinity;
       if (nowMs - last < BOUNCE_MS) continue;
       this.lastTriggerMs.set(key, nowMs);
+      if (isMomentaryLoop) {
+        this.activeMomentary.set(momKey, { deviceId: parsed.deviceId, action: m.action });
+      }
       this.callbacks.onAction(m.action, "rising");
     }
   }
@@ -285,7 +357,7 @@ export class MidiController {
       const ccKey = `${deviceId}:${channel}:${d1}`;
       const prev = this.ccPrevValues.get(ccKey) ?? 0;
       this.ccPrevValues.set(ccKey, d2);
-      if (prev <= 63 && d2 >= 64) {
+      if ((prev <= 63 && d2 >= 64) || (prev === 127 && d2 === 127)) {
         return { deviceId, channel, msgType: "cc", control: d1, kind: "rising" };
       }
       if (prev >= 64 && d2 <= 63) {
@@ -297,10 +369,13 @@ export class MidiController {
   }
 
   dispose(): void {
+    this.disposed = true;
     for (const inp of this.boundInputs.values()) {
       inp.onmidimessage = null;
     }
     this.boundInputs.clear();
+    this.ccPrevValues.clear();
+    this.activeMomentary.clear();
     if (this.access) {
       this.access.onstatechange = null;
       this.access = null;

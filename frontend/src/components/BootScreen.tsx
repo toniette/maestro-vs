@@ -1,4 +1,4 @@
-import React from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { AlertTriangle, CheckCircle2, FolderPlus, Loader2, RefreshCw, Waves, X } from "lucide-react";
 import type { JobProgress } from "../types";
 import { getFriendlyErrorMessage, getSubStageLabel } from "../uiLabels";
@@ -10,6 +10,14 @@ interface BootScreenProps {
 }
 
 export const BootScreen: React.FC<BootScreenProps> = ({ status, onRetry }) => {
+  const retryBtnRef = useRef<HTMLButtonElement | null>(null);
+
+  useEffect(() => {
+    if (status === "error") {
+      window.setTimeout(() => retryBtnRef.current?.focus(), 0);
+    }
+  }, [status]);
+
   return (
     <div className="boot-screen">
       <div className="boot-card">
@@ -17,23 +25,30 @@ export const BootScreen: React.FC<BootScreenProps> = ({ status, onRetry }) => {
           <Waves size={26} />
         </div>
         {status === "booting" ? (
-          <>
+          <div
+            role="status"
+            aria-live="polite"
+            style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 14 }}
+          >
             <h1 className="boot-title">Preparando o MaestroVS...</h1>
             <p className="boot-sub">
               <Loader2 size={14} className="spin-icon" /> Carregando suas músicas...
             </p>
-          </>
+          </div>
         ) : (
-          <>
+          <div
+            role="alert"
+            style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 14 }}
+          >
             <h1 className="boot-title">Não foi possível conectar ao som do MaestroVS</h1>
             <p className="boot-sub">
               <AlertTriangle size={14} style={{ color: "#fb7185" }} /> Verifique se o aplicativo
               abriu corretamente e tente novamente.
             </p>
-            <button type="button" className="btn btn-primary" onClick={onRetry}>
+            <button ref={retryBtnRef} type="button" className="btn btn-primary" onClick={onRetry}>
               <RefreshCw size={14} /> Tentar novamente
             </button>
-          </>
+          </div>
         )}
       </div>
     </div>
@@ -53,18 +68,40 @@ export const EmptyWaitingWorkspace: React.FC<EmptyWaitingWorkspaceProps> = ({
   onOpenSong,
   onAddAnother,
 }) => {
+  const [, setTick] = useState(0);
+  const hasRunning = jobs.some((j) => j.status === "running");
+
+  useEffect(() => {
+    if (!hasRunning) return;
+    const id = window.setInterval(() => setTick((t) => t + 1), 1000);
+    return () => window.clearInterval(id);
+  }, [hasRunning]);
+
   const firstCompleted = jobs.find((j) => j.status === "completed");
+  const remainingJobs = firstCompleted
+    ? jobs.filter((j) => j.job_id !== firstCompleted.job_id)
+    : jobs;
 
   return (
     <div className="empty-waiting-canvas">
       <div className="empty-waiting-card">
-        {firstCompleted ? (
-          <>
+        {firstCompleted && (
+          <div
+            style={{
+              display: "flex",
+              flexDirection: "column",
+              gap: 10,
+              padding: "12px 14px",
+              borderRadius: 8,
+              border: "1px solid rgba(16, 185, 129, 0.35)",
+              background: "rgba(16, 185, 129, 0.08)",
+            }}
+          >
             <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-              <CheckCircle2 size={24} color="#10b981" />
-              <h1 style={{ fontSize: 19, fontWeight: 700 }}>Sua música está pronta!</h1>
+              <CheckCircle2 size={22} color="#10b981" />
+              <h1 style={{ fontSize: 18, fontWeight: 700, margin: 0 }}>Sua música está pronta!</h1>
             </div>
-            <p style={{ fontSize: 13, color: "var(--text-secondary)" }}>
+            <p style={{ fontSize: 13, color: "var(--text-secondary)", margin: 0 }}>
               <strong>{firstCompleted.title || "Nova música"}</strong> já foi preparada e está pronta
               para tocar e ajustar.
             </p>
@@ -80,17 +117,23 @@ export const EmptyWaitingWorkspace: React.FC<EmptyWaitingWorkspaceProps> = ({
                 <FolderPlus size={14} /> Adicionar outra música
               </button>
             </div>
-          </>
-        ) : (
+          </div>
+        )}
+
+        {remainingJobs.length > 0 && (
           <>
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
-              <h1 style={{ fontSize: 18, fontWeight: 700 }}>Preparando suas músicas</h1>
-              <button type="button" className="btn btn-secondary btn-sm" onClick={onAddAnother}>
-                <FolderPlus size={13} /> Adicionar outra música
-              </button>
+              <h1 style={{ fontSize: firstCompleted ? 15 : 18, fontWeight: 700, margin: 0 }}>
+                {firstCompleted ? "Outras músicas na fila" : "Preparando suas músicas"}
+              </h1>
+              {!firstCompleted && (
+                <button type="button" className="btn btn-secondary btn-sm" onClick={onAddAnother}>
+                  <FolderPlus size={13} /> Adicionar outra música
+                </button>
+              )}
             </div>
             <div className="jobs-popover-list">
-              {jobs.map((item) => {
+              {remainingJobs.map((item) => {
                 const title = item.title || "Nova música";
                 if (item.status === "running") {
                   const subText = item.paused_for_audio
@@ -149,11 +192,31 @@ export const EmptyWaitingWorkspace: React.FC<EmptyWaitingWorkspaceProps> = ({
                     </div>
                   );
                 }
+                if (item.status === "completed") {
+                  return (
+                    <div key={item.job_id} className="job-card done">
+                      <div className="job-card-top">
+                        <div style={{ minWidth: 0, flex: 1 }}>
+                          <div className="job-card-title">{title}</div>
+                          <div className="job-card-meta">Pronto</div>
+                        </div>
+                        <button
+                          type="button"
+                          className="btn-apply-pill"
+                          onClick={() => onOpenSong(item)}
+                        >
+                          Abrir
+                        </button>
+                      </div>
+                    </div>
+                  );
+                }
+                const isErr = item.status === "failed";
                 return (
-                  <div key={item.job_id} className="job-card error">
+                  <div key={item.job_id} className={`job-card ${isErr ? "error" : "cancelled"}`}>
                     <div className="job-card-title">{title}</div>
                     <div className="job-card-error">
-                      {item.status === "failed"
+                      {isErr
                         ? getFriendlyErrorMessage(item.error)
                         : "Operação cancelada."}
                     </div>

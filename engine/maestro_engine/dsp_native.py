@@ -146,12 +146,16 @@ def convolve_stereo_room_ir(audio: np.ndarray, ir: np.ndarray, target_len: Optio
     if audio.shape[1] == 0 or ir.shape[1] == 0:
         return np.zeros_like(audio, dtype=np.float32)
     n_out = target_len if target_len is not None else audio.shape[1]
-    wl = fftconvolve(audio[0].astype(np.float64), ir[0].astype(np.float64), mode="full")[:n_out]
-    wr = fftconvolve(audio[1].astype(np.float64), ir[1].astype(np.float64), mode="full")[:n_out]
-    if wl.shape[0] < n_out:
-        wl = np.pad(wl, (0, n_out - wl.shape[0]))
-        wr = np.pad(wr, (0, n_out - wr.shape[0]))
-    return np.stack([wl.astype(np.float32), wr.astype(np.float32)], axis=0)
+    a_l = np.ascontiguousarray(audio[0], dtype=np.float32)
+    a_r = np.ascontiguousarray(audio[1], dtype=np.float32)
+    ir_l = np.ascontiguousarray(ir[0], dtype=np.float32)
+    ir_r = np.ascontiguousarray(ir[1], dtype=np.float32)
+    wl = fftconvolve(a_l, ir_l, mode="full")[:n_out]
+    wr = fftconvolve(a_r, ir_r, mode="full")[:n_out]
+    out = np.zeros((2, n_out), dtype=np.float32)
+    out[0, : wl.shape[0]] = wl.astype(np.float32, copy=False)
+    out[1, : wr.shape[0]] = wr.astype(np.float32, copy=False)
+    return out
 
 
 class NativeChannelStrip:
@@ -229,11 +233,24 @@ class NativeChannelStrip:
         out = np.zeros((2, n), dtype=np.float32)
         src_l = np.ascontiguousarray(audio[0], dtype=np.float32)
         src_r = np.ascontiguousarray(audio[1], dtype=np.float32)
-        for pos in range(0, n, block_size):
-            end = min(n, pos + block_size)
-            ol, or_ = self.process_block(src_l[pos:end], src_r[pos:end])
-            out[0, pos:end] = ol
-            out[1, pos:end] = or_
+        blk = max(1, int(block_size))
+        ol_buf = np.empty(min(blk, max(1, n)), dtype=np.float32)
+        or_buf = np.empty(min(blk, max(1, n)), dtype=np.float32)
+        for pos in range(0, n, blk):
+            end = min(n, pos + blk)
+            frames = end - pos
+            rc = self._lib.maestro_strip_process(
+                self._ptr,
+                src_l[pos:end].ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                src_r[pos:end].ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                ol_buf.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                or_buf.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                frames,
+            )
+            if rc != 0:
+                raise RuntimeError(f"maestro_strip_process retornou erro {rc}.")
+            out[0, pos:end] = ol_buf[:frames]
+            out[1, pos:end] = or_buf[:frames]
         meters = self.get_meters()
         return out, float(meters[3])
 
@@ -320,12 +337,50 @@ class NativeMasterBus:
         n = int(audio.shape[1])
         lat = self.latency_samples
         total_in = n + lat
-        padded = np.zeros((2, total_in), dtype=np.float32)
-        padded[:, :n] = audio
-        out_full = np.zeros((2, total_in), dtype=np.float32)
-        for pos in range(0, total_in, block_size):
-            end = min(total_in, pos + block_size)
-            ol, or_ = self.process_block(padded[0, pos:end], padded[1, pos:end])
-            out_full[0, pos:end] = ol
-            out_full[1, pos:end] = or_
-        return out_full[:, lat : lat + n].copy()
+        out = np.zeros((2, n), dtype=np.float32)
+        src_l = np.ascontiguousarray(audio[0], dtype=np.float32)
+        src_r = np.ascontiguousarray(audio[1], dtype=np.float32)
+        blk = max(1, int(block_size))
+        in_l_buf = np.zeros(blk, dtype=np.float32)
+        in_r_buf = np.zeros(blk, dtype=np.float32)
+        ol_buf = np.empty(blk, dtype=np.float32)
+        or_buf = np.empty(blk, dtype=np.float32)
+        for pos in range(0, total_in, blk):
+            end = min(total_in, pos + blk)
+            frames = end - pos
+            if pos >= n:
+                in_l_buf[:frames] = 0.0
+                in_r_buf[:frames] = 0.0
+                p_l = in_l_buf.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+                p_r = in_r_buf.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+            elif end <= n:
+                p_l = src_l[pos:end].ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+                p_r = src_r[pos:end].ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+            else:
+                valid = n - pos
+                in_l_buf[:valid] = src_l[pos:n]
+                in_l_buf[valid:frames] = 0.0
+                in_r_buf[:valid] = src_r[pos:n]
+                in_r_buf[valid:frames] = 0.0
+                p_l = in_l_buf.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+                p_r = in_r_buf.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+            rc = self._lib.maestro_master_process(
+                self._ptr,
+                p_l,
+                p_r,
+                ol_buf.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                or_buf.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                frames,
+            )
+            if rc != 0:
+                raise RuntimeError(f"maestro_master_process retornou erro {rc}.")
+            if end > lat:
+                blk_start = max(0, lat - pos)
+                dst_start = max(0, pos - lat)
+                copy_len = frames - blk_start
+                if dst_start + copy_len > n:
+                    copy_len = n - dst_start
+                if copy_len > 0:
+                    out[0, dst_start : dst_start + copy_len] = ol_buf[blk_start : blk_start + copy_len]
+                    out[1, dst_start : dst_start + copy_len] = or_buf[blk_start : blk_start + copy_len]
+        return out

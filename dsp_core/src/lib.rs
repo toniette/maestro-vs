@@ -24,6 +24,25 @@ fn ffi_guard<T, F: FnOnce() -> T>(fallback: T, f: F) -> T {
     f()
 }
 
+#[inline]
+fn ranges_overlap<T>(a: *const T, b: *const T, len: usize) -> bool {
+    if len == 0 {
+        return false;
+    }
+    let Some(bytes) = len.checked_mul(std::mem::size_of::<T>()) else {
+        return true;
+    };
+    let a_start = a as usize;
+    let b_start = b as usize;
+    let Some(a_end) = a_start.checked_add(bytes) else {
+        return true;
+    };
+    let Some(b_end) = b_start.checked_add(bytes) else {
+        return true;
+    };
+    a_start < b_end && b_start < a_end
+}
+
 #[no_mangle]
 pub extern "C" fn maestro_dsp_abi_version() -> u32 {
     DSP_ABI_VERSION
@@ -64,7 +83,7 @@ pub extern "C" fn maestro_room_ir_generate(
     out_r: *mut f32,
     max_frames: usize,
 ) -> usize {
-    if out_l.is_null() || out_r.is_null() || max_frames == 0 {
+    if out_l.is_null() || out_r.is_null() || max_frames == 0 || ranges_overlap(out_l, out_r, max_frames) {
         return 0;
     }
     ffi_guard(0, || unsafe {
@@ -120,6 +139,17 @@ pub extern "C" fn maestro_strip_process(
     frames: usize,
 ) -> i32 {
     if ptr.is_null() || in_l.is_null() || in_r.is_null() || out_l.is_null() || out_r.is_null() {
+        return -1;
+    }
+    if frames == 0 {
+        return 0;
+    }
+    if ranges_overlap(out_l, out_r, frames)
+        || ranges_overlap(in_l, out_l, frames)
+        || ranges_overlap(in_l, out_r, frames)
+        || ranges_overlap(in_r, out_l, frames)
+        || ranges_overlap(in_r, out_r, frames)
+    {
         return -1;
     }
     ffi_guard(-3, || unsafe {
@@ -201,6 +231,17 @@ pub extern "C" fn maestro_master_process(
     frames: usize,
 ) -> i32 {
     if ptr.is_null() || in_l.is_null() || in_r.is_null() || out_l.is_null() || out_r.is_null() {
+        return -1;
+    }
+    if frames == 0 {
+        return 0;
+    }
+    if ranges_overlap(out_l, out_r, frames)
+        || ranges_overlap(in_l, out_l, frames)
+        || ranges_overlap(in_l, out_r, frames)
+        || ranges_overlap(in_r, out_l, frames)
+        || ranges_overlap(in_r, out_r, frames)
+    {
         return -1;
     }
     ffi_guard(-3, || unsafe {

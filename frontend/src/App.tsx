@@ -1,7 +1,8 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Download, Layers, Mic, PanelLeft, PanelRight, RefreshCw, VolumeX } from "lucide-react";
 import {
   analyzeProjectKey,
+  analyzeProjectLoudness,
   createDemoProject,
   deleteProject,
   exportMultitrack,
@@ -55,18 +56,31 @@ import { buildFallbackAnchors, origSampleToQuantSec } from "./utils/trimCoords";
 import { BootScreen, EmptyWaitingWorkspace } from "./components/BootScreen";
 import { CueInspector, type CueEditMeta } from "./components/CueInspector";
 import { StageHud } from "./components/StageHud";
-import { computeShowTrimDb } from "./utils/loudness";
+import { computeShowTrimDb, resolveProjectEffectiveLoudness } from "./utils/loudness";
 import { computeVsMuteToggle } from "./utils/showMix";
+import { withShortcut } from "./utils/shortcuts";
 import { ExportInspector } from "./components/ExportInspector";
-import { ImportModal } from "./components/ImportModal";
 import { JobsPopover } from "./components/JobsPopover";
+import { ModalDialog } from "./components/ModalDialog";
 import { RegionInspector } from "./components/RegionInspector";
 import { ShowSetlistPanel } from "./components/ShowSetlistPanel";
-import { ShortcutsModal } from "./components/ShortcutsModal";
-import { StageSettingsModal } from "./components/StageSettingsModal";
-import { TrackTreatmentDrawer } from "./components/TrackTreatmentDrawer";
-import { ShowMasterModal } from "./components/ShowMasterModal";
 import { TimelineWorkspace } from "./components/TimelineWorkspace";
+
+const ImportModal = lazy(() =>
+  import("./components/ImportModal").then((m) => ({ default: m.ImportModal }))
+);
+const ShortcutsModal = lazy(() =>
+  import("./components/ShortcutsModal").then((m) => ({ default: m.ShortcutsModal }))
+);
+const StageSettingsModal = lazy(() =>
+  import("./components/StageSettingsModal").then((m) => ({ default: m.StageSettingsModal }))
+);
+const TrackTreatmentDrawer = lazy(() =>
+  import("./components/TrackTreatmentDrawer").then((m) => ({ default: m.TrackTreatmentDrawer }))
+);
+const ShowMasterModal = lazy(() =>
+  import("./components/ShowMasterModal").then((m) => ({ default: m.ShowMasterModal }))
+);
 import { isTrackDspActive, normalizeTrackDsp } from "./utils/dspParams";
 import { TopTransportBar } from "./components/TopTransportBar";
 import { useBackgroundJobs } from "./hooks/useBackgroundJobs";
@@ -74,7 +88,6 @@ import { useRegenciaAutoSave } from "./hooks/useRegenciaAutoSave";
 import { useShowMode } from "./hooks/useShowMode";
 import {
   cloneStudioValue,
-  recomputeCuesForRegions,
   studioValuesEqual,
   useStudioHistory,
   type StudioHistoryState,
@@ -130,6 +143,28 @@ type PendingGuardAction =
   | { type: "reloadActiveReseparation"; projectId: string }
   | { type: "startReseparation"; projectId: string; engine: SeparationEngine };
 
+const STUDIO_MIX_STORAGE_KEY = "maestro_studio_mix_v1";
+
+function loadPersistedStudioMix(): Record<string, Record<string, TrackMixState>> {
+  try {
+    const raw = window.localStorage.getItem(STUDIO_MIX_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    return parsed as Record<string, Record<string, TrackMixState>>;
+  } catch {
+    return {};
+  }
+}
+
+function savePersistedStudioMix(map: Record<string, Record<string, TrackMixState>>): void {
+  try {
+    window.localStorage.setItem(STUDIO_MIX_STORAGE_KEY, JSON.stringify(map));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
 function defaultMixStates(project: ProjectMap): Record<string, TrackMixState> {
   const map: Record<string, TrackMixState> = {};
   project.tracks.forEach((tr) => {
@@ -138,6 +173,7 @@ function defaultMixStates(project: ProjectMap): Record<string, TrackMixState> {
       pan: 0.0,
       muted: Boolean(tr.muted),
       solo: false,
+      mono: false,
     };
   });
   return map;
@@ -167,6 +203,25 @@ function isTextEditableElement(el: EventTarget | null): boolean {
   return false;
 }
 
+function isInteractiveControl(el: EventTarget | null): boolean {
+  if (!(el instanceof HTMLElement)) return false;
+  const tag = el.tagName;
+  if (tag === "BUTTON" || tag === "A" || tag === "SELECT" || tag === "TEXTAREA") return true;
+  if (tag === "INPUT") {
+    const type = ((el as HTMLInputElement).type || "text").toLowerCase();
+    return (
+      type === "range" ||
+      type === "checkbox" ||
+      type === "radio" ||
+      type === "file" ||
+      type === "button" ||
+      type === "submit"
+    );
+  }
+  const role = el.getAttribute("role");
+  return role === "slider" || role === "button" || role === "tab" || role === "separator";
+}
+
 function extractSoloMap(mix: Record<string, TrackMixState>): Record<string, boolean> {
   const out: Record<string, boolean> = {};
   for (const [k, v] of Object.entries(mix)) {
@@ -193,6 +248,8 @@ export const App: React.FC = () => {
   const [showResetCuesConfirmModal, setShowResetCuesConfirmModal] = useState(false);
   const [showDeleteProjectModal, setShowDeleteProjectModal] = useState(false);
   const [isDeletingProject, setIsDeletingProject] = useState(false);
+  const [showDeleteShowModal, setShowDeleteShowModal] = useState(false);
+  const [isDeletingShow, setIsDeletingShow] = useState(false);
   const [stageLocked, setStageLocked] = useState(false);
   const [panicActive, setPanicActive] = useState(false);
   const [showHudOpen, setShowHudOpen] = useState(true);
@@ -228,7 +285,9 @@ export const App: React.FC = () => {
   } | null>(null);
   const autoAdvanceTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const autoAdvanceMicroTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const autoAdvanceTokenRef = useRef(0);
   const cancelAutoAdvance = useCallback(() => {
+    autoAdvanceTokenRef.current += 1;
     if (autoAdvanceTimerRef.current !== null) {
       clearInterval(autoAdvanceTimerRef.current);
       autoAdvanceTimerRef.current = null;
@@ -242,6 +301,9 @@ export const App: React.FC = () => {
   const [showShortcutsModal, setShowShortcutsModal] = useState(false);
   const resetCancelBtnRef = useRef<HTMLButtonElement | null>(null);
   const deleteCancelBtnRef = useRef<HTMLButtonElement | null>(null);
+  const deleteShowCancelBtnRef = useRef<HTMLButtonElement | null>(null);
+  const guardCancelBtnRef = useRef<HTMLButtonElement | null>(null);
+  const resepCancelBtnRef = useRef<HTMLButtonElement | null>(null);
 
   // Persisted UI layout & global per-track gain trim (-6 dB default, applied per track, not master)
   const [globalTrackTrimDb, setGlobalTrackTrimDb] = useState<number>(() => {
@@ -296,7 +358,13 @@ export const App: React.FC = () => {
   const dspSaveTimerRef = useRef<number | null>(null);
   const dspSaveInFlightRef = useRef(false);
   const dspSavePendingRef = useRef<{ projectId: string; map: Record<string, TrackDspSettings> } | null>(null);
-  const flushProjectDspSaveRef = useRef<() => Promise<void>>(async () => {});
+  const flushProjectDspSaveRef = useRef<(opts?: { force?: boolean }) => Promise<void>>(async () => {});
+  const playheadUpdaterRef = useRef<((t: number, autoScroll: boolean) => void) | null>(null);
+  const lastUiBeatKeyRef = useRef<string>("");
+  const projectSwitchAbortRef = useRef<AbortController | null>(null);
+  const projectSwitchTokenRef = useRef(0);
+  const loudnessAnalyzeRequestedRef = useRef<Set<string>>(new Set());
+  const creatingDefaultShowPromiseRef = useRef<Promise<ShowPlan | null> | null>(null);
 
   // Playback & Mixer state
   const engineRef = useRef<MultitrackAudioEngine | null>(null);
@@ -320,7 +388,43 @@ export const App: React.FC = () => {
     itemId: string | null;
     mutes: Record<string, boolean>;
   } | null>(null);
-  const studioMixByProjectRef = useRef<Record<string, Record<string, TrackMixState>>>({});
+  const studioMixByProjectRef = useRef<Record<string, Record<string, TrackMixState>>>(
+    loadPersistedStudioMix()
+  );
+  const studioMixPersistTimerRef = useRef<number | null>(null);
+  const studioMixPersistDirtyRef = useRef(false);
+
+  const flushPersistStudioMix = useCallback(() => {
+    if (studioMixPersistTimerRef.current !== null) {
+      window.clearTimeout(studioMixPersistTimerRef.current);
+      studioMixPersistTimerRef.current = null;
+    }
+    if (!studioMixPersistDirtyRef.current) return;
+    studioMixPersistDirtyRef.current = false;
+    savePersistedStudioMix(studioMixByProjectRef.current);
+  }, []);
+
+  const schedulePersistStudioMix = useCallback(() => {
+    studioMixPersistDirtyRef.current = true;
+    if (studioMixPersistTimerRef.current !== null) return;
+    studioMixPersistTimerRef.current = window.setTimeout(() => {
+      studioMixPersistTimerRef.current = null;
+      if (!studioMixPersistDirtyRef.current) return;
+      studioMixPersistDirtyRef.current = false;
+      savePersistedStudioMix(studioMixByProjectRef.current);
+    }, 300);
+  }, []);
+
+  useEffect(() => {
+    const onUnload = () => flushPersistStudioMix();
+    window.addEventListener("beforeunload", onUnload);
+    window.addEventListener("pagehide", onUnload);
+    return () => {
+      window.removeEventListener("beforeunload", onUnload);
+      window.removeEventListener("pagehide", onUnload);
+      flushPersistStudioMix();
+    };
+  }, [flushPersistStudioMix]);
   const projectVersionRef = useRef<Map<string, number>>(new Map());
   const projectCacheRef = useRef<Map<string, ProjectMap>>(new Map());
   const lastSpaceAtRef = useRef(0);
@@ -657,6 +761,34 @@ export const App: React.FC = () => {
     }
   }, [showDeleteProjectModal]);
 
+  useEffect(() => {
+    if (showDeleteShowModal) {
+      window.setTimeout(() => deleteShowCancelBtnRef.current?.focus(), 0);
+    }
+  }, [showDeleteShowModal]);
+
+  useEffect(() => {
+    if (pendingGuardAction) {
+      window.setTimeout(() => guardCancelBtnRef.current?.focus(), 0);
+    }
+  }, [pendingGuardAction]);
+
+  useEffect(() => {
+    if (showReseparateModal) {
+      window.setTimeout(() => resepCancelBtnRef.current?.focus(), 0);
+    }
+  }, [showReseparateModal]);
+
+  const handleConfirmDeleteShow = useCallback(async () => {
+    setIsDeletingShow(true);
+    try {
+      await showModeRef.current.deleteActiveShow();
+      setShowDeleteShowModal(false);
+    } finally {
+      setIsDeletingShow(false);
+    }
+  }, []);
+
   const openProjectIntoStudio = useCallback(
     async (
       proj: ProjectMap,
@@ -693,7 +825,22 @@ export const App: React.FC = () => {
         const merged = { ...defaultMixStates(proj) };
         const prev = mixStatesRef.current;
         for (const tr of proj.tracks) {
-          if (prev[tr.id]) merged[tr.id] = prev[tr.id];
+          if (prev[tr.id]) merged[tr.id] = { ...merged[tr.id], ...prev[tr.id], mono: Boolean(prev[tr.id].mono) };
+        }
+        targetMix = merged;
+      } else if (appModeRef.current === "studio" && studioMixByProjectRef.current[proj.project_id]) {
+        const merged = { ...defaultMixStates(proj) };
+        const saved = studioMixByProjectRef.current[proj.project_id];
+        for (const tr of proj.tracks) {
+          if (saved[tr.id]) {
+            merged[tr.id] = {
+              volume: typeof saved[tr.id].volume === "number" ? saved[tr.id].volume : merged[tr.id].volume,
+              pan: typeof saved[tr.id].pan === "number" ? saved[tr.id].pan : merged[tr.id].pan,
+              muted: Boolean(saved[tr.id].muted),
+              solo: false,
+              mono: Boolean(saved[tr.id].mono),
+            };
+          }
         }
         targetMix = merged;
       } else {
@@ -797,6 +944,10 @@ export const App: React.FC = () => {
 
   const cueShowSongAtStart = useCallback(
     async (item: ShowSongItem, index: number, crossedDividerLabel: string | null = null) => {
+      projectSwitchAbortRef.current?.abort();
+      const ctrl = new AbortController();
+      projectSwitchAbortRef.current = ctrl;
+      const myToken = ++projectSwitchTokenRef.current;
       const sm = showModeRef.current;
       sm.setActiveItemIndex(index);
       sm.setQueuedNextItemId(null);
@@ -804,10 +955,13 @@ export const App: React.FC = () => {
       sm.setCrossedDividerBanner(crossedDividerLabel);
       try {
         const proj = await fetchOrReuseProject(item.project_id);
+        if (ctrl.signal.aborted || myToken !== projectSwitchTokenRef.current) return;
         const resolved = sm.resolveMixForProject(proj, item);
         await openProjectIntoStudio(proj, Date.now(), false, resolved);
       } catch (err) {
-        showToast(getFriendlyErrorMessage(err), true);
+        if (!ctrl.signal.aborted && myToken === projectSwitchTokenRef.current) {
+          showToast(getFriendlyErrorMessage(err), true);
+        }
       }
     },
     [fetchOrReuseProject, openProjectIntoStudio, showToast]
@@ -838,6 +992,7 @@ export const App: React.FC = () => {
       const nextTitle = nextProj?.title ?? next.item.cached_title;
       if (show.auto_advance && !next.crossedBreak) {
         cancelAutoAdvance();
+        const myAdvToken = autoAdvanceTokenRef.current;
         const countdownSec = Math.max(0, Math.min(30, show.auto_advance_countdown_sec ?? 4));
         if (countdownSec === 0) {
           setAutoAdvanceCountdown({
@@ -851,6 +1006,7 @@ export const App: React.FC = () => {
           autoAdvanceMicroTimerRef.current = setTimeout(() => {
             autoAdvanceMicroTimerRef.current = null;
             void cueShowSongAtStart(next.item!, next.index, next.crossedDividerLabel).then(() => {
+              if (autoAdvanceTokenRef.current !== myAdvToken) return;
               setAutoAdvanceCountdown(null);
               void engineRef.current?.play(0);
             });
@@ -864,13 +1020,21 @@ export const App: React.FC = () => {
             crossedDividerLabel: next.crossedDividerLabel,
             preparing: false,
           });
-          void cueShowSongAtStart(next.item, next.index, next.crossedDividerLabel);
+          const cuePromise = cueShowSongAtStart(next.item, next.index, next.crossedDividerLabel);
           let left = countdownSec;
           autoAdvanceTimerRef.current = setInterval(() => {
             left -= 1;
             if (left <= 0) {
-              cancelAutoAdvance();
-              void engineRef.current?.play(0);
+              if (autoAdvanceTimerRef.current !== null) {
+                clearInterval(autoAdvanceTimerRef.current);
+                autoAdvanceTimerRef.current = null;
+              }
+              setAutoAdvanceCountdown((prev) => (prev ? { ...prev, secondsLeft: 0, preparing: true } : null));
+              void cuePromise.then(() => {
+                if (autoAdvanceTokenRef.current !== myAdvToken) return;
+                setAutoAdvanceCountdown(null);
+                void engineRef.current?.play(0);
+              });
             } else {
               setAutoAdvanceCountdown((prev) => (prev ? { ...prev, secondsLeft: left } : null));
             }
@@ -890,8 +1054,46 @@ export const App: React.FC = () => {
   useEffect(() => {
     const audioEngine = new MultitrackAudioEngine(
       (t, playing) => {
+        if (playing) {
+          // Imperatively update playhead at 40 Hz without triggering root App re-renders
+          playheadUpdaterRef.current?.(t, true);
+          const proj = activeProjectRef.current;
+          let beatKey = "";
+          if (proj) {
+            if (t < proj.count_in_duration_sec - 0.01) {
+              const firstReg = proj.regions[0];
+              const beatDur = firstReg ? 60 / Math.max(30, firstReg.target_bpm) : 0.5;
+              const beatsBefore = Math.max(
+                1,
+                Math.ceil((proj.count_in_duration_sec - t) / Math.max(1e-4, beatDur))
+              );
+              beatKey = `pre:${beatsBefore}`;
+            } else {
+              const reg = proj.regions.find(
+                (r) => t >= r.start_time_quant - 0.01 && t < r.end_time_quant
+              );
+              if (reg) {
+                const beatDur = 60 / Math.max(30, reg.target_bpm);
+                const beatIdx = Math.floor(Math.max(0, (t - reg.start_time_quant) / beatDur));
+                beatKey = `${reg.id}:${beatIdx}`;
+              } else {
+                beatKey = `end:${Math.floor(t)}`;
+              }
+            }
+          } else {
+            beatKey = String(Math.floor(t * 2));
+          }
+          if (beatKey !== lastUiBeatKeyRef.current || !isPlayingRef.current) {
+            lastUiBeatKeyRef.current = beatKey;
+            setCurrentTime(t);
+            if (!isPlayingRef.current) setIsPlaying(true);
+          }
+          return;
+        }
+        lastUiBeatKeyRef.current = "";
+        playheadUpdaterRef.current?.(t, false);
         setCurrentTime(t);
-        setIsPlaying(playing);
+        setIsPlaying(false);
       },
       () => {
         handlePlaybackEndedRef.current();
@@ -945,8 +1147,9 @@ export const App: React.FC = () => {
           } else {
             setResepEngine("fast_dsp");
           }
-          // Hydrate jobs BEFORE switching to ready so active edit locks appear on frame 1
+          // Hydrate jobs & shows BEFORE switching to ready so locks & existing shows appear immediately
           backgroundJobsRef.current.hydrateInitial(jobs);
+          void showModeRef.current.loadShows();
           setBootStatus("ready");
           if (projs.length > 0) {
             void openProjectIntoStudio(projs[0]);
@@ -969,6 +1172,7 @@ export const App: React.FC = () => {
   const enterShowModeNow = useCallback(async () => {
     if (activeProject) {
       studioMixByProjectRef.current[activeProject.project_id] = mixStatesRef.current;
+      savePersistedStudioMix(studioMixByProjectRef.current);
     }
     engineRef.current?.stop();
     setLoopRegion(false);
@@ -1072,7 +1276,8 @@ export const App: React.FC = () => {
           setPendingGuardAction({ type: "enterShow" });
           return;
         }
-        await flushProjectDspSaveRef.current();
+        engineRef.current?.stop();
+        await flushProjectDspSaveRef.current({ force: true });
         await enterShowModeNow();
       } else {
         await showMode.flushSave();
@@ -1106,12 +1311,20 @@ export const App: React.FC = () => {
       }
       if (activeProject && appMode === "studio") {
         studioMixByProjectRef.current[activeProject.project_id] = mixStatesRef.current;
+        savePersistedStudioMix(studioMixByProjectRef.current);
       }
+      projectSwitchAbortRef.current?.abort();
+      const ctrl = new AbortController();
+      projectSwitchAbortRef.current = ctrl;
+      const myToken = ++projectSwitchTokenRef.current;
       try {
-        const proj = await fetchProject(id);
+        const proj = await fetchProject(id, ctrl.signal);
+        if (ctrl.signal.aborted || myToken !== projectSwitchTokenRef.current) return;
         await openProjectIntoStudio(proj, Date.now());
       } catch (err) {
-        showToast(getFriendlyErrorMessage(err), true);
+        if (!ctrl.signal.aborted && myToken === projectSwitchTokenRef.current) {
+          showToast(getFriendlyErrorMessage(err), true);
+        }
       }
     },
     [activeProject, appMode, hasDirtyDrafts, openProjectIntoStudio, showToast]
@@ -1136,6 +1349,7 @@ export const App: React.FC = () => {
       studioHistoryRef.current.clearScope(target.project_id);
       projectCacheRef.current.delete(target.project_id);
       delete studioMixByProjectRef.current[target.project_id];
+      savePersistedStudioMix(studioMixByProjectRef.current);
       setPendingUpdatedProjectId((cur) => (cur === target.project_id ? null : cur));
 
       const remaining = projectsRef.current.filter((p) => p.project_id !== target.project_id);
@@ -1215,6 +1429,10 @@ export const App: React.FC = () => {
   const executePendingGuardAction = useCallback(
     async (action: PendingGuardAction) => {
       setPendingGuardAction(null);
+      if (appModeRef.current === "studio" && activeProjectRef.current) {
+        studioMixByProjectRef.current[activeProjectRef.current.project_id] = mixStatesRef.current;
+        savePersistedStudioMix(studioMixByProjectRef.current);
+      }
       if (action.type === "enterShow") {
         await enterShowModeNow();
       } else if (action.type === "startReseparation") {
@@ -1287,12 +1505,20 @@ export const App: React.FC = () => {
       }
       if (activeProject && appMode === "studio") {
         studioMixByProjectRef.current[activeProject.project_id] = mixStatesRef.current;
+        savePersistedStudioMix(studioMixByProjectRef.current);
       }
+      projectSwitchAbortRef.current?.abort();
+      const ctrl = new AbortController();
+      projectSwitchAbortRef.current = ctrl;
+      const myToken = ++projectSwitchTokenRef.current;
       try {
-        const proj = await fetchProject(job.project_id);
+        const proj = await fetchProject(job.project_id, ctrl.signal);
+        if (ctrl.signal.aborted || myToken !== projectSwitchTokenRef.current) return;
         await openProjectIntoStudio(proj, Date.now());
       } catch (err) {
-        showToast(getFriendlyErrorMessage(err), true);
+        if (!ctrl.signal.aborted && myToken === projectSwitchTokenRef.current) {
+          showToast(getFriendlyErrorMessage(err), true);
+        }
       }
     },
     [appMode, isPlaying, activeProject, hasDirtyDrafts, showMode, openProjectIntoStudio, showToast]
@@ -1519,7 +1745,7 @@ export const App: React.FC = () => {
         }
       } catch (err) {
         if (force) {
-          showToast(err instanceof Error ? err.message : getFriendlyErrorMessage(err), true);
+          showToast(getFriendlyErrorMessage(err), true);
         }
       } finally {
         setIsDetectingKey(false);
@@ -1621,7 +1847,10 @@ export const App: React.FC = () => {
           showToast("Preparando novo tom...");
         }
       } catch (err) {
-        const msg = err instanceof Error ? err.message : getFriendlyErrorMessage(err);
+        const raw = err instanceof Error ? err.message : "";
+        const msg = raw.toLowerCase().includes("indisponível")
+          ? raw
+          : getFriendlyErrorMessage(err);
         if (msg.toLowerCase().includes("indisponível")) {
           setTransposeUnavailableReason(msg);
         }
@@ -1684,7 +1913,7 @@ export const App: React.FC = () => {
         showModeRef.current.selectShow(res.show.show_id);
         showToast(`Show "${res.show.name}" importado com sucesso!`);
       } catch (err) {
-        showToast(err instanceof Error ? err.message : getFriendlyErrorMessage(err), true);
+        showToast(getFriendlyErrorMessage(err), true);
       } finally {
         setIsImportingBackup(false);
       }
@@ -1826,7 +2055,25 @@ export const App: React.FC = () => {
       const proj = activeProjectRef.current;
       if (!proj) return;
       if (state.domain === "regencia") {
-        const projected = recomputeCuesForRegions(state.cues, proj.regions);
+        const leadInSec = proj.count_in_duration_sec ?? 0;
+        const trimmedBars = proj.trimmed_leading_bars ?? 0;
+        const activeView = projectActiveViewForTrim(
+          proj.regions,
+          [],
+          trimmedBars,
+          leadInSec,
+          proj.total_duration_sec
+        );
+        const projected = state.cues.map((cue) => {
+          const leadBeats = cue.cue_kind === "count_in" ? 0 : cue.lead_beats;
+          const regsForCue = cue.event_bar < 0 ? activeView.regions : proj.regions;
+          const times = computeCueTimes(cue.event_bar, cue.event_beat, leadBeats, regsForCue);
+          return {
+            ...cue,
+            time_quant: times.time_quant,
+            speak_time_quant: times.speak_time_quant,
+          };
+        });
         const nextReg = cloneStudioValue(state.regencia);
         setDraftCues(projected);
         setDraftRegencia(nextReg);
@@ -1886,9 +2133,9 @@ export const App: React.FC = () => {
     [showToast]
   );
 
-  const flushProjectDspSave = useCallback(async () => {
+  const flushProjectDspSave = useCallback(async (opts?: { force?: boolean }) => {
     if (dspSaveInFlightRef.current) return;
-    if (isPlayingRef.current || appModeRef.current === "show") return;
+    if (!opts?.force && (isPlayingRef.current || appModeRef.current === "show")) return;
     const pending = dspSavePendingRef.current;
     if (!pending) return;
     if (dspSaveTimerRef.current !== null) {
@@ -1906,7 +2153,7 @@ export const App: React.FC = () => {
         prev && prev.project_id === updated.project_id ? updated : prev
       );
     } catch (err) {
-      showToast(err instanceof Error ? err.message : "Falha ao salvar tratamento da faixa.", true);
+      showToast(getFriendlyErrorMessage(err), true);
     } finally {
       dspSaveInFlightRef.current = false;
       if (dspSavePendingRef.current) {
@@ -2009,7 +2256,7 @@ export const App: React.FC = () => {
   );
 
   const handleGlobalUndo = useCallback(() => {
-    if (appModeRef.current === "show") {
+    if (appModeRef.current === "show" || showMasterModalOpen) {
       const canceled = showModeRef.current.cancelShowGesture();
       if (canceled) {
         applyRestoredShowSnapshot(canceled, "Desfeito", "Ajuste em andamento");
@@ -2047,10 +2294,10 @@ export const App: React.FC = () => {
     const entry = hist.undo();
     if (!entry) return;
     applyRestoredStudioState(entry.before, "Desfeito", entry.label);
-  }, [applyRestoredShowSnapshot, applyRestoredStudioState, isActiveProjectLocked, isTransitionBusy, showToast]);
+  }, [applyRestoredShowSnapshot, applyRestoredStudioState, isActiveProjectLocked, isTransitionBusy, showMasterModalOpen, showToast]);
 
   const handleGlobalRedo = useCallback(() => {
-    if (appModeRef.current === "show") {
+    if (appModeRef.current === "show" || showMasterModalOpen) {
       const entry = showModeRef.current.redoShow();
       if (!entry) return;
       applyRestoredShowSnapshot(entry.after, "Refeito", entry.label);
@@ -2084,6 +2331,7 @@ export const App: React.FC = () => {
     addFreeCue: () => void;
     removeSelectedCue: () => void;
     toggleMode: () => void;
+    toggleMasterRack: () => void;
     stepBar: (delta: number) => void;
     undo: () => void;
     redo: () => void;
@@ -2101,10 +2349,20 @@ export const App: React.FC = () => {
       const key = e.key.toLowerCase();
       const mod = e.ctrlKey || e.metaKey;
 
-      // Help modal toggle (? or F1) works anywhere except inside text inputs for '?'
-      if (e.key === "F1" || (e.key === "?" && !isTextEditable && !mod)) {
+      const anyBlockingModal = Boolean(
+        showImportModal ||
+        stageSettingsOpen ||
+        pendingGuardAction ||
+        showReseparateModal ||
+        showResetCuesConfirmModal ||
+        showDeleteProjectModal ||
+        showDeleteShowModal
+      );
+
+      // Conflict-free Panic Fade-Out (Shift + Esc) ALWAYS runs FIRST, even over open modals or stage lock
+      if (e.shiftKey && !e.altKey && !mod && e.key === "Escape") {
         e.preventDefault();
-        setShowShortcutsModal((v) => !v);
+        engineRef.current?.triggerPanicFade(2.5, showModeRef.current.activeShow?.keep_guides_on_panic !== false);
         return;
       }
 
@@ -2120,52 +2378,56 @@ export const App: React.FC = () => {
           setShowResetCuesConfirmModal(false);
           return;
         }
-        if (showDeleteProjectModal && !isDeletingProject) {
+        if (showDeleteProjectModal) {
           e.preventDefault();
-          setShowDeleteProjectModal(false);
+          if (!isDeletingProject) setShowDeleteProjectModal(false);
+          return;
+        }
+        if (showDeleteShowModal) {
+          e.preventDefault();
+          if (!isDeletingShow) setShowDeleteShowModal(false);
           return;
         }
         if (showReseparateModal) {
           e.preventDefault();
-          setShowReseparateModal(false);
+          if (!isStartingResep && !isSavingGuardAll) setShowReseparateModal(false);
           return;
         }
-        if (showImportModal && activeProject) {
+        if (showImportModal && (activeProject || backgroundJobs.jobs.length > 0)) {
           e.preventDefault();
           setShowImportModal(false);
           return;
         }
-        if (pendingGuardAction && !isSavingGuardAll) {
+        if (pendingGuardAction) {
           e.preventDefault();
-          setPendingGuardAction(null);
+          if (!isSavingGuardAll) setPendingGuardAction(null);
+          return;
+        }
+        if (autoAdvanceCountdown) {
+          e.preventDefault();
+          cancelAutoAdvance();
           return;
         }
       }
 
-      // Conflict-free Panic Fade-Out (Shift + Esc) works everywhere regardless of stage lock
-      if (e.shiftKey && !e.altKey && !mod && e.key === "Escape") {
+      // Help modal toggle (? or F1) blocked while any blocking modal is open
+      if (e.key === "F1" || (e.key === "?" && !isTextEditable && !mod)) {
+        if (anyBlockingModal) return;
         e.preventDefault();
-        engineRef.current?.triggerPanicFade(2.5, showModeRef.current.activeShow?.keep_guides_on_panic !== false);
+        setShowShortcutsModal((v) => !v);
         return;
       }
 
       // Ctrl/Cmd + O opens Import modal (unless blocked by stage lock / live Show / guard modals)
       if (mod && !e.altKey && !e.shiftKey && key === "o") {
+        if (anyBlockingModal || showShortcutsModal) return;
         if (stageLocked || (appMode === "show" && engineRef.current?.getPlaying())) return;
         e.preventDefault();
         setShowImportModal(true);
         return;
       }
 
-      if (
-        !activeProject ||
-        showImportModal ||
-        showShortcutsModal ||
-        pendingGuardAction ||
-        showReseparateModal ||
-        showResetCuesConfirmModal ||
-        showDeleteProjectModal
-      ) {
+      if (!activeProject || anyBlockingModal || showShortcutsModal) {
         return;
       }
 
@@ -2182,13 +2444,24 @@ export const App: React.FC = () => {
 
       // Allow Space playback auditioning even while Track/Show analog rack modal is open
       if (!mod && !e.altKey && e.code === "Space" && (activeDspTrackId || showMasterModalOpen)) {
-        if (isTextEditable || isFormSelect) return;
+        if (isTextEditable || isFormSelect || tag === "BUTTON" || target?.getAttribute("role") === "button") return;
         e.preventDefault();
         const now = performance.now();
         if (now - lastSpaceAtRef.current < 150) return;
         lastSpaceAtRef.current = now;
         if (engineRef.current?.getPlaying()) engineRef.current.pause();
         else void engineRef.current?.play();
+        return;
+      }
+
+      // Shift + M toggles Master Rack modal cleanly (even while it is open)
+      if (!mod && !e.altKey && e.shiftKey && key === "m" && !isTextEditable && !isFormSelect) {
+        e.preventDefault();
+        if (showMasterModalOpen) {
+          setShowMasterModalOpen(false);
+        } else {
+          ctx?.toggleMasterRack();
+        }
         return;
       }
 
@@ -2209,6 +2482,7 @@ export const App: React.FC = () => {
       if (e.code === "Space") {
         if (isTextEditable || isFormSelect) return;
         if (tag === "BUTTON" && !(appMode === "show" || stageLocked)) return;
+        if (target?.getAttribute("role") === "button" && !(appMode === "show" || stageLocked)) return;
         e.preventDefault();
         const now = performance.now();
         if (now - lastSpaceAtRef.current < 150) return;
@@ -2218,9 +2492,9 @@ export const App: React.FC = () => {
         return;
       }
 
-      if (isTextEditable || isFormSelect) return;
+      if (isTextEditable || isFormSelect || isInteractiveControl(target)) return;
 
-      if (e.key === "Home" || (e.key === "Enter" && tag !== "BUTTON")) {
+      if (e.key === "Home" || e.key === "Enter") {
         if (stageLocked || (appMode === "show" && engineRef.current?.getPlaying())) return;
         e.preventDefault();
         engineRef.current?.stop();
@@ -2228,7 +2502,7 @@ export const App: React.FC = () => {
       }
 
       if (e.code === "ArrowLeft" || e.code === "ArrowRight") {
-        if (appMode === "show" && engineRef.current?.getPlaying()) return;
+        if (stageLocked || (appMode === "show" && engineRef.current?.getPlaying())) return;
         e.preventDefault();
         const delta = (e.code === "ArrowRight" ? 1 : -1) * (e.shiftKey ? 4 : 1);
         ctx?.stepBar(delta);
@@ -2236,6 +2510,7 @@ export const App: React.FC = () => {
       }
 
       if (appMode === "show") {
+        if (stageLocked) return;
         if (e.code === "ArrowUp" || e.key === "[") {
           e.preventDefault();
           ctx?.prevSong();
@@ -2264,7 +2539,7 @@ export const App: React.FC = () => {
       } else if (key === "m") {
         if (!engineRef.current?.getPlaying() && !stageLocked) ctx?.toggleMode();
       } else if (key === "l") {
-        setLoopRegion((v) => !v);
+        if (!stageLocked) setLoopRegion((v) => !v);
       } else if (appMode === "studio") {
         if (key === "n") {
           ctx?.addFreeCue();
@@ -2292,12 +2567,20 @@ export const App: React.FC = () => {
     activeProject,
     showImportModal,
     showShortcutsModal,
+    stageSettingsOpen,
     pendingGuardAction,
     isSavingGuardAll,
     showReseparateModal,
+    isStartingResep,
     showResetCuesConfirmModal,
     showDeleteProjectModal,
     isDeletingProject,
+    showDeleteShowModal,
+    isDeletingShow,
+    stageLocked,
+    backgroundJobs.jobs.length,
+    autoAdvanceCountdown,
+    cancelAutoAdvance,
     activeDspTrackId,
     showMasterModalOpen,
   ]);
@@ -2336,7 +2619,7 @@ export const App: React.FC = () => {
       const next: Record<string, TrackMixState> = {
         ...beforeMix,
         [trackId]: {
-          ...(beforeMix[trackId] ?? { volume: 0.85, pan: 0, muted: false, solo: false }),
+          ...(beforeMix[trackId] ?? { volume: 0.85, pan: 0, muted: false, solo: false, mono: false }),
           ...patch,
         },
       };
@@ -2344,6 +2627,7 @@ export const App: React.FC = () => {
       setMixStates(next);
       if (activeProject) {
         studioMixByProjectRef.current[activeProject.project_id] = next;
+        schedulePersistStudioMix();
       }
       engineRef.current?.setMixStates(next);
 
@@ -2596,6 +2880,21 @@ export const App: React.FC = () => {
       if (!activeProject || isActiveProjectLocked || regionsTimingDirtyRef.current || !draftRegenciaRef.current) return;
       const beforeCues = draftCuesRef.current;
       const regSettings = draftRegenciaRef.current;
+      if (activeProject.trimmed_leading_bars || nextCues.some((c) => c.event_bar < 0)) {
+        const activeView = projectActiveViewForTrim(
+          draftRegionsRef.current,
+          [],
+          activeProject.trimmed_leading_bars ?? 0,
+          activeProject.count_in_duration_sec ?? 0,
+          activeProject.total_duration_sec
+        );
+        nextCues = nextCues.map((c) => {
+          if (c.event_bar >= 0) return c;
+          const leadBeats = c.cue_kind === "count_in" ? 0 : c.lead_beats;
+          const times = computeCueTimes(c.event_bar, c.event_beat, leadBeats, activeView.regions);
+          return { ...c, time_quant: times.time_quant, speak_time_quant: times.speak_time_quant };
+        });
+      }
       if (meta.bucketKey) {
         studioHistoryRef.current.recordRegenciaCoalesced(
           meta.bucketKey,
@@ -2945,7 +3244,7 @@ export const App: React.FC = () => {
     (cs: ClickSettings) => {
       if (!activeProject) return;
       const before = draftClickRef.current;
-      if (before && !studioValuesEqual(before, cs)) {
+      if (before && !studioValuesEqual(before, cs) && !studioHistoryRef.current.hasActiveGesture()) {
         studioHistoryRef.current.pushClick("Alterar configurações do click", before, cs);
       }
       draftClickRef.current = cs;
@@ -2954,6 +3253,22 @@ export const App: React.FC = () => {
     },
     [activeProject]
   );
+
+  const handleClickGestureStart = useCallback(() => {
+    if (draftClickRef.current) {
+      studioHistoryRef.current.beginClickGesture("click:stop", draftClickRef.current);
+    }
+  }, []);
+
+  const handleClickGestureEnd = useCallback((label: string) => {
+    if (draftClickRef.current) {
+      studioHistoryRef.current.commitClickGesture("click:stop", label, draftClickRef.current);
+    }
+  }, []);
+
+  const handleClickGestureCancel = useCallback(() => {
+    studioHistoryRef.current.cancelGesture("click:stop");
+  }, []);
 
   const handleDiscardClick = useCallback(() => {
     if (!activeProject) return;
@@ -3122,7 +3437,7 @@ export const App: React.FC = () => {
     setIsExporting(true);
     try {
       if (!(await flushRegenciaOrAbort("exportar os arquivos"))) return;
-      await flushProjectDspSaveRef.current();
+      await flushProjectDspSaveRef.current({ force: true });
       const res = await exportMultitrack(activeProject.project_id, req);
       setLastExport(res);
       showToast(`Exportação concluída (${res.files.length} arquivos prontos)!`);
@@ -3411,7 +3726,7 @@ export const App: React.FC = () => {
           }
           setClipMetaVersion((v) => v + 1);
         } catch {
-          showToast("Não foi possível carregar os clipes de voz para a prévia.");
+          showToast("Não foi possível carregar os clipes de voz para a prévia.", true);
           return;
         }
       }
@@ -3477,19 +3792,43 @@ export const App: React.FC = () => {
       setShowMasterModalOpen(true);
       return;
     }
-    if (showModeRef.current.shows.length > 0) {
-      showModeRef.current.selectShow(showModeRef.current.shows[0].show_id);
-      setShowMasterModalOpen(true);
+    if (creatingDefaultShowPromiseRef.current) {
+      const existing = await creatingDefaultShowPromiseRef.current;
+      if (existing) setShowMasterModalOpen(true);
       return;
     }
-    const created = await showModeRef.current.createNewShow(
-      "Show Principal",
-      activeProject ? [activeProject] : []
-    );
-    if (created) {
-      setShowMasterModalOpen(true);
+    const promise = (async (): Promise<ShowPlan | null> => {
+      const loaded = await showModeRef.current.loadShows();
+      if (showModeRef.current.activeShow) {
+        return showModeRef.current.activeShow;
+      }
+      if (loaded.length > 0) {
+        showModeRef.current.selectShow(loaded[0].show_id);
+        return loaded[0];
+      }
+      return showModeRef.current.createNewShow(
+        "Show Principal",
+        activeProject ? [activeProject] : []
+      );
+    })();
+    creatingDefaultShowPromiseRef.current = promise;
+    try {
+      const resolvedShow = await promise;
+      if (resolvedShow) {
+        setShowMasterModalOpen(true);
+      }
+    } finally {
+      creatingDefaultShowPromiseRef.current = null;
     }
   }, [activeProject]);
+
+  // Gate audio worklet meter messages so idle playback sends zero postMessages when racks are closed
+  useEffect(() => {
+    const engine = engineRef.current as (MultitrackAudioEngine & {
+      setDspMetersActive?: (active: boolean) => void;
+    }) | null;
+    engine?.setDspMetersActive?.(Boolean(activeDspTrackId || showMasterModalOpen));
+  }, [activeDspTrackId, showMasterModalOpen, audioEngine]);
 
   useEffect(() => {
     const engine = engineRef.current;
@@ -3502,6 +3841,7 @@ export const App: React.FC = () => {
     );
   }, [
     appMode,
+    audioEngine,
     previewShowMasterInStudio,
     showMode.activeShow?.master_chain,
     showMode.activeShow?.stage_output_mode,
@@ -3510,29 +3850,24 @@ export const App: React.FC = () => {
   useEffect(() => {
     const engine = engineRef.current;
     if (!engine) return;
-    if (appMode === "show" && activeProject && showMode.activeShow) {
-      const useProc =
-        !activeProject.processed_loudness_dirty &&
-        activeProject.processed_loudness_lufs !== null &&
-        activeProject.processed_loudness_lufs !== undefined;
-      const effLufs = useProc ? activeProject.processed_loudness_lufs : activeProject.loudness_lufs;
-      const effPeak =
-        useProc &&
-        activeProject.processed_true_peak_db !== null &&
-        activeProject.processed_true_peak_db !== undefined
-          ? activeProject.processed_true_peak_db
-          : activeProject.true_peak_db;
+    const useShowMaster =
+      Boolean(showMode.activeShow) && (appMode === "show" || previewShowMasterInStudio);
+    if (useShowMaster && activeProject && showMode.activeShow) {
+      const { loudnessLufs, truePeakDb } = resolveProjectEffectiveLoudness(activeProject);
       const limiterActive = Boolean(
         showMode.activeShow.master_chain?.enabled &&
           showMode.activeShow.master_chain.limiter_enabled
       );
+      const ceilingDbtp = showMode.activeShow.master_chain?.limiter_ceiling_dbtp ?? -1.0;
       const maxBoostDb = showMode.activeShow.master_chain?.max_boost_db ?? 6.0;
+      const manualTrimDb =
+        appMode === "show" ? (showMode.activeItem?.manual_trim_db ?? 0) : 0;
       const trimDb = computeShowTrimDb(
-        effLufs,
-        effPeak,
+        loudnessLufs,
+        truePeakDb,
         showMode.activeShow.target_lufs ?? null,
-        showMode.activeItem?.manual_trim_db ?? 0,
-        -1.0,
+        manualTrimDb,
+        ceilingDbtp,
         limiterActive,
         maxBoostDb
       );
@@ -3542,10 +3877,41 @@ export const App: React.FC = () => {
     }
   }, [
     appMode,
+    audioEngine,
+    previewShowMasterInStudio,
     activeProject,
     showMode.activeShow?.target_lufs,
     showMode.activeShow?.master_chain,
     showMode.activeItem?.manual_trim_db,
+  ]);
+
+  useEffect(() => {
+    const useShowMaster =
+      Boolean(showMode.activeShow) && (appMode === "show" || previewShowMasterInStudio);
+    if (!useShowMaster || !activeProject || showMode.activeShow?.target_lufs == null) return;
+    const { loudnessLufs } = resolveProjectEffectiveLoudness(activeProject);
+    if (loudnessLufs !== null) return;
+    const pid = activeProject.project_id;
+    if (loudnessAnalyzeRequestedRef.current.has(pid)) return;
+    loudnessAnalyzeRequestedRef.current.add(pid);
+    void analyzeProjectLoudness(pid)
+      .then((updated) => {
+        projectCacheRef.current.set(updated.project_id, updated);
+        setProjects((prev) =>
+          prev.map((p) => (p.project_id === updated.project_id ? updated : p))
+        );
+        setActiveProject((cur) =>
+          cur && cur.project_id === updated.project_id ? updated : cur
+        );
+      })
+      .catch(() => {
+        loudnessAnalyzeRequestedRef.current.delete(pid);
+      });
+  }, [
+    appMode,
+    previewShowMasterInStudio,
+    activeProject,
+    showMode.activeShow?.target_lufs,
   ]);
 
   // Clear stageLock when leaving Show Mode and invalidate preload cache on Show->Studio
@@ -3647,6 +4013,9 @@ export const App: React.FC = () => {
     toggleMode: () => {
       void handleRequestModeChange(appMode === "studio" ? "show" : "studio");
     },
+    toggleMasterRack: () => {
+      void handleOpenMasterRack();
+    },
     stepBar: (delta: number) => {
       if (!activeProject) return;
       const starts = activeProject.bar_start_times_quant;
@@ -3740,14 +4109,16 @@ export const App: React.FC = () => {
             onAddAnother={() => setShowImportModal(true)}
           />
         ) : (
-          <ImportModal
-            health={health}
-            canClose={false}
-            onClose={() => setShowImportModal(false)}
-            onSubmitFile={handleUploadFile}
-            onSubmitMultitrack={handleImportMultitrack}
-            onSubmitDemo={handleCreateDemo}
-          />
+          <Suspense fallback={null}>
+            <ImportModal
+              health={health}
+              canClose={false}
+              onClose={() => setShowImportModal(false)}
+              onSubmitFile={handleUploadFile}
+              onSubmitMultitrack={handleImportMultitrack}
+              onSubmitDemo={handleCreateDemo}
+            />
+          </Suspense>
         )
       ) : (
         <main
@@ -3918,6 +4289,9 @@ export const App: React.FC = () => {
             clickDirty={clickDirty}
             isSavingClick={isSavingClick}
             onChangeClick={handleChangeClick}
+            onClickGestureStart={handleClickGestureStart}
+            onClickGestureEnd={handleClickGestureEnd}
+            onClickGestureCancel={handleClickGestureCancel}
             onApplyClick={() => void handleApplyClick()}
             onDiscardClick={handleDiscardClick}
             globalTrackTrimDb={globalTrackTrimDb}
@@ -3932,11 +4306,13 @@ export const App: React.FC = () => {
             onRedo={handleGlobalRedo}
             activeTreatmentTrackIds={activeTreatmentTrackIds}
             onOpenTrackTreatment={(tid) => setActiveDspTrackId(tid)}
+            onReturnToStage={() => setShowHudOpen(true)}
             onSeek={(sec) => {
               if (appMode === "show" && isPlaying) return;
               engineRef.current?.seek(sec);
             }}
             isLoadingAudio={isLoadingAudio}
+            playheadRegisterRef={playheadUpdaterRef}
           />
           )}
 
@@ -3945,12 +4321,31 @@ export const App: React.FC = () => {
             role="separator"
             aria-orientation="vertical"
             aria-label="Redimensionar painel lateral"
+            aria-valuemin={260}
+            aria-valuemax={520}
+            aria-valuenow={inspectorWidth}
+            tabIndex={0}
             title="Arraste para ajustar largura do painel lateral · Duplo clique para restaurar"
             onPointerDown={handleSidebarResizeDown}
             onPointerMove={handleSidebarResizeMove}
             onPointerUp={handleSidebarResizeUp}
             onPointerCancel={handleSidebarResizeUp}
             onDoubleClick={() => setInspectorWidth(344)}
+            onKeyDown={(e) => {
+              const step = e.shiftKey ? 32 : 12;
+              if (e.key === "ArrowLeft") {
+                e.preventDefault();
+                const delta = sidebarSide === "right" ? step : -step;
+                setInspectorWidth((w) => Math.max(260, Math.min(520, w + delta)));
+              } else if (e.key === "ArrowRight") {
+                e.preventDefault();
+                const delta = sidebarSide === "right" ? -step : step;
+                setInspectorWidth((w) => Math.max(260, Math.min(520, w + delta)));
+              } else if (e.key === "Home") {
+                e.preventDefault();
+                setInspectorWidth(344);
+              }
+            }}
           />
 
           {appMode === "show" ? (
@@ -3970,7 +4365,8 @@ export const App: React.FC = () => {
               onUndoShow={handleGlobalUndo}
               onRedoShow={handleGlobalRedo}
               onOpenStageSettings={handleOpenStageSettings}
-              onOpenMasterRack={() => setShowMasterModalOpen(true)}
+              onOpenMasterRack={() => void handleOpenMasterRack()}
+              onRequestDeleteShow={() => setShowDeleteShowModal(true)}
               sidebarSide={sidebarSide}
               onToggleSidebarSide={handleToggleSidebarSide}
               backupActionsSlot={
@@ -3982,7 +4378,7 @@ export const App: React.FC = () => {
                     onClick={() => void handleExportShowBackup("metadata")}
                     title="Exportar somente ajustes do show (tons extras são gerados sob demanda)"
                   >
-                    Somente ajustes
+                    Backup: só ajustes
                   </button>
                   <button
                     type="button"
@@ -4006,19 +4402,27 @@ export const App: React.FC = () => {
             />
           ) : (
             <aside className={`inspector-panel ${sidebarSide === "left" ? "side-left" : ""}`}>
-              <div className="inspector-tabs">
+              <div className="inspector-tabs" role="tablist" aria-label="Abas do painel lateral">
                 <button
                   id="tab-regions"
+                  type="button"
+                  role="tab"
+                  aria-selected={inspectorTab === "regions"}
                   className={`inspector-tab ${inspectorTab === "regions" ? "active" : ""}`}
                   onClick={() => setInspectorTab("regions")}
+                  title={withShortcut("Partes e andamento", "tab_regions")}
                 >
                   <Layers size={13} /> Partes
                   {regionsDirty && <span className="inspector-tab-dirty-dot" title="Alterações não salvas" />}
                 </button>
                 <button
                   id="tab-cues"
+                  type="button"
+                  role="tab"
+                  aria-selected={inspectorTab === "cues"}
                   className={`inspector-tab ${inspectorTab === "cues" ? "active" : ""}`}
                   onClick={() => setInspectorTab("cues")}
+                  title={withShortcut("Mapa de regência e avisos", "tab_cues")}
                 >
                   <Mic size={13} /> Regência
                   {regenciaAutoSave.status === "error" && (
@@ -4027,9 +4431,12 @@ export const App: React.FC = () => {
                 </button>
                 <button
                   id="tab-export"
+                  type="button"
+                  role="tab"
+                  aria-selected={inspectorTab === "export"}
                   className={`inspector-tab ${inspectorTab === "export" ? "active" : ""}`}
                   onClick={() => setInspectorTab("export")}
-                  title="Click, corte de silêncio e exportação"
+                  title={withShortcut("Click, corte de silêncio e exportação", "tab_export")}
                 >
                   <Download size={13} /> Saída
                   {(clickDirty || trimDirty) && (
@@ -4196,6 +4603,7 @@ export const App: React.FC = () => {
                     clickSettings={draftClick}
                     trimSettings={draftTrim}
                     trimDirty={trimDirty}
+                    clickDirty={clickDirty}
                     isSavingTrim={isSavingTrim}
                     mixStates={mixStates}
                     isSavingClick={isSavingClick}
@@ -4206,19 +4614,21 @@ export const App: React.FC = () => {
                     showMasterChain={showMode.activeShow?.master_chain ?? null}
                     showVsTrimDb={
                       showMode.activeShow && activeProject
-                        ? computeShowTrimDb(
-                            !activeProject.processed_loudness_dirty && activeProject.processed_loudness_lufs != null
-                              ? activeProject.processed_loudness_lufs
-                              : activeProject.loudness_lufs,
-                            !activeProject.processed_loudness_dirty && activeProject.processed_true_peak_db != null
-                              ? activeProject.processed_true_peak_db
-                              : activeProject.true_peak_db,
-                            showMode.activeShow.target_lufs ?? null,
-                            showMode.activeItem?.manual_trim_db ?? 0,
-                            -1.0,
-                            Boolean(showMode.activeShow.master_chain?.enabled && showMode.activeShow.master_chain.limiter_enabled),
-                            showMode.activeShow.master_chain?.max_boost_db ?? 6.0
-                          )
+                        ? (() => {
+                            const eff = resolveProjectEffectiveLoudness(activeProject);
+                            return computeShowTrimDb(
+                              eff.loudnessLufs,
+                              eff.truePeakDb,
+                              showMode.activeShow.target_lufs ?? null,
+                              showMode.activeItem?.manual_trim_db ?? 0,
+                              showMode.activeShow.master_chain?.limiter_ceiling_dbtp ?? -1.0,
+                              Boolean(
+                                showMode.activeShow.master_chain?.enabled &&
+                                  showMode.activeShow.master_chain.limiter_enabled
+                              ),
+                              showMode.activeShow.master_chain?.max_boost_db ?? 6.0
+                            );
+                          })()
                         : 0
                     }
                     onChangeGlobalTrackTrimDb={handleGlobalTrackTrimChange}
@@ -4238,21 +4648,27 @@ export const App: React.FC = () => {
       )}
 
       {pendingGuardAction && (
-        <div className="modal-backdrop">
-          <div className="processing-card">
-            <h2 style={{ fontSize: 16, fontWeight: 700 }}>Alterações não salvas</h2>
-            <p style={{ fontSize: 12.5, color: "var(--text-secondary)", lineHeight: 1.5 }}>
-              Você tem edições pendentes nesta música. Deseja salvar tudo antes de continuar?
-            </p>
-            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, flexWrap: "wrap" }}>
+        <ModalDialog
+          title="Alterações não salvas"
+          titleId="guard-modal-title"
+          closeVariant="compact"
+          closeDisabled={isSavingGuardAll}
+          onClose={() => setPendingGuardAction(null)}
+          footerStyle={{ flexWrap: "wrap" }}
+          footer={
+            <>
               <button
+                ref={guardCancelBtnRef}
+                type="button"
                 className="btn btn-secondary"
                 onClick={() => setPendingGuardAction(null)}
                 disabled={isSavingGuardAll}
+                title={withShortcut("Cancelar", "escape")}
               >
                 Cancelar
               </button>
               <button
+                type="button"
                 className="btn btn-danger"
                 onClick={() => void handleDiscardAndProceed()}
                 disabled={isSavingGuardAll}
@@ -4260,71 +4676,56 @@ export const App: React.FC = () => {
                 Descartar alterações
               </button>
               <button
+                type="button"
                 className="btn btn-primary"
                 onClick={() => void handleSaveAllAndProceed()}
                 disabled={isSavingGuardAll}
               >
                 {isSavingGuardAll ? "Salvando..." : "Salvar tudo e continuar"}
               </button>
-            </div>
-          </div>
-        </div>
+            </>
+          }
+        >
+          <p style={{ fontSize: 12.5, color: "var(--text-secondary)", lineHeight: 1.5 }}>
+            Você tem edições pendentes nesta música. Deseja salvar tudo antes de continuar?
+          </p>
+        </ModalDialog>
       )}
 
       {showImportModal && (
-        <ImportModal
-          health={health}
-          canClose={true}
-          onClose={() => setShowImportModal(false)}
-          onSubmitFile={handleUploadFile}
-          onSubmitMultitrack={handleImportMultitrack}
-          onSubmitDemo={handleCreateDemo}
-        />
+        <Suspense fallback={null}>
+          <ImportModal
+            health={health}
+            canClose={true}
+            onClose={() => setShowImportModal(false)}
+            onSubmitFile={handleUploadFile}
+            onSubmitMultitrack={handleImportMultitrack}
+            onSubmitDemo={handleCreateDemo}
+          />
+        </Suspense>
       )}
 
       {showReseparateModal && activeProject && (
-        <div className="modal-backdrop">
-          <div className="processing-card">
-            <h2 style={{ fontSize: 16, fontWeight: 700 }}>Refazer separação</h2>
-            <p style={{ fontSize: 12.5, color: "var(--text-secondary)", lineHeight: 1.5 }}>
-              Refaz a separação de <strong>{activeProject.title}</strong> a partir do áudio original,
-              preservando todas as partes, avisos de regência, click e volumes ajustados. O áudio
-              continua tocando normalmente enquanto atualiza.
-            </p>
-            <div className="field">
-              <label>Nível de qualidade</label>
-              <select
-                className="select"
-                value={resepEngine}
-                onChange={(e) => setResepEngine(e.target.value as SeparationEngine)}
-              >
-                <option value="bs_roformer_cascade" disabled={!health?.audio_separator_available}>
-                  {getEngineLabel("bs_roformer_cascade")} (mais demorado)
-                </option>
-                <option value="bs_roformer_sw" disabled={!health?.audio_separator_available}>
-                  {getEngineLabel("bs_roformer_sw")}
-                </option>
-                <option value="htdemucs_6s" disabled={!health?.demucs_available}>
-                  {getEngineLabel("htdemucs_6s")}
-                </option>
-                <option value="fast_dsp">{getEngineLabel("fast_dsp")}</option>
-              </select>
-            </div>
-            {hasDirtyDrafts && (
-              <p style={{ fontSize: 11.5, color: "#fbbf24" }}>
-                Há alterações não salvas nesta música. Você pode salvar tudo e iniciar em seguida.
-              </p>
-            )}
-            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+        <ModalDialog
+          title="Refazer separação"
+          titleId="reseparate-modal-title"
+          closeDisabled={isStartingResep || isSavingGuardAll}
+          onClose={() => setShowReseparateModal(false)}
+          footer={
+            <>
               <button
+                ref={resepCancelBtnRef}
+                type="button"
                 className="btn btn-secondary"
                 onClick={() => setShowReseparateModal(false)}
                 disabled={isStartingResep || isSavingGuardAll}
+                title={withShortcut("Cancelar", "escape")}
               >
                 Cancelar
               </button>
               <button
                 id="btn-confirm-reseparate"
+                type="button"
                 className="btn btn-primary"
                 onClick={() => void handleStartReseparate()}
                 disabled={isActiveProjectLocked || isStartingResep || isSavingGuardAll}
@@ -4337,26 +4738,56 @@ export const App: React.FC = () => {
                       ? "Salvar alterações e iniciar"
                       : "Iniciar separação"}
               </button>
-            </div>
+            </>
+          }
+        >
+          <p style={{ fontSize: 12.5, color: "var(--text-secondary)", lineHeight: 1.5 }}>
+            Refaz a separação de <strong>{activeProject.title}</strong> a partir do áudio original,
+            preservando todas as partes, avisos de regência, click e volumes ajustados. O áudio
+            continua tocando normalmente enquanto atualiza.
+          </p>
+          <div className="field">
+            <label htmlFor="select-resep-engine">Nível de qualidade</label>
+            <select
+              id="select-resep-engine"
+              className="select"
+              value={resepEngine}
+              onChange={(e) => setResepEngine(e.target.value as SeparationEngine)}
+            >
+              <option value="bs_roformer_cascade" disabled={!health?.audio_separator_available}>
+                {getEngineLabel("bs_roformer_cascade")} (mais demorado)
+              </option>
+              <option value="bs_roformer_sw" disabled={!health?.audio_separator_available}>
+                {getEngineLabel("bs_roformer_sw")}
+              </option>
+              <option value="htdemucs_6s" disabled={!health?.demucs_available}>
+                {getEngineLabel("htdemucs_6s")}
+              </option>
+              <option value="fast_dsp">{getEngineLabel("fast_dsp")}</option>
+            </select>
           </div>
-        </div>
+          {hasDirtyDrafts && (
+            <p style={{ fontSize: 11.5, color: "#fbbf24" }}>
+              Há alterações não salvas nesta música. Você pode salvar tudo e iniciar em seguida.
+            </p>
+          )}
+        </ModalDialog>
       )}
 
       {showResetCuesConfirmModal && activeProject && (
-        <div className="modal-backdrop">
-          <div className="processing-card">
-            <h2 style={{ fontSize: 16, fontWeight: 700 }}>Restaurar avisos automáticos</h2>
-            <p style={{ fontSize: 12.5, color: "var(--text-secondary)", lineHeight: 1.5 }}>
-              Isso substituirá todos os avisos manuais de <strong>{activeProject.title}</strong>{" "}
-              pelos avisos detectados automaticamente a partir das partes atuais. A voz e as opções
-              da regência serão preservadas, e você poderá desfazer com <code>Ctrl+Z</code>.
-            </p>
-            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+        <ModalDialog
+          title="Restaurar avisos automáticos"
+          titleId="reset-cues-modal-title"
+          closeVariant="compact"
+          onClose={() => setShowResetCuesConfirmModal(false)}
+          footer={
+            <>
               <button
                 ref={resetCancelBtnRef}
                 type="button"
                 className="btn btn-secondary"
                 onClick={() => setShowResetCuesConfirmModal(false)}
+                title={withShortcut("Cancelar", "escape")}
               >
                 Cancelar
               </button>
@@ -4368,34 +4799,33 @@ export const App: React.FC = () => {
               >
                 Restaurar avisos
               </button>
-            </div>
-          </div>
-        </div>
+            </>
+          }
+        >
+          <p style={{ fontSize: 12.5, color: "var(--text-secondary)", lineHeight: 1.5 }}>
+            Isso substituirá todos os avisos manuais de <strong>{activeProject.title}</strong>{" "}
+            pelos avisos detectados automaticamente a partir das partes atuais. A voz e as opções
+            da regência serão preservadas, e você poderá desfazer com <code>Ctrl+Z</code>.
+          </p>
+        </ModalDialog>
       )}
 
       {showDeleteProjectModal && activeProject && (
-        <div className="modal-backdrop">
-          <div className="processing-card">
-            <h2 style={{ fontSize: 16, fontWeight: 700 }}>Excluir música</h2>
-            <p style={{ fontSize: 12.5, color: "var(--text-secondary)", lineHeight: 1.5 }}>
-              Tem certeza que deseja excluir <strong>{activeProject.title}</strong> da sua
-              biblioteca? Todos os arquivos e ajustes desta música serão removidos permanentemente.
-            </p>
-            {showMode.shows.some((s) =>
-              s.items.some((it) => it.type === "song" && it.project_id === activeProject.project_id)
-            ) && (
-              <p style={{ fontSize: 11.5, color: "#fbbf24", lineHeight: 1.45 }}>
-                Esta música também faz parte de um ou mais repertórios de show e ficará marcada como
-                indisponível neles.
-              </p>
-            )}
-            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+        <ModalDialog
+          title="Excluir música"
+          titleId="delete-project-modal-title"
+          closeVariant="compact"
+          closeDisabled={isDeletingProject}
+          onClose={() => setShowDeleteProjectModal(false)}
+          footer={
+            <>
               <button
                 ref={deleteCancelBtnRef}
                 type="button"
                 className="btn btn-secondary"
                 onClick={() => setShowDeleteProjectModal(false)}
                 disabled={isDeletingProject}
+                title={withShortcut("Cancelar", "escape")}
               >
                 Cancelar
               </button>
@@ -4408,58 +4838,116 @@ export const App: React.FC = () => {
               >
                 {isDeletingProject ? "Excluindo..." : "Excluir música"}
               </button>
-            </div>
-          </div>
-        </div>
+            </>
+          }
+        >
+          <p style={{ fontSize: 12.5, color: "var(--text-secondary)", lineHeight: 1.5 }}>
+            Tem certeza que deseja excluir <strong>{activeProject.title}</strong> da sua
+            biblioteca? Todos os arquivos e ajustes desta música serão removidos permanentemente.
+          </p>
+          {showMode.shows.some((s) =>
+            s.items.some((it) => it.type === "song" && it.project_id === activeProject.project_id)
+          ) && (
+            <p style={{ fontSize: 11.5, color: "#fbbf24", lineHeight: 1.45 }}>
+              Esta música também faz parte de um ou mais repertórios de show e ficará marcada como
+              indisponível neles.
+            </p>
+          )}
+        </ModalDialog>
+      )}
+
+      {showDeleteShowModal && showMode.activeShow && (
+        <ModalDialog
+          title="Excluir plano de show"
+          titleId="delete-show-modal-title"
+          closeVariant="compact"
+          closeDisabled={isDeletingShow}
+          onClose={() => setShowDeleteShowModal(false)}
+          footer={
+            <>
+              <button
+                ref={deleteShowCancelBtnRef}
+                type="button"
+                className="btn btn-secondary"
+                onClick={() => setShowDeleteShowModal(false)}
+                disabled={isDeletingShow}
+                title={withShortcut("Cancelar", "escape")}
+              >
+                Cancelar
+              </button>
+              <button
+                id="btn-confirm-delete-show"
+                type="button"
+                className="btn btn-danger"
+                onClick={() => void handleConfirmDeleteShow()}
+                disabled={isDeletingShow}
+              >
+                {isDeletingShow ? "Excluindo..." : "Excluir plano de show"}
+              </button>
+            </>
+          }
+        >
+          <p style={{ fontSize: 12.5, color: "var(--text-secondary)", lineHeight: 1.5 }}>
+            Tem certeza que deseja excluir o plano de show{" "}
+            <strong>{showMode.activeShow.name}</strong>? A ordem, os divisores e os ajustes de
+            mixagem deste show serão removidos permanentemente. Suas músicas permanecerão na
+            biblioteca.
+          </p>
+        </ModalDialog>
       )}
 
       {showShortcutsModal && (
-        <ShortcutsModal onClose={() => setShowShortcutsModal(false)} />
+        <Suspense fallback={null}>
+          <ShortcutsModal onClose={() => setShowShortcutsModal(false)} />
+        </Suspense>
       )}
 
-      <StageSettingsModal
-        open={stageSettingsOpen}
-        onClose={() => setStageSettingsOpen(false)}
-        audioSupported={Boolean(engineRef.current?.isOutputSelectionSupported())}
-        selectedOutputId={selectedOutputId}
-        outputs={audioOutputs}
-        guideVolume={guideVolume}
-        fallbackNotice={audioFallbackNotice}
-        onRefreshOutputs={() => void refreshAudioOutputs()}
-        onChangeOutputId={(id) => {
-          setAudioFallbackNotice(null);
-          void engineRef.current?.setOutputDeviceId(id).then((ok) => {
-            if (ok) setSelectedOutputId(id);
-          });
-        }}
-        onChangeGuideVolume={(v) => {
-          setGuideVolume(v);
-          engineRef.current?.setGuideVolume(v);
-        }}
-        midiSupported={Boolean(midiControllerRef.current?.isSupported())}
-        midiController={midiControllerRef.current}
-        midiMappings={midiMappings}
-        midiDevices={midiDevices}
-        learningAction={midiLearningAction}
-        onStartLearn={(act) => {
-          midiControllerRef.current?.startLearn(act);
-          setMidiLearningAction(act);
-        }}
-        onCancelLearn={() => {
-          midiControllerRef.current?.cancelLearn();
-          setMidiLearningAction(null);
-        }}
-        onClearMapping={(act) => {
-          if (midiControllerRef.current) {
-            setMidiMappings(midiControllerRef.current.clearMapping(act));
-          }
-        }}
-        onChangeTriggerMode={(act, mode) => {
-          if (midiControllerRef.current) {
-            setMidiMappings(midiControllerRef.current.updateMappingTriggerMode(act, mode));
-          }
-        }}
-      />
+      {stageSettingsOpen && (
+        <Suspense fallback={null}>
+          <StageSettingsModal
+            open={stageSettingsOpen}
+            onClose={() => setStageSettingsOpen(false)}
+            audioSupported={Boolean(engineRef.current?.isOutputSelectionSupported())}
+            selectedOutputId={selectedOutputId}
+            outputs={audioOutputs}
+            guideVolume={guideVolume}
+            fallbackNotice={audioFallbackNotice}
+            onRefreshOutputs={() => void refreshAudioOutputs()}
+            onChangeOutputId={(id) => {
+              setAudioFallbackNotice(null);
+              void engineRef.current?.setOutputDeviceId(id).then((ok) => {
+                if (ok) setSelectedOutputId(id);
+              });
+            }}
+            onChangeGuideVolume={(v) => {
+              setGuideVolume(v);
+              engineRef.current?.setGuideVolume(v);
+            }}
+            midiSupported={Boolean(midiControllerRef.current?.isSupported())}
+            midiMappings={midiMappings}
+            midiDevices={midiDevices}
+            learningAction={midiLearningAction}
+            onStartLearn={(act) => {
+              midiControllerRef.current?.startLearn(act);
+              setMidiLearningAction(act);
+            }}
+            onCancelLearn={() => {
+              midiControllerRef.current?.cancelLearn();
+              setMidiLearningAction(null);
+            }}
+            onClearMapping={(act) => {
+              if (midiControllerRef.current) {
+                setMidiMappings(midiControllerRef.current.clearMapping(act));
+              }
+            }}
+            onChangeTriggerMode={(act, mode) => {
+              if (midiControllerRef.current) {
+                setMidiMappings(midiControllerRef.current.updateMappingTriggerMode(act, mode));
+              }
+            }}
+          />
+        </Suspense>
+      )}
 
       <input
         ref={backupFileInputRef}
@@ -4474,72 +4962,82 @@ export const App: React.FC = () => {
       />
 
       {appMode === "studio" && activeProject && activeDspTrackId && (
-        <TrackTreatmentDrawer
-          trackId={activeDspTrackId}
-          trackName={activeProject.tracks.find((t) => t.id === activeDspTrackId)?.name}
-          settings={trackDspMap[activeDspTrackId]}
-          engine={engineRef.current}
-          readOnly={isActiveProjectLocked}
-          onChange={handleChangeTrackDsp}
-          onGestureStart={(tid) =>
-            studioHistoryRef.current.beginTrackDspGesture(
-              `dsp:${tid}`,
-              trackDspMapRef.current
-            )
-          }
-          onGestureEnd={(tid, label) =>
-            studioHistoryRef.current.commitTrackDspGesture(
-              `dsp:${tid}`,
-              label,
-              trackDspMapRef.current
-            )
-          }
-          onGestureCancel={(tid) => {
-            const canceled = studioHistoryRef.current.cancelGesture(`dsp:${tid}`);
-            if (canceled && canceled.domain === "track_dsp") {
-              applyRestoredStudioState(canceled, "Desfeito", "Tratamento da faixa");
+        <Suspense fallback={null}>
+          <TrackTreatmentDrawer
+            trackId={activeDspTrackId}
+            trackName={activeProject.tracks.find((t) => t.id === activeDspTrackId)?.name}
+            settings={trackDspMap[activeDspTrackId]}
+            engine={engineRef.current}
+            readOnly={isActiveProjectLocked}
+            onChange={handleChangeTrackDsp}
+            onGestureStart={(tid) =>
+              studioHistoryRef.current.beginTrackDspGesture(
+                `dsp:${tid}`,
+                trackDspMapRef.current
+              )
             }
-          }}
-          onClose={() => setActiveDspTrackId(null)}
-        />
+            onGestureEnd={(tid, label) =>
+              studioHistoryRef.current.commitTrackDspGesture(
+                `dsp:${tid}`,
+                label,
+                trackDspMapRef.current
+              )
+            }
+            onGestureCancel={(tid) => {
+              const canceled = studioHistoryRef.current.cancelGesture(`dsp:${tid}`);
+              if (canceled && canceled.domain === "track_dsp") {
+                applyRestoredStudioState(canceled, "Desfeito", "Tratamento da faixa");
+              }
+            }}
+            onClose={() => setActiveDspTrackId(null)}
+          />
+        </Suspense>
       )}
 
-      {showMasterModalOpen && showMode.activeShow && (
-        <ShowMasterModal
-          show={showMode.activeShow}
-          engine={engineRef.current}
-          locked={appMode === "show" && stageLocked}
-          studioMode={appMode === "studio"}
-          onUpdateShow={(patch, label, coalesceKey, skipHistory) =>
-            showMode.updateShowSettings(patch, label, coalesceKey, skipHistory)
-          }
-          onGestureStart={(key) => {
-            showGestureActiveRef.current = true;
-            showModeRef.current.beginShowGesture(
-              key,
-              extractSoloMap(mixStatesRef.current),
-              masterVolumeRef.current
-            );
-          }}
-          onGestureEnd={(key, label) => {
-            showGestureActiveRef.current = false;
-            showModeRef.current.commitShowGesture(
-              key,
-              label,
-              extractSoloMap(mixStatesRef.current),
-              masterVolumeRef.current
-            );
-          }}
-          onGestureCancel={(key) => {
-            showGestureActiveRef.current = false;
-            const canceled = showModeRef.current.cancelShowGesture(key);
-            if (canceled) {
-              showModeRef.current.restoreShowSnapshot(canceled);
-            }
-          }}
-          onClose={() => setShowMasterModalOpen(false)}
-        />
-      )}
+      {showMasterModalOpen && showMode.activeShow && (() => {
+        const activeEffLoudness = resolveProjectEffectiveLoudness(activeProject);
+        return (
+          <Suspense fallback={null}>
+            <ShowMasterModal
+              show={showMode.activeShow}
+              engine={engineRef.current}
+              locked={appMode === "show" && stageLocked}
+              studioMode={appMode === "studio"}
+              activeLoudnessLufs={activeEffLoudness.loudnessLufs}
+              activeTruePeakDb={activeEffLoudness.truePeakDb}
+              activeManualTrimDb={appMode === "show" ? (showMode.activeItem?.manual_trim_db ?? 0) : 0}
+              onUpdateShow={(patch, label, coalesceKey, skipHistory) =>
+                showMode.updateShowSettings(patch, label, coalesceKey, skipHistory)
+              }
+              onGestureStart={(key) => {
+                showGestureActiveRef.current = true;
+                showModeRef.current.beginShowGesture(
+                  key,
+                  extractSoloMap(mixStatesRef.current),
+                  masterVolumeRef.current
+                );
+              }}
+              onGestureEnd={(key, label) => {
+                showGestureActiveRef.current = false;
+                showModeRef.current.commitShowGesture(
+                  key,
+                  label,
+                  extractSoloMap(mixStatesRef.current),
+                  masterVolumeRef.current
+                );
+              }}
+              onGestureCancel={(key) => {
+                showGestureActiveRef.current = false;
+                const canceled = showModeRef.current.cancelShowGesture(key);
+                if (canceled) {
+                  applyRestoredShowSnapshot(canceled, "Desfeito", "Master do Show");
+                }
+              }}
+              onClose={() => setShowMasterModalOpen(false)}
+            />
+          </Suspense>
+        );
+      })()}
 
       {toast && (
         <div className={`toast-banner ${toast.error ? "error" : ""}`} role="status" aria-live="polite">

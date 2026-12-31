@@ -34,9 +34,11 @@ export function formatNumericDisplay(
   if (opts?.decimals !== undefined) {
     const factor = 10 ** opts.decimals;
     const rounded = Math.round(value * factor) / factor;
-    return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(opts.decimals).replace(/\.?0+$/, "");
+    return Number.isInteger(rounded)
+      ? String(rounded)
+      : rounded.toFixed(opts.decimals).replace(/\.?0+$/, "").replace(".", ",");
   }
-  return String(value);
+  return String(value).replace(".", ",");
 }
 
 interface NumericInputProps {
@@ -109,6 +111,16 @@ export const NumericInput: React.FC<NumericInputProps> = ({
     onCommit?.(next);
   };
 
+  const rangeHint =
+    min !== undefined && max !== undefined
+      ? `Intervalo: ${formatNumericDisplay(min, { integer, decimals })} a ${formatNumericDisplay(max, { integer, decimals })}`
+      : min !== undefined
+        ? `Mínimo: ${formatNumericDisplay(min, { integer, decimals })}`
+        : max !== undefined
+          ? `Máximo: ${formatNumericDisplay(max, { integer, decimals })}`
+          : undefined;
+  const resolvedTitle = title ? title : rangeHint;
+
   return (
     <input
       id={id}
@@ -116,7 +128,7 @@ export const NumericInput: React.FC<NumericInputProps> = ({
       inputMode={integer ? "numeric" : "decimal"}
       className={className}
       placeholder={placeholder}
-      title={title}
+      title={resolvedTitle}
       aria-label={ariaLabel}
       disabled={disabled}
       value={text}
@@ -189,6 +201,7 @@ export const NumericInput: React.FC<NumericInputProps> = ({
           });
           setText(formatNumericDisplay(next, { integer, decimals }));
           onChange(next);
+          onCommit?.(next);
         }
       }}
     />

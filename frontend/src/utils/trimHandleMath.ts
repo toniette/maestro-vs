@@ -235,7 +235,12 @@ export function resolveStartDragUpdate(
   }
 
   // Zone 2: Recovering previously trimmed intro [negRunwayPx .. leftRunwayPx]
-  if (input.trimmedLeadingBars > 0 && geom.headOverhangPx > 0 && x < geom.leftRunwayPx - 2) {
+  if (
+    input.committedExtraBeats === 0 &&
+    input.trimmedLeadingBars > 0 &&
+    geom.headOverhangPx > 0 &&
+    x < geom.leftRunwayPx - 2
+  ) {
     const frac = Math.max(0, Math.min(1, (x - geom.negRunwayPx) / geom.headOverhangPx));
     const minQuantSec = Math.min(0, origSampleToQuantSec(0, input.anchors));
     const targetQuantSec = minQuantSec + frac * (Math.max(0, geom.committedStartQuantSec) - minQuantSec);

@@ -1,11 +1,11 @@
-use std::f64::consts::{FRAC_PI_2, PI};
+use std::f64::consts::PI;
 
 use crate::contract::{
     strip_idx, STEM_POLISH_CURVES, STEM_TYPE_COUNT, STRIP_PARAM_COUNT, STRIP_PARAM_DEFAULTS,
     STRIP_PARAM_MAXS, STRIP_PARAM_MINS,
 };
 use crate::filters::{
-    configure_eq_band, configure_hpf_pair, configure_lpf_pair, db_to_lin, eq_sat_sample_2x,
+    configure_eq_band, configure_hpf_bank, configure_lpf_bank, db_to_lin, eq_sat_sample_2x,
     fast_tanh, ftz, ftz_f32, lin_to_db, AutoMakeupCoeffs, AutoMakeupStage, Biquad64,
     EqSatBlockCtx, LinearRamp, SQRT_2_INV,
 };
@@ -52,6 +52,7 @@ fn compute_comp_gain_db(level_db: f64, thresh_db: f64, ratio: f64, knee_db: f64)
     }
 }
 
+#[derive(Copy, Clone)]
 struct StripFrameCtx {
     curve_exc_drive: f64,
     curve_exc_bias: f64,
@@ -74,6 +75,7 @@ struct StripFrameCtx {
     pol_dh_rel: f64,
     pol_dh_ref_att: f64,
     pol_dh_ref_rel: f64,
+    pol_dh_duck_smooth: f64,
     pol_auto_makeup: bool,
     eq_auto_makeup: bool,
     comp_auto_makeup: bool,
@@ -97,6 +99,77 @@ struct StripFrameCtx {
     eq_sat: EqSatBlockCtx,
 }
 
+impl StripFrameCtx {
+    fn from_params(sr: f64, params: &[f64; STRIP_PARAM_COUNT], stem_index: usize) -> Self {
+        let curve = STEM_POLISH_CURVES[stem_index];
+        let pol_amt = params[strip_idx::POLISH_AMOUNT].clamp(0.0, 1.0);
+        let pol_body = params[strip_idx::POLISH_BODY].clamp(0.0, 1.0);
+        let pol_punch = params[strip_idx::POLISH_PUNCH].clamp(-1.0, 1.0);
+        let pol_deharsh = params[strip_idx::POLISH_DEHARSH].clamp(0.0, 1.0);
+        let pol_body_drive = 1.0 + 2.5 * pol_body;
+        let pol_body_inv_norm = 1.0 / fast_tanh(pol_body_drive).max(1e-6);
+        let exc_drive = 1.0 + (curve.exciter_drive_max.clamp(1.0, 6.0) - 1.0) * pol_amt;
+        let exc_bias = 0.16 * pol_amt;
+        let exc_tanh_bias = fast_tanh(exc_bias);
+        let exc_inv_norm = 1.0 / (fast_tanh(exc_drive + exc_bias) - exc_tanh_bias).max(1e-6);
+        let pol_dc_r = (1.0 - (2.0 * PI * 10.0 / sr)).clamp(0.95, 0.9999);
+        let gate_open_th = params[strip_idx::GATE_THRESHOLD_DB];
+        let comp_th = params[strip_idx::COMP_THRESHOLD_DB];
+        let comp_knee = params[strip_idx::COMP_KNEE_DB];
+        let pol_dh_att = (-1.0 / (sr * 0.005).max(1.0)).exp();
+
+        Self {
+            curve_exc_drive: exc_drive,
+            curve_exc_bias: exc_bias,
+            curve_exc_tanh_bias: exc_tanh_bias,
+            curve_exc_inv_norm: exc_inv_norm,
+            curve_exc_wet: curve.exciter_wet_max * pol_amt,
+            pol_dc_r,
+            pol_amt,
+            pol_body,
+            pol_body_drive,
+            pol_body_inv_norm,
+            pol_punch,
+            pol_deharsh,
+            pol_tr_fast_att: (-1.0 / (sr * 0.0015).max(1.0)).exp(),
+            pol_tr_fast_rel: (-1.0 / (sr * 0.035).max(1.0)).exp(),
+            pol_tr_slow_att: (-1.0 / (sr * 0.025).max(1.0)).exp(),
+            pol_tr_slow_rel: (-1.0 / (sr * 0.120).max(1.0)).exp(),
+            pol_tr_smooth: (-1.0 / (sr * 0.002).max(1.0)).exp(),
+            pol_dh_att,
+            pol_dh_rel: (-1.0 / (sr * 0.055).max(1.0)).exp(),
+            pol_dh_ref_att: pol_dh_att,
+            pol_dh_ref_rel: (-1.0 / (sr * 0.080).max(1.0)).exp(),
+            pol_dh_duck_smooth: (-1.0 / (sr * 0.004).max(1.0)).exp(),
+            pol_auto_makeup: params[strip_idx::POLISH_AUTO_MAKEUP] > 0.5,
+            eq_auto_makeup: params[strip_idx::EQ_AUTO_MAKEUP] > 0.5,
+            comp_auto_makeup: params[strip_idx::COMP_AUTO_MAKEUP] > 0.5,
+            am_coeffs: AutoMakeupCoeffs::new(sr),
+            gate_open_sq: db_to_lin(gate_open_th).powi(2),
+            gate_close_sq: db_to_lin(gate_open_th - 2.0).powi(2),
+            gate_floor_lin: db_to_lin(params[strip_idx::GATE_RANGE_DB].min(0.0)),
+            gate_att_coeff: (-1.0 / (sr * params[strip_idx::GATE_ATTACK_MS] * 0.001).max(1.0)).exp(),
+            gate_rel_coeff: (-1.0 / (sr * params[strip_idx::GATE_RELEASE_MS] * 0.001).max(1.0)).exp(),
+            gate_hold_samples: (sr * params[strip_idx::GATE_HOLD_MS] * 0.001).round() as usize,
+            gate_rms_coeff: (-1.0 / (sr * 0.005)).exp(),
+            comp_th,
+            comp_ratio: params[strip_idx::COMP_RATIO],
+            comp_knee,
+            comp_knee_lo_db: comp_th - comp_knee.max(0.0) * 0.5,
+            comp_att_coeff: (-1.0 / (sr * params[strip_idx::COMP_ATTACK_MS] * 0.001).max(1.0)).exp(),
+            comp_rel_coeff: (-1.0 / (sr * params[strip_idx::COMP_RELEASE_MS] * 0.001).max(1.0)).exp(),
+            comp_makeup_lin: db_to_lin(params[strip_idx::COMP_MAKEUP_DB]),
+            comp_clamp: params[strip_idx::COMP_PEAK_CLAMP] > 0.5,
+            clamp_lin: db_to_lin(-0.3),
+            eq_sat: EqSatBlockCtx::new(
+                sr,
+                params[strip_idx::EQ_SAT_DRIVE],
+                params[strip_idx::EQ_SAT_MODE] > 0.5,
+            ),
+        }
+    }
+}
+
 #[derive(Clone)]
 struct StripChainState {
     order: [u8; 4],
@@ -114,6 +187,8 @@ struct StripChainState {
     pol_exc_hpf_r: Biquad64,
     pol_dh_bpf_l: Biquad64,
     pol_dh_bpf_r: Biquad64,
+    pol_punch_sc_hpf_l: Biquad64,
+    pol_punch_sc_hpf_r: Biquad64,
     pol_exc_prev_l: f64,
     pol_exc_prev_r: f64,
     pol_dc_x_l: f64,
@@ -125,6 +200,7 @@ struct StripChainState {
     pol_tr_gain: f64,
     pol_dh_env: f64,
     pol_dh_ref: f64,
+    pol_dh_duck: f64,
     pol_auto_makeup: AutoMakeupStage,
 
     // Pre-EQ Tube/Transistor saturation state
@@ -135,11 +211,11 @@ struct StripChainState {
     eq_dc_y_l: f64,
     eq_dc_y_r: f64,
 
-    // EQ filters: 2-stage HPF + 2-stage LPF + 4 parametric bands
-    eq_hpf_l: [Biquad64; 2],
-    eq_hpf_r: [Biquad64; 2],
-    eq_lpf_l: [Biquad64; 2],
-    eq_lpf_r: [Biquad64; 2],
+    // EQ filters: 4-stage HPF + 4-stage LPF + 4 parametric bands
+    eq_hpf_l: [Biquad64; 4],
+    eq_hpf_r: [Biquad64; 4],
+    eq_lpf_l: [Biquad64; 4],
+    eq_lpf_r: [Biquad64; 4],
     eq_b_l: [Biquad64; 4],
     eq_b_r: [Biquad64; 4],
     eq_auto_makeup: AutoMakeupStage,
@@ -174,6 +250,8 @@ impl StripChainState {
             pol_exc_hpf_r: Biquad64::identity(),
             pol_dh_bpf_l: Biquad64::identity(),
             pol_dh_bpf_r: Biquad64::identity(),
+            pol_punch_sc_hpf_l: Biquad64::identity(),
+            pol_punch_sc_hpf_r: Biquad64::identity(),
             pol_exc_prev_l: 0.0,
             pol_exc_prev_r: 0.0,
             pol_dc_x_l: 0.0,
@@ -185,6 +263,7 @@ impl StripChainState {
             pol_tr_gain: 1.0,
             pol_dh_env: 0.0,
             pol_dh_ref: 0.0,
+            pol_dh_duck: 0.0,
             pol_auto_makeup: AutoMakeupStage::new(),
             eq_sat_prev_l: 0.0,
             eq_sat_prev_r: 0.0,
@@ -192,10 +271,10 @@ impl StripChainState {
             eq_dc_x_r: 0.0,
             eq_dc_y_l: 0.0,
             eq_dc_y_r: 0.0,
-            eq_hpf_l: [Biquad64::identity(); 2],
-            eq_hpf_r: [Biquad64::identity(); 2],
-            eq_lpf_l: [Biquad64::identity(); 2],
-            eq_lpf_r: [Biquad64::identity(); 2],
+            eq_hpf_l: [Biquad64::identity(); 4],
+            eq_hpf_r: [Biquad64::identity(); 4],
+            eq_lpf_l: [Biquad64::identity(); 4],
+            eq_lpf_r: [Biquad64::identity(); 4],
             eq_b_l: [Biquad64::identity(); 4],
             eq_b_r: [Biquad64::identity(); 4],
             eq_auto_makeup: AutoMakeupStage::new(),
@@ -224,6 +303,8 @@ impl StripChainState {
         self.pol_exc_hpf_r.reset();
         self.pol_dh_bpf_l.reset();
         self.pol_dh_bpf_r.reset();
+        self.pol_punch_sc_hpf_l.reset();
+        self.pol_punch_sc_hpf_r.reset();
         self.pol_exc_prev_l = 0.0;
         self.pol_exc_prev_r = 0.0;
         self.pol_dc_x_l = 0.0;
@@ -235,6 +316,7 @@ impl StripChainState {
         self.pol_tr_gain = 1.0;
         self.pol_dh_env = 0.0;
         self.pol_dh_ref = 0.0;
+        self.pol_dh_duck = 0.0;
         self.pol_auto_makeup.reset();
         self.eq_sat_prev_l = 0.0;
         self.eq_sat_prev_r = 0.0;
@@ -242,7 +324,7 @@ impl StripChainState {
         self.eq_dc_x_r = 0.0;
         self.eq_dc_y_l = 0.0;
         self.eq_dc_y_r = 0.0;
-        for s in 0..2 {
+        for s in 0..4 {
             self.eq_hpf_l[s].reset();
             self.eq_hpf_r[s].reset();
             self.eq_lpf_l[s].reset();
@@ -264,10 +346,37 @@ impl StripChainState {
         self.comp_auto_makeup.reset();
     }
 
+    fn reset_auto_makeups(&mut self) {
+        self.pol_auto_makeup.reset();
+        self.eq_auto_makeup.reset();
+        self.comp_auto_makeup.reset();
+    }
+
+    fn warm_copy_dynamics_from(&mut self, src: &StripChainState) {
+        self.pol_auto_makeup = src.pol_auto_makeup;
+        self.eq_auto_makeup = src.eq_auto_makeup;
+        self.comp_auto_makeup = src.comp_auto_makeup;
+        self.gate_rms_sq = src.gate_rms_sq;
+        self.gate_open_state = src.gate_open_state;
+        self.gate_hold_counter = src.gate_hold_counter;
+        self.gate_gain = src.gate_gain;
+        self.comp_env_db = src.comp_env_db;
+        self.comp_gr_db = src.comp_gr_db;
+        self.cached_comp_gr_db = src.cached_comp_gr_db;
+        self.cached_comp_gain_lin = src.cached_comp_gain_lin;
+        self.pol_tr_fast = src.pol_tr_fast;
+        self.pol_tr_slow = src.pol_tr_slow;
+        self.pol_tr_gain = src.pol_tr_gain;
+        self.pol_dh_env = src.pol_dh_env;
+        self.pol_dh_ref = src.pol_dh_ref;
+        self.pol_dh_duck = src.pol_dh_duck;
+    }
+
     fn sync_coeffs(&mut self, sr: f64, params: &[f64; STRIP_PARAM_COUNT], stem_index: usize) {
         let curve = STEM_POLISH_CURVES[stem_index];
         let amount = params[strip_idx::POLISH_AMOUNT].clamp(0.0, 1.0);
         let body = params[strip_idx::POLISH_BODY].clamp(0.0, 1.0);
+        let punch = params[strip_idx::POLISH_PUNCH].clamp(-1.0, 1.0);
         let deharsh = params[strip_idx::POLISH_DEHARSH].clamp(0.0, 1.0);
         let raw_tune = params[strip_idx::POLISH_TUNE_HZ];
 
@@ -300,22 +409,19 @@ impl StripChainState {
         }
 
         if amount > 1e-4 {
-            let tune_hz = if raw_tune >= 800.0 {
-                raw_tune.clamp(1000.0, 8000.0)
+            let max_tune = (sr * 0.45).min(8000.0).max(1000.0);
+            let tune_hz = if raw_tune <= 1.0 {
+                curve.presence_hz.clamp(1000.0, max_tune)
             } else {
-                curve.presence_hz
+                raw_tune.clamp(1000.0, max_tune)
             };
             let pres_db = curve.presence_db_max * amount;
             self.pol_shelf_l.set_high_shelf(sr, tune_hz, pres_db);
             self.pol_shelf_r.set_high_shelf(sr, tune_hz, pres_db);
-            let use_custom_tune = raw_tune >= 800.0 && (raw_tune - curve.presence_hz).abs() > 1.0;
-            let exc_hpf_hz = if use_custom_tune {
-                (tune_hz * 0.42).clamp(450.0, 4200.0)
-            } else if stem_index == 1 {
-                800.0
-            } else {
-                1200.0
-            };
+            // Continuous exc_hpf_hz matching Auto cleanly at curve.presence_hz with zero discontinuity
+            let auto_exc_hpf = if stem_index == 1 { 800.0 } else { 1200.0 };
+            let exc_ratio = auto_exc_hpf / curve.presence_hz.max(1.0);
+            let exc_hpf_hz = (tune_hz * exc_ratio).clamp(450.0, (sr * 0.45).min(3600.0));
             self.pol_exc_hpf_l.set_hpf(sr, exc_hpf_hz, SQRT_2_INV);
             self.pol_exc_hpf_r.set_hpf(sr, exc_hpf_hz, SQRT_2_INV);
         } else {
@@ -323,6 +429,12 @@ impl StripChainState {
             self.pol_shelf_r.set_identity();
             self.pol_exc_hpf_l.set_identity();
             self.pol_exc_hpf_r.set_identity();
+            self.pol_exc_prev_l = 0.0;
+            self.pol_exc_prev_r = 0.0;
+            self.pol_dc_x_l = 0.0;
+            self.pol_dc_x_r = 0.0;
+            self.pol_dc_y_l = 0.0;
+            self.pol_dc_y_r = 0.0;
         }
 
         // De-Harsh (constant 0 dB-peak BPF centered on harshness band per stem)
@@ -337,21 +449,41 @@ impl StripChainState {
         } else {
             self.pol_dh_bpf_l.set_identity();
             self.pol_dh_bpf_r.set_identity();
+            self.pol_dh_env = 0.0;
+            self.pol_dh_ref = 0.0;
+            self.pol_dh_duck = 0.0;
+        }
+
+        // Punch sidechain HPF (~100 Hz) to reject bass half-cycle ripple/DC
+        if punch.abs() > 1e-4 {
+            self.pol_punch_sc_hpf_l.set_hpf(sr, 100.0, SQRT_2_INV);
+            self.pol_punch_sc_hpf_r.set_hpf(sr, 100.0, SQRT_2_INV);
+        } else {
+            self.pol_punch_sc_hpf_l.set_identity();
+            self.pol_punch_sc_hpf_r.set_identity();
+            self.pol_tr_fast = 0.0;
+            self.pol_tr_slow = 0.0;
+            self.pol_tr_gain = 1.0;
+        }
+
+        if params[strip_idx::EQ_SAT_DRIVE].clamp(0.0, 1.0) <= 1e-4 {
+            self.eq_sat_prev_l = 0.0;
+            self.eq_sat_prev_r = 0.0;
+            self.eq_dc_x_l = 0.0;
+            self.eq_dc_x_r = 0.0;
+            self.eq_dc_y_l = 0.0;
+            self.eq_dc_y_r = 0.0;
         }
 
         let eq_hpf = params[strip_idx::EQ_HPF_HZ];
-        let hpf_slope = params[strip_idx::EQ_HPF_SLOPE].round().clamp(0.0, 5.0) as u8;
-        let (h0, h1) = self.eq_hpf_l.split_at_mut(1);
-        configure_hpf_pair(&mut h0[0], &mut h1[0], sr, eq_hpf, hpf_slope);
-        let (hr0, hr1) = self.eq_hpf_r.split_at_mut(1);
-        configure_hpf_pair(&mut hr0[0], &mut hr1[0], sr, eq_hpf, hpf_slope);
+        let hpf_slope = params[strip_idx::EQ_HPF_SLOPE].round().clamp(0.0, 7.0) as u8;
+        configure_hpf_bank(&mut self.eq_hpf_l, sr, eq_hpf, hpf_slope);
+        configure_hpf_bank(&mut self.eq_hpf_r, sr, eq_hpf, hpf_slope);
 
         let eq_lpf = params[strip_idx::EQ_LPF_HZ];
-        let lpf_slope = params[strip_idx::EQ_LPF_SLOPE].round().clamp(0.0, 5.0) as u8;
-        let (l0, l1) = self.eq_lpf_l.split_at_mut(1);
-        configure_lpf_pair(&mut l0[0], &mut l1[0], sr, eq_lpf, lpf_slope);
-        let (lr0, lr1) = self.eq_lpf_r.split_at_mut(1);
-        configure_lpf_pair(&mut lr0[0], &mut lr1[0], sr, eq_lpf, lpf_slope);
+        let lpf_slope = params[strip_idx::EQ_LPF_SLOPE].round().clamp(0.0, 7.0) as u8;
+        configure_lpf_bank(&mut self.eq_lpf_l, sr, eq_lpf, lpf_slope);
+        configure_lpf_bank(&mut self.eq_lpf_r, sr, eq_lpf, lpf_slope);
 
         let band_bases = [
             (strip_idx::EQ_B1_HZ, strip_idx::EQ_B1_TYPE),
@@ -382,19 +514,28 @@ impl StripChainState {
         self.pol_exc_hpf_r.flush_denormals();
         self.pol_dh_bpf_l.flush_denormals();
         self.pol_dh_bpf_r.flush_denormals();
+        self.pol_punch_sc_hpf_l.flush_denormals();
+        self.pol_punch_sc_hpf_r.flush_denormals();
+        self.pol_exc_prev_l = ftz(self.pol_exc_prev_l);
+        self.pol_exc_prev_r = ftz(self.pol_exc_prev_r);
         self.pol_tr_fast = ftz(self.pol_tr_fast);
         self.pol_tr_slow = ftz(self.pol_tr_slow);
+        self.pol_tr_gain = if self.pol_tr_gain.is_finite() { self.pol_tr_gain } else { 1.0 };
         self.pol_dh_env = ftz(self.pol_dh_env);
         self.pol_dh_ref = ftz(self.pol_dh_ref);
+        self.pol_dh_duck = ftz(self.pol_dh_duck);
         self.pol_dc_x_l = ftz(self.pol_dc_x_l);
         self.pol_dc_x_r = ftz(self.pol_dc_x_r);
         self.pol_dc_y_l = ftz(self.pol_dc_y_l);
         self.pol_dc_y_r = ftz(self.pol_dc_y_r);
+        self.pol_auto_makeup.flush_denormals();
+        self.eq_sat_prev_l = ftz(self.eq_sat_prev_l);
+        self.eq_sat_prev_r = ftz(self.eq_sat_prev_r);
         self.eq_dc_x_l = ftz(self.eq_dc_x_l);
         self.eq_dc_x_r = ftz(self.eq_dc_x_r);
         self.eq_dc_y_l = ftz(self.eq_dc_y_l);
         self.eq_dc_y_r = ftz(self.eq_dc_y_r);
-        for s in 0..2 {
+        for s in 0..4 {
             self.eq_hpf_l[s].flush_denormals();
             self.eq_hpf_r[s].flush_denormals();
             self.eq_lpf_l[s].flush_denormals();
@@ -404,6 +545,10 @@ impl StripChainState {
             self.eq_b_l[b].flush_denormals();
             self.eq_b_r[b].flush_denormals();
         }
+        self.eq_auto_makeup.flush_denormals();
+        self.gate_rms_sq = ftz(self.gate_rms_sq);
+        self.gate_gain = ftz(self.gate_gain);
+        self.comp_auto_makeup.flush_denormals();
     }
 
     #[inline(always)]
@@ -413,6 +558,7 @@ impl StripChainState {
             || ctx.pol_punch.abs() > 1e-4
             || ctx.pol_deharsh > 1e-4;
         if pol_mix <= 1e-6 || !active {
+            self.pol_auto_makeup.reset();
             return (l, r);
         }
         // 1) Rumble HPF cleanup
@@ -476,15 +622,19 @@ impl StripChainState {
             self.pol_dh_ref = rf_c * self.pol_dh_ref + (1.0 - rf_c) * f_pk;
             let ratio = self.pol_dh_env / (self.pol_dh_ref + 0.008);
             let thresh = 0.35 - 0.25 * ctx.pol_deharsh;
-            let duck = ((ratio - thresh).max(0.0) * ctx.pol_deharsh * 2.2)
+            let raw_duck = ((ratio - thresh).max(0.0) * ctx.pol_deharsh * 2.2)
                 .clamp(0.0, 0.85 * ctx.pol_deharsh);
-            pl -= h_l * duck;
-            pr -= h_r * duck;
+            self.pol_dh_duck = ctx.pol_dh_duck_smooth * self.pol_dh_duck
+                + (1.0 - ctx.pol_dh_duck_smooth) * raw_duck;
+            pl -= h_l * self.pol_dh_duck;
+            pr -= h_r * self.pol_dh_duck;
         }
 
-        // 5) Punch (stereo-linked bipolar attack transient shaper)
+        // 5) Punch (stereo-linked bipolar attack transient shaper with 100 Hz SC HPF & soft clip)
         if ctx.pol_punch.abs() > 1e-4 {
-            let peak = pl.abs().max(pr.abs());
+            let sc_l = self.pol_punch_sc_hpf_l.process(pl);
+            let sc_r = self.pol_punch_sc_hpf_r.process(pr);
+            let peak = sc_l.abs().max(sc_r.abs());
             let fc = if peak > self.pol_tr_fast { ctx.pol_tr_fast_att } else { ctx.pol_tr_fast_rel };
             let sc = if peak > self.pol_tr_slow { ctx.pol_tr_slow_att } else { ctx.pol_tr_slow_rel };
             self.pol_tr_fast = fc * self.pol_tr_fast + (1.0 - fc) * peak;
@@ -499,6 +649,13 @@ impl StripChainState {
             self.pol_tr_gain = ctx.pol_tr_smooth * self.pol_tr_gain + (1.0 - ctx.pol_tr_smooth) * target;
             pl *= self.pol_tr_gain;
             pr *= self.pol_tr_gain;
+            let punch_pk = pl.abs().max(pr.abs());
+            if punch_pk > 0.95 {
+                let clipped_pk = 0.95 + 0.05 * fast_tanh((punch_pk - 0.95) * 20.0);
+                let s = clipped_pk / punch_pk;
+                pl *= s;
+                pr *= s;
+            }
         }
 
         let (al, ar) = self.pol_auto_makeup.process(
@@ -513,6 +670,7 @@ impl StripChainState {
     #[inline(always)]
     fn stage_eq(&mut self, l: f64, r: f64, eq_mix: f64, ctx: &StripFrameCtx) -> (f64, f64) {
         if eq_mix <= 1e-6 {
+            self.eq_auto_makeup.reset();
             return (l, r);
         }
         let (sat_l, sat_r) = if ctx.eq_sat.active {
@@ -529,14 +687,16 @@ impl StripChainState {
         } else {
             (l, r)
         };
-        let mut el = self.eq_hpf_l[0].process(sat_l);
-        el = self.eq_hpf_l[1].process(el);
-        let mut er = self.eq_hpf_r[0].process(sat_r);
-        er = self.eq_hpf_r[1].process(er);
-        el = self.eq_lpf_l[0].process(el);
-        el = self.eq_lpf_l[1].process(el);
-        er = self.eq_lpf_r[0].process(er);
-        er = self.eq_lpf_r[1].process(er);
+        let mut el = sat_l;
+        let mut er = sat_r;
+        for s in 0..4 {
+            el = self.eq_hpf_l[s].process(el);
+            er = self.eq_hpf_r[s].process(er);
+        }
+        for s in 0..4 {
+            el = self.eq_lpf_l[s].process(el);
+            er = self.eq_lpf_r[s].process(er);
+        }
         for b in 0..4 {
             el = self.eq_b_l[b].process(el);
             er = self.eq_b_r[b].process(er);
@@ -614,6 +774,7 @@ impl StripChainState {
     ) -> (f64, f64) {
         if comp_mix <= 1e-6 {
             self.comp_gr_db = 0.0;
+            self.comp_auto_makeup.reset();
             return (l, r);
         }
         let peak = l.abs().max(r.abs());
@@ -668,7 +829,7 @@ impl StripChainState {
         )
     }
 
-    #[inline(always)]
+    #[inline]
     fn process_sample(
         &mut self,
         dry_l: f64,
@@ -724,7 +885,7 @@ pub struct ChannelStripCore {
     eq_ramp: LinearRamp,
     gate_ramp: LinearRamp,
     comp_ramp: LinearRamp,
-    gate_rms_coeff: f64,
+    frame_ctx: StripFrameCtx,
 
     active_chain: Box<StripChainState>,
     shadow_chain: Box<StripChainState>,
@@ -745,6 +906,9 @@ impl ChannelStripCore {
     pub fn new(sample_rate: u32) -> Self {
         let sr = (sample_rate.max(8000)) as f64;
         let xfade_len = (sr * 0.012).round().max(16.0) as usize;
+        let default_stem = (STRIP_PARAM_DEFAULTS[strip_idx::STEM_TYPE].round() as isize)
+            .clamp(0, (STEM_TYPE_COUNT - 1) as isize) as usize;
+        let frame_ctx = StripFrameCtx::from_params(sr, &STRIP_PARAM_DEFAULTS, default_stem);
         let mut s = Self {
             sr,
             params: STRIP_PARAM_DEFAULTS,
@@ -753,7 +917,7 @@ impl ChannelStripCore {
             eq_ramp: LinearRamp::new(0.0),
             gate_ramp: LinearRamp::new(0.0),
             comp_ramp: LinearRamp::new(0.0),
-            gate_rms_coeff: (-1.0 / (sr * 0.005)).exp(),
+            frame_ctx,
             active_chain: Box::new(StripChainState::new(DEFAULT_ORDER)),
             shadow_chain: Box::new(StripChainState::new(DEFAULT_ORDER)),
             has_processed: false,
@@ -793,6 +957,7 @@ impl ChannelStripCore {
         if self.xfading {
             self.shadow_chain.sync_coeffs(self.sr, &self.params, idx);
         }
+        self.frame_ctx = StripFrameCtx::from_params(self.sr, &self.params, idx);
 
         let amount = self.params[strip_idx::POLISH_AMOUNT].clamp(0.0, 1.0);
         let body = self.params[strip_idx::POLISH_BODY].clamp(0.0, 1.0);
@@ -849,6 +1014,7 @@ impl ChannelStripCore {
     fn start_shadow_xfade(&mut self, target_order: [u8; 4]) {
         let idx = self.stem_index();
         self.shadow_chain.reset_signal_state();
+        self.shadow_chain.warm_copy_dynamics_from(&self.active_chain);
         self.shadow_chain.order = target_order;
         self.shadow_chain.sync_coeffs(self.sr, &self.params, idx);
         self.xfade_pos = 0;
@@ -915,6 +1081,7 @@ impl ChannelStripCore {
         self.has_processed = true;
 
         if self.enabled_ramp.is_settled_at(0.0) && !self.xfading {
+            self.active_chain.reset_auto_makeups();
             for i in 0..frames {
                 out_l[i] = ftz_f32(in_l[i]);
                 out_r[i] = ftz_f32(in_r[i]);
@@ -925,119 +1092,96 @@ impl ChannelStripCore {
             return;
         }
 
-        let curve = STEM_POLISH_CURVES[self.stem_index()];
-        let pol_amt = self.params[strip_idx::POLISH_AMOUNT].clamp(0.0, 1.0);
-        let pol_body = self.params[strip_idx::POLISH_BODY].clamp(0.0, 1.0);
-        let pol_punch = self.params[strip_idx::POLISH_PUNCH].clamp(-1.0, 1.0);
-        let pol_deharsh = self.params[strip_idx::POLISH_DEHARSH].clamp(0.0, 1.0);
-        let pol_body_drive = 1.0 + 2.5 * pol_body;
-        let pol_body_inv_norm = 1.0 / fast_tanh(pol_body_drive).max(1e-6);
-        let exc_drive = 1.0 + (curve.exciter_drive_max.clamp(1.0, 6.0) - 1.0) * pol_amt;
-        let exc_bias = 0.16 * pol_amt;
-        let exc_tanh_bias = fast_tanh(exc_bias);
-        let exc_inv_norm = 1.0 / (fast_tanh(exc_drive + exc_bias) - exc_tanh_bias).max(1e-6);
-        let pol_dc_r = (1.0 - (2.0 * PI * 10.0 / self.sr)).clamp(0.95, 0.9999);
-        let gate_open_th = self.params[strip_idx::GATE_THRESHOLD_DB];
-        let comp_th = self.params[strip_idx::COMP_THRESHOLD_DB];
-        let comp_knee = self.params[strip_idx::COMP_KNEE_DB];
-
-        let ctx = StripFrameCtx {
-            curve_exc_drive: exc_drive,
-            curve_exc_bias: exc_bias,
-            curve_exc_tanh_bias: exc_tanh_bias,
-            curve_exc_inv_norm: exc_inv_norm,
-            curve_exc_wet: curve.exciter_wet_max * pol_amt,
-            pol_dc_r,
-            pol_amt,
-            pol_body,
-            pol_body_drive,
-            pol_body_inv_norm,
-            pol_punch,
-            pol_deharsh,
-            pol_tr_fast_att: (-1.0 / (self.sr * 0.0015).max(1.0)).exp(),
-            pol_tr_fast_rel: (-1.0 / (self.sr * 0.035).max(1.0)).exp(),
-            pol_tr_slow_att: (-1.0 / (self.sr * 0.025).max(1.0)).exp(),
-            pol_tr_slow_rel: (-1.0 / (self.sr * 0.120).max(1.0)).exp(),
-            pol_tr_smooth: (-1.0 / (self.sr * 0.002).max(1.0)).exp(),
-            pol_dh_att: (-1.0 / (self.sr * 0.002).max(1.0)).exp(),
-            pol_dh_rel: (-1.0 / (self.sr * 0.055).max(1.0)).exp(),
-            pol_dh_ref_att: (-1.0 / (self.sr * 0.008).max(1.0)).exp(),
-            pol_dh_ref_rel: (-1.0 / (self.sr * 0.080).max(1.0)).exp(),
-            pol_auto_makeup: self.params[strip_idx::POLISH_AUTO_MAKEUP] > 0.5,
-            eq_auto_makeup: self.params[strip_idx::EQ_AUTO_MAKEUP] > 0.5,
-            comp_auto_makeup: self.params[strip_idx::COMP_AUTO_MAKEUP] > 0.5,
-            am_coeffs: AutoMakeupCoeffs::new(self.sr),
-            gate_open_sq: db_to_lin(gate_open_th).powi(2),
-            gate_close_sq: db_to_lin(gate_open_th - 2.0).powi(2),
-            gate_floor_lin: db_to_lin(self.params[strip_idx::GATE_RANGE_DB].min(0.0)),
-            gate_att_coeff: (-1.0 / (self.sr * self.params[strip_idx::GATE_ATTACK_MS] * 0.001).max(1.0)).exp(),
-            gate_rel_coeff: (-1.0 / (self.sr * self.params[strip_idx::GATE_RELEASE_MS] * 0.001).max(1.0)).exp(),
-            gate_hold_samples: (self.sr * self.params[strip_idx::GATE_HOLD_MS] * 0.001).round() as usize,
-            gate_rms_coeff: self.gate_rms_coeff,
-            comp_th,
-            comp_ratio: self.params[strip_idx::COMP_RATIO],
-            comp_knee,
-            comp_knee_lo_db: comp_th - comp_knee.max(0.0) * 0.5,
-            comp_att_coeff: (-1.0 / (self.sr * self.params[strip_idx::COMP_ATTACK_MS] * 0.001).max(1.0)).exp(),
-            comp_rel_coeff: (-1.0 / (self.sr * self.params[strip_idx::COMP_RELEASE_MS] * 0.001).max(1.0)).exp(),
-            comp_makeup_lin: db_to_lin(self.params[strip_idx::COMP_MAKEUP_DB]),
-            comp_clamp: self.params[strip_idx::COMP_PEAK_CLAMP] > 0.5,
-            clamp_lin: db_to_lin(-0.3),
-            eq_sat: EqSatBlockCtx::new(
-                self.sr,
-                self.params[strip_idx::EQ_SAT_DRIVE],
-                self.params[strip_idx::EQ_SAT_MODE] > 0.5,
-            ),
-        };
-
+        let ctx = self.frame_ctx;
         let mut worst_gate_gain = 1.0_f64;
         let mut worst_comp_gr = 0.0_f64;
 
         let mut offset = 0_usize;
         while offset < frames {
             let end = (offset + 256).min(frames);
-            for i in offset..end {
-                let dry_l = ftz(in_l[i] as f64);
-                let dry_r = ftz(in_r[i] as f64);
-                let en_mix = self.enabled_ramp.next();
-                let pol_mix = self.polish_ramp.next();
-                let eq_mix = self.eq_ramp.next();
-                let gate_mix = self.gate_ramp.next();
-                let comp_mix = self.comp_ramp.next();
-
-                if !self.xfading {
-                    let (y_l, y_r) = self.active_chain.process_sample(
-                        dry_l, dry_r, en_mix, pol_mix, eq_mix, gate_mix, comp_mix,
-                        &ctx, &mut worst_gate_gain, &mut worst_comp_gr,
-                    );
-                    out_l[i] = ftz_f32(y_l as f32);
-                    out_r[i] = ftz_f32(y_r as f32);
+            if !self.xfading {
+                let all_settled = self.enabled_ramp.is_settled()
+                    && self.polish_ramp.is_settled()
+                    && self.eq_ramp.is_settled()
+                    && self.gate_ramp.is_settled()
+                    && self.comp_ramp.is_settled();
+                if all_settled {
+                    let en_mix = self.enabled_ramp.value();
+                    let pol_mix = self.polish_ramp.value();
+                    let eq_mix = self.eq_ramp.value();
+                    let gate_mix = self.gate_ramp.value();
+                    let comp_mix = self.comp_ramp.value();
+                    for i in offset..end {
+                        let dry_l = ftz(in_l[i] as f64);
+                        let dry_r = ftz(in_r[i] as f64);
+                        let (y_l, y_r) = self.active_chain.process_sample(
+                            dry_l, dry_r, en_mix, pol_mix, eq_mix, gate_mix, comp_mix,
+                            &ctx, &mut worst_gate_gain, &mut worst_comp_gr,
+                        );
+                        out_l[i] = ftz_f32(y_l as f32);
+                        out_r[i] = ftz_f32(y_r as f32);
+                    }
                 } else {
-                    let mut g_dummy = 1.0_f64;
-                    let mut c_dummy = 0.0_f64;
-                    let (old_l, old_r) = self.active_chain.process_sample(
-                        dry_l, dry_r, en_mix, pol_mix, eq_mix, gate_mix, comp_mix,
-                        &ctx, &mut g_dummy, &mut c_dummy,
-                    );
-                    let (new_l, new_r) = self.shadow_chain.process_sample(
-                        dry_l, dry_r, en_mix, pol_mix, eq_mix, gate_mix, comp_mix,
-                        &ctx, &mut worst_gate_gain, &mut worst_comp_gr,
-                    );
-                    let t = (self.xfade_pos as f64 / self.xfade_len as f64).clamp(0.0, 1.0);
-                    let theta = t * FRAC_PI_2;
-                    let w_old = theta.cos();
-                    let w_new = theta.sin();
-                    out_l[i] = ftz_f32((old_l * w_old + new_l * w_new) as f32);
-                    out_r[i] = ftz_f32((old_r * w_old + new_r * w_new) as f32);
+                    for i in offset..end {
+                        let dry_l = ftz(in_l[i] as f64);
+                        let dry_r = ftz(in_r[i] as f64);
+                        let en_mix = self.enabled_ramp.next();
+                        let pol_mix = self.polish_ramp.next();
+                        let eq_mix = self.eq_ramp.next();
+                        let gate_mix = self.gate_ramp.next();
+                        let comp_mix = self.comp_ramp.next();
+                        let (y_l, y_r) = self.active_chain.process_sample(
+                            dry_l, dry_r, en_mix, pol_mix, eq_mix, gate_mix, comp_mix,
+                            &ctx, &mut worst_gate_gain, &mut worst_comp_gr,
+                        );
+                        out_l[i] = ftz_f32(y_l as f32);
+                        out_r[i] = ftz_f32(y_r as f32);
+                    }
+                }
+            } else {
+                for i in offset..end {
+                    let dry_l = ftz(in_l[i] as f64);
+                    let dry_r = ftz(in_r[i] as f64);
+                    let en_mix = self.enabled_ramp.next();
+                    let pol_mix = self.polish_ramp.next();
+                    let eq_mix = self.eq_ramp.next();
+                    let gate_mix = self.gate_ramp.next();
+                    let comp_mix = self.comp_ramp.next();
 
-                    self.xfade_pos += 1;
-                    if self.xfade_pos >= self.xfade_len {
-                        std::mem::swap(&mut self.active_chain, &mut self.shadow_chain);
-                        self.xfading = false;
-                        self.xfade_pos = 0;
-                        if let Some(next_order) = self.pending_order.take() {
-                            if next_order != self.active_chain.order {
-                                self.start_shadow_xfade(next_order);
+                    if !self.xfading {
+                        let (y_l, y_r) = self.active_chain.process_sample(
+                            dry_l, dry_r, en_mix, pol_mix, eq_mix, gate_mix, comp_mix,
+                            &ctx, &mut worst_gate_gain, &mut worst_comp_gr,
+                        );
+                        out_l[i] = ftz_f32(y_l as f32);
+                        out_r[i] = ftz_f32(y_r as f32);
+                    } else {
+                        let mut g_dummy = 1.0_f64;
+                        let mut c_dummy = 0.0_f64;
+                        let (old_l, old_r) = self.active_chain.process_sample(
+                            dry_l, dry_r, en_mix, pol_mix, eq_mix, gate_mix, comp_mix,
+                            &ctx, &mut g_dummy, &mut c_dummy,
+                        );
+                        let (new_l, new_r) = self.shadow_chain.process_sample(
+                            dry_l, dry_r, en_mix, pol_mix, eq_mix, gate_mix, comp_mix,
+                            &ctx, &mut worst_gate_gain, &mut worst_comp_gr,
+                        );
+                        // Raised-cosine complementary crossfade (w_old + w_new == 1.0, zero +3 dB surge)
+                        let t = (self.xfade_pos as f64 / self.xfade_len as f64).clamp(0.0, 1.0);
+                        let w_new = 0.5 * (1.0 - (PI * t).cos());
+                        let w_old = 1.0 - w_new;
+                        out_l[i] = ftz_f32((old_l * w_old + new_l * w_new) as f32);
+                        out_r[i] = ftz_f32((old_r * w_old + new_r * w_new) as f32);
+
+                        self.xfade_pos += 1;
+                        if self.xfade_pos >= self.xfade_len {
+                            std::mem::swap(&mut self.active_chain, &mut self.shadow_chain);
+                            self.xfading = false;
+                            self.xfade_pos = 0;
+                            if let Some(next_order) = self.pending_order.take() {
+                                if next_order != self.active_chain.order {
+                                    self.start_shadow_xfade(next_order);
+                                }
                             }
                         }
                     }

@@ -53,6 +53,7 @@ export function parseNumericUnitInput(
   const isKhz = low.endsWith("khz");
   const hasPct = low.endsWith("%");
   const stripped = low
+    .replace(/lufs$/i, "")
     .replace(/dbtp$/i, "")
     .replace(/db$/i, "")
     .replace(/khz$/i, "")
@@ -97,7 +98,7 @@ export function trackDbToLinear(db: number): number {
 export function formatTrackDb(db: number): string {
   const snapped = snapTrackDb(db);
   if (snapped <= TRACK_VOLUME_MIN_DB) return "-∞";
-  return snapped === 0 ? "0dB" : `${snapped}dB`;
+  return snapped === 0 ? "0 dB" : `${snapped} dB`;
 }
 
 export function parseTrackDbInput(raw: string): number | null {
@@ -114,6 +115,7 @@ export function parseTrackDbInput(raw: string): number | null {
 }
 
 interface EditableSliderProps {
+  id?: string;
   value: number;
   min: number;
   max: number;
@@ -137,7 +139,43 @@ interface EditableSliderProps {
   onDirectCommit?: (nextValue: number) => void;
 }
 
-export const EditableSlider: React.FC<EditableSliderProps> = ({
+function areEditableSliderPropsEqual(
+  prev: Readonly<EditableSliderProps>,
+  next: Readonly<EditableSliderProps>
+): boolean {
+  if (
+    prev.id !== next.id ||
+    prev.value !== next.value ||
+    prev.min !== next.min ||
+    prev.max !== next.max ||
+    prev.step !== next.step ||
+    prev.defaultValue !== next.defaultValue ||
+    prev.disabled !== next.disabled ||
+    prev.disableInlineEdit !== next.disableInlineEdit ||
+    prev.className !== next.className ||
+    prev.sliderClassName !== next.sliderClassName ||
+    prev.labelClassName !== next.labelClassName ||
+    prev.title !== next.title ||
+    prev.ariaLabel !== next.ariaLabel ||
+    prev.hideReadout !== next.hideReadout
+  ) {
+    return false;
+  }
+  const ps = prev.sliderStyle;
+  const ns = next.sliderStyle;
+  if (ps === ns) return true;
+  if (!ps || !ns) return false;
+  const pk = Object.keys(ps) as Array<keyof React.CSSProperties>;
+  const nk = Object.keys(ns) as Array<keyof React.CSSProperties>;
+  if (pk.length !== nk.length) return false;
+  for (const k of pk) {
+    if (ps[k] !== ns[k]) return false;
+  }
+  return true;
+}
+
+const EditableSliderInner: React.FC<EditableSliderProps> = ({
+  id,
   value,
   min,
   max,
@@ -162,11 +200,43 @@ export const EditableSlider: React.FC<EditableSliderProps> = ({
 }) => {
   const [editing, setEditing] = useState(false);
   const [draftText, setDraftText] = useState("");
+  const [dragVal, setDragVal] = useState<number | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const skipBlurRef = useRef(false);
   const editStartValueRef = useRef(value);
   const prePointerRef = useRef<{ value: number; at: number } | null>(null);
   const gestureOpenRef = useRef(false);
+  const pendingDragRef = useRef<{ val: number; rafId: number | null }>({ val: value, rafId: null });
+  const onChangeRef = useRef(onChange);
+  onChangeRef.current = onChange;
+  const onGestureEndRef = useRef(onGestureEnd);
+  onGestureEndRef.current = onGestureEnd;
+
+  const flushPendingDrag = () => {
+    const pd = pendingDragRef.current;
+    if (pd.rafId !== null && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(pd.rafId);
+      pd.rafId = null;
+    }
+    if (gestureOpenRef.current) {
+      onChangeRef.current(pd.val);
+    }
+  };
+
+  useEffect(() => {
+    return () => {
+      if (pendingDragRef.current.rafId !== null && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(pendingDragRef.current.rafId);
+        pendingDragRef.current.rafId = null;
+      }
+      if (gestureOpenRef.current) {
+        gestureOpenRef.current = false;
+        onGestureEndRef.current?.();
+      }
+    };
+  }, []);
+
+  const displayValue = dragVal !== null ? dragVal : value;
 
   useEffect(() => {
     if (editing && inputRef.current) {
@@ -231,7 +301,7 @@ export const EditableSlider: React.FC<EditableSliderProps> = ({
   const fullTitle = title ? `${title}${hintSuffix}` : undefined;
 
   return (
-    <div className={`editable-slider-wrap ${className}`} title={fullTitle}>
+    <div className={`editable-slider-wrap ${disabled ? "is-disabled" : ""} ${className}`} title={fullTitle}>
       {editing ? (
         <input
           ref={inputRef}
@@ -264,13 +334,14 @@ export const EditableSlider: React.FC<EditableSliderProps> = ({
       ) : (
         <>
           <input
+            id={id}
             type="range"
             className={sliderClassName}
             style={sliderStyle}
             min={min}
             max={max}
             step={step}
-            value={value}
+            value={displayValue}
             disabled={disabled}
             aria-label={ariaLabel}
             onWheel={(e) => e.currentTarget.blur()}
@@ -288,31 +359,77 @@ export const EditableSlider: React.FC<EditableSliderProps> = ({
                 e.preventDefault();
                 return;
               }
+              if (gestureOpenRef.current) return;
               const now = performance.now();
               if (!prePointerRef.current || now - prePointerRef.current.at > 450) {
                 prePointerRef.current = { value, at: now };
               }
+              try {
+                e.currentTarget.setPointerCapture(e.pointerId);
+              } catch {
+                // ignore synthetic pointer capture failure
+              }
+              pendingDragRef.current.val = value;
               gestureOpenRef.current = true;
               onGestureStart?.();
             }}
+            onKeyDown={(e) => {
+              if (e.key === "Escape" && gestureOpenRef.current) {
+                e.preventDefault();
+                e.stopPropagation();
+                flushPendingDrag();
+                gestureOpenRef.current = false;
+                setDragVal(null);
+                onGestureEnd?.();
+              }
+            }}
             onPointerUp={() => {
               if (gestureOpenRef.current) {
+                flushPendingDrag();
                 gestureOpenRef.current = false;
+                setDragVal(null);
                 onGestureEnd?.();
               }
             }}
             onPointerCancel={() => {
               if (gestureOpenRef.current) {
+                flushPendingDrag();
                 gestureOpenRef.current = false;
+                setDragVal(null);
+                onGestureEnd?.();
+              }
+            }}
+            onBlur={() => {
+              if (gestureOpenRef.current) {
+                flushPendingDrag();
+                gestureOpenRef.current = false;
+                setDragVal(null);
                 onGestureEnd?.();
               }
             }}
             onDoubleClick={(e) => {
               e.preventDefault();
               e.stopPropagation();
+              setDragVal(null);
               openInlineEdit(true);
             }}
-            onChange={(e) => onChange(parseFloat(e.target.value))}
+            onChange={(e) => {
+              const nextVal = parseFloat(e.target.value);
+              if (gestureOpenRef.current && typeof requestAnimationFrame === "function") {
+                setDragVal(nextVal);
+                pendingDragRef.current.val = nextVal;
+                if (pendingDragRef.current.rafId === null) {
+                  pendingDragRef.current.rafId = requestAnimationFrame(() => {
+                    pendingDragRef.current.rafId = null;
+                    if (gestureOpenRef.current) {
+                      onChangeRef.current(pendingDragRef.current.val);
+                    }
+                  });
+                }
+              } else {
+                onChangeRef.current(nextVal);
+              }
+            }}
           />
           {!hideReadout && (
             <span
@@ -332,7 +449,7 @@ export const EditableSlider: React.FC<EditableSliderProps> = ({
                 }
               }}
             >
-              {formatDisplay(value)}
+              {formatDisplay(displayValue)}
             </span>
           )}
         </>
@@ -340,3 +457,6 @@ export const EditableSlider: React.FC<EditableSliderProps> = ({
     </div>
   );
 };
+
+export const EditableSlider = React.memo(EditableSliderInner, areEditableSliderPropsEqual);
+EditableSlider.displayName = "EditableSlider";

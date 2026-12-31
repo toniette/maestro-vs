@@ -6,7 +6,7 @@ import shutil
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import List, Set
+from typing import List, Optional, Set
 
 AUDIO_EXTENSIONS: Set[str] = {".wav", ".mp3", ".flac", ".m4a", ".ogg", ".aiff", ".aif"}
 MAX_ARCHIVE_AUDIO_FILES: int = 64
@@ -97,6 +97,7 @@ def inspect_show_backup_archive(
     max_files: int = 2000,
     max_uncompressed_bytes: int = 16 * 1024 * 1024 * 1024,
     max_compression_ratio: float = 100.0,
+    dest_dir: Optional[Path] = None,
 ) -> ShowBackupInspectionResult:
     """
     Validate a .maestroshow.zip archive permitting .json + audio files and 0-audio metadata backups.
@@ -137,7 +138,11 @@ def inspect_show_backup_archive(
             if ext in AUDIO_EXTENSIONS:
                 audio_count += 1
 
-    free_bytes = shutil.disk_usage(zip_path.parent).free
+    check_dir = dest_dir if dest_dir is not None else zip_path.parent
+    check_dir = Path(check_dir)
+    if not check_dir.exists():
+        check_dir = check_dir.parent if check_dir.parent.exists() else zip_path.parent
+    free_bytes = shutil.disk_usage(check_dir).free
     if total_declared_bytes > 0 and free_bytes < int(total_declared_bytes * 1.05):
         raise ValueError("Espaço livre insuficiente em disco para importar este pacote do show.")
 

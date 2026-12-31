@@ -72,6 +72,7 @@ class ShowPlan(BaseModel):
     updated_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
     master_volume: float = Field(default=0.9, ge=0.0, le=1.2)
     target_lufs: Optional[float] = Field(default=None, ge=-24.0, le=-6.0)
+    target_lufs_saved: Optional[float] = Field(default=None, ge=-24.0, le=-6.0)
     auto_advance: bool = False
     auto_advance_countdown_sec: int = Field(default=4, ge=0, le=30)
     keep_guides_on_panic: bool = True
@@ -129,6 +130,7 @@ def migrate_show_plan(raw: Dict[str, Any]) -> Dict[str, Any]:
     data.setdefault("schema_version", 1)
     data.setdefault("master_volume", 0.9)
     data.setdefault("target_lufs", None)
+    data.setdefault("target_lufs_saved", None)
     data.setdefault("auto_advance", False)
     data.setdefault("auto_advance_countdown_sec", 4)
     data.setdefault("keep_guides_on_panic", True)
@@ -159,8 +161,18 @@ def save_show_plan(plan: ShowPlan, base_dir: Path) -> Path:
     cleaned = ShowPlan.model_validate(migrate_show_plan(plan.model_dump()))
     target = base_dir / f"{safe_id}.json"
     tmp = base_dir / f".{safe_id}_{uuid.uuid4().hex[:8]}.json.tmp"
-    tmp.write_text(cleaned.model_dump_json(indent=2), encoding="utf-8")
-    os.replace(tmp, target)
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(cleaned.model_dump_json(indent=2))
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, target)
+    except BaseException:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
     return target
 
 
@@ -169,6 +181,8 @@ def load_show_plan(show_id: str, base_dir: Path) -> ShowPlan:
     if not path.exists():
         raise FileNotFoundError(f"Plano de show '{show_id}' não encontrado.")
     raw = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError(f"Plano de show '{show_id}' inválido: esperado objeto JSON.")
     return ShowPlan.model_validate(migrate_show_plan(raw))
 
 
@@ -181,6 +195,9 @@ def list_show_plans(base_dir: Path) -> List[ShowPlan]:
             continue
         try:
             raw = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                logger.warning("Skipping non-object show plan %s", path)
+                continue
             plans.append(ShowPlan.model_validate(migrate_show_plan(raw)))
         except Exception as exc:
             logger.warning("Failed to load show plan %s: %s", path, exc)

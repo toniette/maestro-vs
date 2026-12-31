@@ -187,6 +187,8 @@ def load_project_map(project_id: str, base_dir: Path = WORKSPACE_PROJECTS_DIR) -
     if not map_path.exists():
         raise FileNotFoundError(f"Projeto '{project_id}' não encontrado.")
     raw = json.loads(map_path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError(f"Projeto '{project_id}' inválido: esperado objeto JSON.")
     migrated = migrate_project_map(raw)
     return ProjectMap.model_validate(migrated)
 
@@ -196,8 +198,18 @@ def save_project_map(project: ProjectMap, base_dir: Path = WORKSPACE_PROJECTS_DI
     pdir.mkdir(parents=True, exist_ok=True)
     map_path = pdir / "project.json"
     tmp_path = pdir / f".project_{uuid.uuid4().hex[:8]}.json.tmp"
-    tmp_path.write_text(project.model_dump_json(indent=2), encoding="utf-8")
-    os.replace(tmp_path, map_path)
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            f.write(project.model_dump_json(indent=2))
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, map_path)
+    except BaseException:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
     return map_path
 
 
@@ -210,6 +222,9 @@ def list_projects(base_dir: Path = WORKSPACE_PROJECTS_DIR) -> List[ProjectMap]:
         if sub.is_dir() and map_path.exists():
             try:
                 raw = json.loads(map_path.read_text(encoding="utf-8"))
+                if not isinstance(raw, dict):
+                    logger.warning("Skipping non-object project map %s", map_path)
+                    continue
                 migrated = migrate_project_map(raw)
                 projects.append(ProjectMap.model_validate(migrated))
             except Exception as exc:
@@ -1043,6 +1058,7 @@ def run_full_pipeline(
             settings=config.trim,
             source_num_samples=source_num_samples,
             first_beat_orig_sample=first_beat_sample,
+            sr=sr,
         )
 
         # Plan lead-in (OQ2 = C) and rebuild grid if extra announcement bars are needed
@@ -1761,6 +1777,7 @@ def update_region_click_multipliers(
         click_settings=project.config.click,
         base_dir=base_dir,
         skip_regencia=True,
+        force_recompute_click_stop=True,
     )
 
 
@@ -2044,6 +2061,7 @@ def reseparate_project(
             settings=project.config.trim,
             source_num_samples=target_len,
             first_beat_orig_sample=first_beat_sample,
+            sr=sr,
         )
         updated_cues = recompute_all_cue_times(project.cues, tempo_res.regions, lead_in_plan.lead_in_samples / float(sr))
         rendered = _render_tracks_to_dir(
@@ -2363,6 +2381,7 @@ def rerender_guides_only(
     base_dir: Path = WORKSPACE_PROJECTS_DIR,
     defer_regencia_wav: bool = False,
     skip_regencia: bool = False,
+    force_recompute_click_stop: bool = False,
 ) -> ProjectMap:
     """
     Fast re-render of Click and/or Regência tracks. Skips regenerating click.wav when only
@@ -2393,17 +2412,23 @@ def rerender_guides_only(
     )
     prev_lead_in_samples = int(round(project.count_in_duration_sec * sr))
     lead_in_tol_samples = max(2, int(0.001 * sr))
-    click_stop_changed = click_settings is not None and (
-        click_settings.stop_before_tail != prev_click.stop_before_tail
-        or click_settings.manual_stop_bar != prev_click.manual_stop_bar
-        or click_settings.manual_stop_beat != prev_click.manual_stop_beat
+    click_stop_changed = force_recompute_click_stop or (
+        click_settings is not None and (
+            click_settings.stop_before_tail != prev_click.stop_before_tail
+            or click_settings.manual_stop_bar != prev_click.manual_stop_bar
+            or click_settings.manual_stop_beat != prev_click.manual_stop_beat
+        )
     )
     needs_full_realign = (
         new_plan.total_lead_in_beats != prev_lead_in_beats
         or abs(new_plan.lead_in_samples - prev_lead_in_samples) > lead_in_tol_samples
     )
 
-    if needs_full_realign and not skip_regencia:
+    if needs_full_realign:
+        if skip_regencia:
+            raise RuntimeError(
+                "A alteração exigiu realinhamento completo das faixas; use o fluxo de atualização de regiões."
+            )
         if cues is not None:
             project.cues = cues
             save_project_map(project, base_dir=base_dir)
@@ -2510,7 +2535,7 @@ def rerender_guides_only(
             if p_key in clip_durations:
                 return "cached"
             audio, eng, dur = synthesize_cue_phrase_with_meta(
-                cleaned, project.config.regencia.voice, rate, sr
+                cleaned, project.config.regencia.voice, rate, sr, skip_edge_tts=skip_edge
             )
             if eng != "edge-tts" and project.config.regencia.voice != "offline-espeak-pt-br":
                 consecutive_non_neural += 1

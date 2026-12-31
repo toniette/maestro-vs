@@ -37,4 +37,13 @@ describe("trimCoords", () => {
     const anchorsPickup = buildFallbackAnchors(44100 * 20, 22.0, 2.0, 44100, 0.75);
     expect(origSampleToQuantSec(0, anchorsPickup)).toBeCloseTo(1.25, 4);
   });
+
+  it("quantSecToOrigSample mirrors linear left extrapolation clamped to >= 0", () => {
+    const anchors: TrimAnchor[] = [
+      [44100 * 4, 2.0],
+      [44100 * 8, 4.0],
+    ];
+    expect(quantSecToOrigSample(1.0, anchors)).toBeCloseTo(44100 * 2, -1);
+    expect(quantSecToOrigSample(-5.0, anchors)).toBe(0);
+  });
 });

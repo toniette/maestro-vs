@@ -19,8 +19,13 @@ import {
 import type { MultitrackAudioEngine } from "../audio/MultitrackAudioEngine";
 import type { ProjectMap, ShowItem, ShowSongItem } from "../types";
 import type { ShowMixScope, UseShowModeResult } from "../hooks/useShowMode";
-import { computeShowTrimDb, formatLufsBadge } from "../utils/loudness";
+import {
+  computeShowTrimDb,
+  formatLufsBadge,
+  resolveProjectEffectiveLoudness,
+} from "../utils/loudness";
 import { resolveDisplayKey } from "../utils/musicalKey";
+import { withShortcut } from "../utils/shortcuts";
 import { ShowMasterLauncher } from "./ShowMasterLauncher";
 
 interface ShowSetlistPanelProps {
@@ -40,6 +45,7 @@ interface ShowSetlistPanelProps {
   onRedoShow?: () => void;
   onOpenStageSettings?: () => void;
   onOpenMasterRack?: () => void;
+  onRequestDeleteShow?: () => void;
   sidebarSide?: "left" | "right";
   onToggleSidebarSide?: () => void;
   backupActionsSlot?: React.ReactNode;
@@ -67,6 +73,7 @@ export const ShowSetlistPanel: React.FC<ShowSetlistPanelProps> = ({
   onRedoShow,
   onOpenStageSettings,
   onOpenMasterRack,
+  onRequestDeleteShow,
   sidebarSide = "right",
   onToggleSidebarSide,
   backupActionsSlot = null,
@@ -84,8 +91,8 @@ export const ShowSetlistPanel: React.FC<ShowSetlistPanelProps> = ({
   const hasOverrides = Boolean(activeItem && Object.keys(activeItem.mix_overrides || {}).length > 0);
 
   useEffect(() => {
-    if (stageLocked && editing) setEditing(false);
-  }, [stageLocked, editing]);
+    if (controlsLocked && editing) setEditing(false);
+  }, [controlsLocked, editing]);
 
   useEffect(() => {
     if (!projects.some((p) => p.project_id === songToAddId)) {
@@ -169,12 +176,12 @@ export const ShowSetlistPanel: React.FC<ShowSetlistPanelProps> = ({
                 id="btn-show-undo"
                 type="button"
                 className="btn btn-secondary btn-icon"
-                disabled={!showMode.canUndo}
+                disabled={controlsLocked || !showMode.canUndo}
                 onClick={(e) => {
                   e.currentTarget.blur();
                   onUndoShow?.();
                 }}
-                title={showMode.undoLabel ? `Desfazer: ${showMode.undoLabel} (Ctrl+Z)` : "Nada para desfazer (Ctrl+Z)"}
+                title={withShortcut(showMode.undoLabel ? `Desfazer: ${showMode.undoLabel}` : "Nada para desfazer", "undo")}
                 aria-label="Desfazer"
               >
                 <Undo2 size={12} />
@@ -183,12 +190,12 @@ export const ShowSetlistPanel: React.FC<ShowSetlistPanelProps> = ({
                 id="btn-show-redo"
                 type="button"
                 className="btn btn-secondary btn-icon"
-                disabled={!showMode.canRedo}
+                disabled={controlsLocked || !showMode.canRedo}
                 onClick={(e) => {
                   e.currentTarget.blur();
                   onRedoShow?.();
                 }}
-                title={showMode.redoLabel ? `Refazer: ${showMode.redoLabel} (Ctrl+Shift+Z)` : "Nada para refazer (Ctrl+Shift+Z)"}
+                title={withShortcut(showMode.redoLabel ? `Refazer: ${showMode.redoLabel}` : "Nada para refazer", "redo")}
                 aria-label="Refazer"
               >
                 <Redo2 size={12} />
@@ -218,37 +225,21 @@ export const ShowSetlistPanel: React.FC<ShowSetlistPanelProps> = ({
             style={{ width: 34, height: 34, flexShrink: 0 }}
             type="button"
             onClick={(e) => {
-              e.currentTarget.blur();
+              if (e.detail > 0) e.currentTarget.blur();
               void showMode.duplicateActiveShow();
             }}
             disabled={!activeShow || controlsLocked}
             title="Duplicar plano de show"
+            aria-label="Duplicar plano de show"
           >
             <Copy size={13} />
           </button>
-          {onOpenStageSettings && (
-            <button
-              id="btn-open-stage-settings"
-              className="btn btn-secondary btn-icon"
-              style={{ width: 34, height: 34, flexShrink: 0 }}
-              type="button"
-              onClick={(e) => {
-                e.currentTarget.blur();
-                onOpenStageSettings();
-              }}
-              disabled={stageLocked}
-              title="Configurações de palco (Áudio e MIDI)"
-              aria-label="Configurações de palco"
-            >
-              <Settings2 size={13} />
-            </button>
-          )}
           <button
             className={`btn btn-sm ${editing ? "btn-primary" : "btn-secondary"}`}
             style={{ height: 34, flexShrink: 0 }}
             type="button"
             onClick={(e) => {
-              e.currentTarget.blur();
+              if (e.detail > 0) e.currentTarget.blur();
               setEditing((v) => !v);
             }}
             disabled={!activeShow || controlsLocked}
@@ -266,9 +257,15 @@ export const ShowSetlistPanel: React.FC<ShowSetlistPanelProps> = ({
               placeholder="Nome do novo show..."
               value={newShowName}
               maxLength={80}
+              disabled={controlsLocked}
               onChange={(e) => setNewShowName(e.target.value)}
             />
-            <button className="btn btn-emerald btn-sm" type="button" onClick={() => void handleCreate()}>
+            <button
+              className="btn btn-emerald btn-sm"
+              type="button"
+              disabled={controlsLocked}
+              onClick={() => void handleCreate()}
+            >
               <Plus size={13} /> Criar
             </button>
           </div>
@@ -281,6 +278,7 @@ export const ShowSetlistPanel: React.FC<ShowSetlistPanelProps> = ({
                 className="input"
                 value={activeShow.name}
                 maxLength={80}
+                disabled={controlsLocked}
                 aria-label="Nome do plano atual"
                 onChange={(e) => showMode.renameActiveShow(e.target.value)}
                 onBlur={() => {
@@ -294,8 +292,15 @@ export const ShowSetlistPanel: React.FC<ShowSetlistPanelProps> = ({
                 style={{ width: 34, height: 34, flexShrink: 0 }}
                 type="button"
                 disabled={controlsLocked}
-                onClick={() => void showMode.deleteActiveShow()}
+                onClick={() => {
+                  if (onRequestDeleteShow) {
+                    onRequestDeleteShow();
+                  } else {
+                    void showMode.deleteActiveShow();
+                  }
+                }}
                 title="Excluir este plano de show"
+                aria-label="Excluir este plano de show"
               >
                 <Trash2 size={13} />
               </button>
@@ -304,16 +309,30 @@ export const ShowSetlistPanel: React.FC<ShowSetlistPanelProps> = ({
               <div className="field">
                 <label>Nivelar volume do show</label>
                 <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                  <span style={{ fontSize: 11.5, color: "#cbd5e1", fontFamily: "ui-monospace, monospace" }}>
+                  <span
+                    style={{
+                      fontSize: 11.5,
+                      color:
+                        activeShow.target_lufs !== null && activeShow.target_lufs !== undefined
+                          ? "#cbd5e1"
+                          : "#64748b",
+                      fontFamily: "ui-monospace, monospace",
+                    }}
+                  >
                     {activeShow.target_lufs !== null && activeShow.target_lufs !== undefined
                       ? `${activeShow.target_lufs.toFixed(1).replace(".", ",")} LUFS`
-                      : "Desligado"}
+                      : activeShow.target_lufs_saved !== null &&
+                          activeShow.target_lufs_saved !== undefined
+                        ? `${activeShow.target_lufs_saved.toFixed(1).replace(".", ",")} LUFS (desligado)`
+                        : "Desligado"}
                   </span>
                   {onOpenMasterRack && (
                     <button
                       type="button"
                       className="btn btn-secondary btn-sm"
+                      disabled={controlsLocked}
                       onClick={onOpenMasterRack}
+                      title={withShortcut("Abrir / Fechar Painel Master", "toggle_master_rack")}
                     >
                       Ajustar no Master
                     </button>
@@ -324,6 +343,7 @@ export const ShowSetlistPanel: React.FC<ShowSetlistPanelProps> = ({
                 <span>Avanço automático</span>
                 <input
                   type="checkbox"
+                  disabled={controlsLocked}
                   checked={Boolean(activeShow.auto_advance)}
                   onChange={(e) =>
                     showMode.updateShowSettings(
@@ -341,6 +361,7 @@ export const ShowSetlistPanel: React.FC<ShowSetlistPanelProps> = ({
                     type="number"
                     min={0}
                     max={30}
+                    disabled={controlsLocked}
                     value={activeShow.auto_advance_countdown_sec ?? 4}
                     onChange={(e) =>
                       showMode.updateShowSettings(
@@ -355,6 +376,7 @@ export const ShowSetlistPanel: React.FC<ShowSetlistPanelProps> = ({
                 <span>Manter Click e Regência no pânico</span>
                 <input
                   type="checkbox"
+                  disabled={controlsLocked}
                   checked={activeShow.keep_guides_on_panic !== false}
                   onChange={(e) =>
                     showMode.updateShowSettings(
@@ -364,7 +386,6 @@ export const ShowSetlistPanel: React.FC<ShowSetlistPanelProps> = ({
                   }
                 />
               </label>
-              {backupActionsSlot}
             </div>
           </>
         )}
@@ -376,6 +397,8 @@ export const ShowSetlistPanel: React.FC<ShowSetlistPanelProps> = ({
           <button
             className="btn btn-secondary btn-sm show-nav-btn"
             type="button"
+            disabled={stageLocked}
+            title={withShortcut("Música anterior", "show_prev")}
             onClick={(e) => {
               e.currentTarget.blur();
               onPrevSong();
@@ -386,6 +409,8 @@ export const ShowSetlistPanel: React.FC<ShowSetlistPanelProps> = ({
           <button
             className="btn btn-secondary btn-sm show-nav-btn"
             type="button"
+            disabled={stageLocked}
+            title={withShortcut("Próxima música", "show_next")}
             onClick={(e) => {
               e.currentTarget.blur();
               onNextSong();
@@ -422,6 +447,8 @@ export const ShowSetlistPanel: React.FC<ShowSetlistPanelProps> = ({
               <button
                 key={sc}
                 type="button"
+                disabled={stageLocked}
+                aria-pressed={showMode.mixScope === sc}
                 className={`show-scope-btn ${showMode.mixScope === sc ? "active" : ""}`}
                 onClick={(e) => {
                   e.currentTarget.blur();
@@ -437,7 +464,7 @@ export const ShowSetlistPanel: React.FC<ShowSetlistPanelProps> = ({
               type="button"
               className="btn btn-secondary btn-sm"
               style={{ flex: 1, fontSize: 10.5 }}
-              disabled={!hasOverrides}
+              disabled={controlsLocked || !hasOverrides}
               onClick={onResetOverridesAndApply}
             >
               <RotateCcw size={11} /> Usar padrão
@@ -446,7 +473,7 @@ export const ShowSetlistPanel: React.FC<ShowSetlistPanelProps> = ({
               type="button"
               className="btn btn-secondary btn-sm"
               style={{ flex: 1, fontSize: 10.5 }}
-              disabled={!activeProject}
+              disabled={controlsLocked || !activeProject}
               onClick={onPromoteMixToShow}
             >
               Aplicar ao show
@@ -478,15 +505,37 @@ export const ShowSetlistPanel: React.FC<ShowSetlistPanelProps> = ({
                           style={{ padding: "3px 6px", fontSize: 11.5 }}
                           value={item.label}
                           maxLength={80}
+                          disabled={controlsLocked}
                           onChange={(e) => showMode.updateItemMeta(item.id, { label: e.target.value })}
                         />
-                        <button className="btn btn-secondary btn-icon" type="button" onClick={() => showMode.moveItem(item.id, -1)} disabled={idx === 0}>
+                        <button
+                          className="btn btn-secondary btn-icon"
+                          type="button"
+                          onClick={() => showMode.moveItem(item.id, -1)}
+                          disabled={controlsLocked || idx === 0}
+                          title="Mover divisor para cima"
+                          aria-label="Mover divisor para cima"
+                        >
                           <ArrowUp size={11} />
                         </button>
-                        <button className="btn btn-secondary btn-icon" type="button" onClick={() => showMode.moveItem(item.id, 1)} disabled={idx === activeShow.items.length - 1}>
+                        <button
+                          className="btn btn-secondary btn-icon"
+                          type="button"
+                          onClick={() => showMode.moveItem(item.id, 1)}
+                          disabled={controlsLocked || idx === activeShow.items.length - 1}
+                          title="Mover divisor para baixo"
+                          aria-label="Mover divisor para baixo"
+                        >
                           <ArrowDown size={11} />
                         </button>
-                        <button className="btn btn-danger btn-icon" type="button" onClick={() => showMode.removeItem(item.id)} disabled={controlsLocked}>
+                        <button
+                          className="btn btn-danger btn-icon"
+                          type="button"
+                          onClick={() => showMode.removeItem(item.id)}
+                          disabled={controlsLocked}
+                          title="Remover divisor"
+                          aria-label="Remover divisor"
+                        >
                           <Trash2 size={11} />
                         </button>
                       </div>
@@ -512,15 +561,10 @@ export const ShowSetlistPanel: React.FC<ShowSetlistPanelProps> = ({
             const bpm = proj ? (proj.regions[0]?.target_bpm ?? proj.average_bpm) : null;
             const itemHasOverride = Object.keys(item.mix_overrides || {}).length > 0;
             const itemIsUpdating = Boolean(busyProjectIds?.has(item.project_id));
-            const effLufs =
-              proj && !proj.processed_loudness_dirty && proj.processed_loudness_lufs !== null && proj.processed_loudness_lufs !== undefined
-                ? proj.processed_loudness_lufs
-                : proj?.loudness_lufs;
-            const effPeak =
-              proj && !proj.processed_loudness_dirty && proj.processed_true_peak_db !== null && proj.processed_true_peak_db !== undefined
-                ? proj.processed_true_peak_db
-                : proj?.true_peak_db;
+            const { loudnessLufs: effLufs, truePeakDb: effPeak } =
+              resolveProjectEffectiveLoudness(proj);
             const limiterActive = Boolean(activeShow.master_chain?.enabled && activeShow.master_chain.limiter_enabled);
+            const ceilingDbtp = activeShow.master_chain?.limiter_ceiling_dbtp ?? -1.0;
             const maxBoostDb = activeShow.master_chain?.max_boost_db ?? 6.0;
             const computedTrimDb = proj
               ? computeShowTrimDb(
@@ -528,20 +572,31 @@ export const ShowSetlistPanel: React.FC<ShowSetlistPanelProps> = ({
                   effPeak,
                   activeShow.target_lufs ?? null,
                   item.manual_trim_db ?? 0,
-                  -1.0,
+                  ceilingDbtp,
                   limiterActive,
                   maxBoostDb
                 )
               : 0;
 
+            const interactive = !editing && !isMissing && !stageLocked;
+
             return (
               <div
                 key={item.id}
                 ref={isCurrent ? currentRowRef : undefined}
-                className={`show-song-row ${isCurrent ? "current" : ""} ${isQueued ? "queued" : ""} ${isMissing ? "missing" : ""}`}
+                className={`show-song-row ${isCurrent ? "current" : ""} ${isQueued ? "queued" : ""} ${isMissing ? "missing" : ""} ${!interactive ? "is-disabled" : ""}`}
+                role={interactive ? "button" : undefined}
+                tabIndex={interactive ? 0 : undefined}
                 onClick={() => {
-                  if (editing || isMissing || stageLocked) return;
+                  if (!interactive) return;
                   onSelectSongItem(idx, item);
+                }}
+                onKeyDown={(e) => {
+                  if (!interactive) return;
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    onSelectSongItem(idx, item);
+                  }
                 }}
               >
                 <div className="show-song-top">
@@ -595,6 +650,7 @@ export const ShowSetlistPanel: React.FC<ShowSetlistPanelProps> = ({
                         placeholder="Tom"
                         value={item.key ?? ""}
                         maxLength={16}
+                        disabled={controlsLocked}
                         onChange={(e) => showMode.updateItemMeta(item.id, { key: e.target.value })}
                       />
                       <input
@@ -604,6 +660,7 @@ export const ShowSetlistPanel: React.FC<ShowSetlistPanelProps> = ({
                         step={0.5}
                         min={-18}
                         max={12}
+                        disabled={controlsLocked}
                         title="Ajuste de volume (dB)"
                         value={item.manual_trim_db ?? 0}
                         onChange={(e) =>
@@ -618,6 +675,7 @@ export const ShowSetlistPanel: React.FC<ShowSetlistPanelProps> = ({
                         placeholder="Anotação de palco..."
                         value={item.notes}
                         maxLength={500}
+                        disabled={controlsLocked}
                         onChange={(e) => showMode.updateItemMeta(item.id, { notes: e.target.value })}
                       />
                     </div>
@@ -627,6 +685,7 @@ export const ShowSetlistPanel: React.FC<ShowSetlistPanelProps> = ({
                           className="select"
                           style={{ height: 26, fontSize: 11 }}
                           defaultValue=""
+                          disabled={controlsLocked}
                           onChange={(e) => {
                             const rep = projects.find((p) => p.project_id === e.target.value);
                             if (rep) showMode.replaceOrphanSong(item.id, rep);
@@ -639,13 +698,34 @@ export const ShowSetlistPanel: React.FC<ShowSetlistPanelProps> = ({
                         </select>
                       ) : <span />}
                       <div style={{ display: "flex", gap: 4 }}>
-                        <button className="btn btn-secondary btn-icon" type="button" onClick={() => showMode.moveItem(item.id, -1)} disabled={idx === 0}>
+                        <button
+                          className="btn btn-secondary btn-icon"
+                          type="button"
+                          onClick={() => showMode.moveItem(item.id, -1)}
+                          disabled={controlsLocked || idx === 0}
+                          title="Mover música para cima"
+                          aria-label="Mover música para cima"
+                        >
                           <ArrowUp size={11} />
                         </button>
-                        <button className="btn btn-secondary btn-icon" type="button" onClick={() => showMode.moveItem(item.id, 1)} disabled={idx === activeShow.items.length - 1}>
+                        <button
+                          className="btn btn-secondary btn-icon"
+                          type="button"
+                          onClick={() => showMode.moveItem(item.id, 1)}
+                          disabled={controlsLocked || idx === activeShow.items.length - 1}
+                          title="Mover música para baixo"
+                          aria-label="Mover música para baixo"
+                        >
                           <ArrowDown size={11} />
                         </button>
-                        <button className="btn btn-danger btn-icon" type="button" onClick={() => showMode.removeItem(item.id)}>
+                        <button
+                          className="btn btn-danger btn-icon"
+                          type="button"
+                          onClick={() => showMode.removeItem(item.id)}
+                          disabled={controlsLocked}
+                          title="Remover música do repertório"
+                          aria-label="Remover música do repertório"
+                        >
                           <Trash2 size={11} />
                         </button>
                       </div>
@@ -664,6 +744,8 @@ export const ShowSetlistPanel: React.FC<ShowSetlistPanelProps> = ({
           <div style={{ display: "flex", gap: 6 }}>
             <select
               className="select"
+              disabled={controlsLocked}
+              aria-label="Selecionar música para adicionar"
               value={songToAddId || projects[0]?.project_id || ""}
               onChange={(e) => setSongToAddId(e.target.value)}
             >
@@ -680,7 +762,7 @@ export const ShowSetlistPanel: React.FC<ShowSetlistPanelProps> = ({
                 const proj = projects.find((p) => p.project_id === (songToAddId || projects[0]?.project_id));
                 if (proj) showMode.addSongItem(proj);
               }}
-              disabled={projects.length === 0}
+              disabled={controlsLocked || projects.length === 0}
             >
               <Plus size={13} /> Música
             </button>
@@ -688,6 +770,8 @@ export const ShowSetlistPanel: React.FC<ShowSetlistPanelProps> = ({
           <div style={{ display: "flex", gap: 6 }}>
             <select
               className="select"
+              disabled={controlsLocked}
+              aria-label="Tipo de divisor"
               style={{ width: 92 }}
               value={dividerKind}
               onChange={(e) => setDividerKind(e.target.value as "section" | "break")}
@@ -697,6 +781,7 @@ export const ShowSetlistPanel: React.FC<ShowSetlistPanelProps> = ({
             </select>
             <input
               className="input"
+              disabled={controlsLocked}
               placeholder="Ex.: Bloco 2 / Fala"
               value={dividerText}
               maxLength={80}
@@ -705,6 +790,9 @@ export const ShowSetlistPanel: React.FC<ShowSetlistPanelProps> = ({
             <button
               className="btn btn-secondary btn-sm"
               type="button"
+              disabled={controlsLocked}
+              title="Adicionar divisor ao repertório"
+              aria-label="Adicionar divisor ao repertório"
               onClick={() => {
                 showMode.addDividerItem(dividerText, dividerKind);
                 setDividerText("");

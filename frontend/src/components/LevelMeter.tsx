@@ -59,19 +59,20 @@ export const TrackLevelMeter: React.FC<TrackLevelMeterProps> = React.memo(
     }, [engine, trackId]);
 
     return (
-      <div className="track-meter-v" aria-hidden="true">
+      <div className="track-meter-v">
         <button
           ref={clipRef}
           type="button"
           className="track-meter-clip"
           tabIndex={-1}
+          aria-label="Limpar aviso de sobrecarga da faixa"
           title="Sinal muito alto (clique para limpar)"
           onClick={(e) => {
             e.stopPropagation();
             engine?.clearMeterClip(trackId);
           }}
         />
-        <div className="track-meter-groove">
+        <div className="track-meter-groove" aria-hidden="true">
           <div ref={fillRef} className="track-meter-fill" />
           <div ref={holdRef} className="track-meter-hold" />
         </div>

@@ -20,6 +20,7 @@ import {
 } from "lucide-react";
 import type { MultitrackAudioEngine } from "../audio/MultitrackAudioEngine";
 import type { AppMode, CueEvent, ProjectMap, TempoRegion } from "../types";
+import { getShortcutKeys, withShortcut } from "../utils/shortcuts";
 import { EditableSlider, parsePercentInput } from "./EditableSlider";
 import { MasterLevelMeter } from "./LevelMeter";
 
@@ -66,10 +67,14 @@ function formatTime(sec: number): string {
   const m = Math.floor(sec / 60);
   const s = Math.floor(sec % 60);
   const ds = Math.floor((sec % 1) * 10);
-  return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}.${ds}`;
+  return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")},${ds}`;
 }
 
-export const TopTransportBar: React.FC<TopTransportBarProps> = ({
+function formatBpmLcd(bpm: number): string {
+  return Number.isInteger(bpm) ? bpm.toFixed(0) : bpm.toFixed(1).replace(/\.0$/, "").replace(".", ",");
+}
+
+const TopTransportBarInner: React.FC<TopTransportBarProps> = ({
   mode,
   modeSwitchDisabled = false,
   onChangeMode,
@@ -117,7 +122,7 @@ export const TopTransportBar: React.FC<TopTransportBarProps> = ({
     };
   }, [isPlaying, stopArmed]);
   const handleStopClick = (e: React.MouseEvent<HTMLButtonElement>) => {
-    e.currentTarget.blur();
+    if (e.detail > 0) e.currentTarget.blur();
     if (isPlaying && (isShow || stageLocked)) {
       if (stopArmed) {
         if (stopArmTimerRef.current !== null) clearTimeout(stopArmTimerRef.current);
@@ -153,10 +158,11 @@ export const TopTransportBar: React.FC<TopTransportBarProps> = ({
               id="btn-mode-studio"
               type="button"
               className={`mode-btn ${!isShow ? "active" : ""}`}
+              aria-pressed={!isShow}
               disabled={modeSwitchDisabled}
-              title="Estúdio de edição"
+              title={withShortcut("Estúdio de edição", "toggle_mode")}
               onClick={(e) => {
-                e.currentTarget.blur();
+                if (e.detail > 0) e.currentTarget.blur();
                 onChangeMode("studio");
               }}
             >
@@ -166,10 +172,11 @@ export const TopTransportBar: React.FC<TopTransportBarProps> = ({
               id="btn-mode-show"
               type="button"
               className={`mode-btn show ${isShow ? "active" : ""}`}
+              aria-pressed={isShow}
               disabled={modeSwitchDisabled}
-              title="Alternar para Modo Show"
+              title={withShortcut("Alternar para Modo Show", "toggle_mode")}
               onClick={(e) => {
-                e.currentTarget.blur();
+                if (e.detail > 0) e.currentTarget.blur();
                 onChangeMode("show");
               }}
             >
@@ -187,6 +194,7 @@ export const TopTransportBar: React.FC<TopTransportBarProps> = ({
                 value={activeProject?.project_id ?? ""}
                 onChange={(e) => onSelectProject(e.target.value)}
                 title="Trocar música"
+                aria-label="Trocar música"
               >
                 {projects.map((p) => (
                   <option key={p.project_id} value={p.project_id}>
@@ -201,13 +209,13 @@ export const TopTransportBar: React.FC<TopTransportBarProps> = ({
                 type="button"
                 className="btn btn-secondary btn-sm btn-icon-danger"
                 onClick={(e) => {
-                  e.currentTarget.blur();
+                  if (e.detail > 0) e.currentTarget.blur();
                   onRequestDeleteProject();
                 }}
                 disabled={isActiveProjectLocked || isDeletingProject || isLoadingAudio}
                 title={
                   isActiveProjectLocked
-                    ? "Aguarde o processamento desta música terminar para excluí-la"
+                    ? "Aguarde o preparo desta música terminar para excluí-la"
                     : `Excluir "${activeProject.title}"`
                 }
                 aria-label={`Excluir música ${activeProject.title}`}
@@ -219,8 +227,12 @@ export const TopTransportBar: React.FC<TopTransportBarProps> = ({
               id="btn-new-song"
               type="button"
               className="btn btn-secondary btn-sm"
-              onClick={onOpenImport}
-              title="Adicionar nova música"
+              onClick={(e) => {
+                if (e.detail > 0) e.currentTarget.blur();
+                onOpenImport();
+              }}
+              aria-label="Adicionar nova música"
+              title={withShortcut("Adicionar nova música", "open_import")}
             >
               <FolderPlus size={14} />
               <span className="btn-label-md">Nova</span>
@@ -236,12 +248,14 @@ export const TopTransportBar: React.FC<TopTransportBarProps> = ({
               id="btn-transport-play"
               type="button"
               className={`transport-btn ${isShow ? "stage-lg" : ""} ${isPlaying ? "play-active" : ""}`}
+              aria-label={isPlaying ? "Pausar reprodução" : "Reproduzir"}
+              aria-pressed={isPlaying}
               onClick={(e) => {
-                e.currentTarget.blur();
+                if (e.detail > 0) e.currentTarget.blur();
                 onTogglePlay();
               }}
               disabled={isLoadingAudio}
-              title="Reproduzir / Pausar (Espaço)"
+              title={withShortcut("Reproduzir / Pausar", "play_pause")}
             >
               {isPlaying ? <Pause size={isShow ? 18 : 16} /> : <Play size={isShow ? 18 : 16} />}
             </button>
@@ -249,17 +263,24 @@ export const TopTransportBar: React.FC<TopTransportBarProps> = ({
               id="btn-transport-stop"
               type="button"
               className={`transport-btn ${isShow ? "stage-lg" : ""} ${stopArmed ? "stop-armed" : ""}`}
+              aria-label={stopArmed ? "Confirmar parada" : "Parar e voltar ao início"}
               onClick={handleStopClick}
               disabled={isLoadingAudio}
               title={
                 stopArmed
                   ? "Clique novamente para parar"
-                  : isShow && isPlaying
-                    ? "Clique duas vezes para parar durante o show"
-                    : "Parar e voltar ao início"
+                  : (isShow || stageLocked) && isPlaying
+                    ? isShow
+                      ? "Clique duas vezes para parar durante o show"
+                      : "Palco travado: clique duas vezes para parar"
+                    : withShortcut("Parar e voltar ao início", "stop")
               }
             >
-              <Square size={isShow ? 16 : 14} />
+              {stopArmed ? (
+                <span className="stop-armed-badge">2×</span>
+              ) : (
+                <Square size={isShow ? 16 : 14} />
+              )}
             </button>
             {onPanicFade && (
               <button
@@ -267,12 +288,16 @@ export const TopTransportBar: React.FC<TopTransportBarProps> = ({
                 type="button"
                 className={`btn btn-sm transport-panic-btn ${panicActive ? "pulsing" : ""}`}
                 onClick={(e) => {
-                  e.currentTarget.blur();
+                  if (e.detail > 0) e.currentTarget.blur();
                   onPanicFade();
                 }}
                 disabled={!isPlaying && !panicActive}
-                title="Pânico: fade de emergência (Shift + Esc)"
-                aria-label="Pânico (fade de emergência)"
+                title={
+                  panicActive
+                    ? "Clique para parar imediatamente"
+                    : withShortcut("Pânico: fade de emergência", "panic_fade")
+                }
+                aria-label={panicActive ? "Parar imediatamente" : "Pânico (fade de emergência)"}
               >
                 <OctagonAlert size={13} />
                 <span>{panicActive ? "Parar agora" : "Pânico"}</span>
@@ -283,8 +308,9 @@ export const TopTransportBar: React.FC<TopTransportBarProps> = ({
                 id="btn-stage-lock"
                 type="button"
                 className={`btn btn-sm stage-lock-btn ${stageLocked ? "locked" : "btn-secondary"}`}
+                aria-pressed={stageLocked}
                 onClick={(e) => {
-                  e.currentTarget.blur();
+                  if (e.detail > 0) e.currentTarget.blur();
                   onToggleStageLock();
                 }}
                 title={stageLocked ? "Destravar controles de palco" : "Travar controles durante o show"}
@@ -304,12 +330,14 @@ export const TopTransportBar: React.FC<TopTransportBarProps> = ({
                 id="btn-transport-loop"
                 type="button"
                 className={`transport-btn ${loopRegion ? "loop-active" : ""}`}
+                aria-label="Repetir parte selecionada"
+                aria-pressed={loopRegion}
                 onClick={(e) => {
-                  e.currentTarget.blur();
+                  if (e.detail > 0) e.currentTarget.blur();
                   onToggleLoop();
                 }}
                 disabled={isLoadingAudio || !activeRegion}
-                title="Repetir parte selecionada"
+                title={withShortcut("Repetir parte selecionada", "loop")}
               >
                 <Repeat size={15} />
               </button>
@@ -317,7 +345,10 @@ export const TopTransportBar: React.FC<TopTransportBarProps> = ({
           </div>
 
           <div className="lcd-display">
-            <div className="lcd-cell">
+            <div
+              className="lcd-cell"
+              title={`Compasso atual · ${getShortcutKeys("bar_prev")} / ${getShortcutKeys("bar_next")}: 1 compasso · ${getShortcutKeys("bar_prev_4")} / ${getShortcutKeys("bar_next_4")}: 4 compassos`}
+            >
               <span className="lcd-label">Compasso</span>
               <span className="lcd-value amber">
                 {barStr}:{currentBarBeat.beat}
@@ -325,20 +356,14 @@ export const TopTransportBar: React.FC<TopTransportBarProps> = ({
             </div>
             <div className="lcd-divider" />
             <div className="lcd-cell">
-              <span className="lcd-label">Tempo</span>
+              <span className="lcd-label">Posição</span>
               <span className="lcd-value">{formatTime(currentTime)}</span>
             </div>
             <div className="lcd-divider" />
             <div className="lcd-cell">
               <span className="lcd-label">Andamento</span>
               <span className="lcd-value emerald">
-                {activeRegion
-                  ? Number.isInteger(activeRegion.target_bpm)
-                    ? activeRegion.target_bpm.toFixed(0)
-                    : Math.round(activeRegion.target_bpm).toFixed(0)
-                  : Number.isInteger(activeProject.average_bpm)
-                    ? activeProject.average_bpm.toFixed(0)
-                    : Math.round(activeProject.average_bpm).toFixed(0)}
+                {formatBpmLcd(activeRegion ? activeRegion.target_bpm : activeProject.average_bpm)}
               </span>
             </div>
             <div className="lcd-divider lcd-divider-timesig" />
@@ -367,12 +392,11 @@ export const TopTransportBar: React.FC<TopTransportBarProps> = ({
             id="btn-shortcuts-help"
             type="button"
             className="btn btn-secondary btn-icon"
-            style={{ width: 32, height: 32 }}
             onClick={(e) => {
-              e.currentTarget.blur();
+              if (e.detail > 0) e.currentTarget.blur();
               onOpenShortcuts();
             }}
-            title="Atalhos de teclado (? ou F1)"
+            title={withShortcut("Atalhos de teclado", "help")}
             aria-label="Atalhos de teclado"
           >
             <Keyboard size={14} />
@@ -409,19 +433,26 @@ export const TopTransportBar: React.FC<TopTransportBarProps> = ({
                 id="btn-master-rack-header"
                 type="button"
                 className={`btn btn-secondary btn-sm master-rack-btn ${masterRackEnabled ? "is-active" : ""}`}
+                aria-haspopup="dialog"
                 onClick={(e) => {
-                  e.currentTarget.blur();
+                  if (e.detail > 0) e.currentTarget.blur();
                   onOpenMasterRack();
                 }}
                 title={
                   masterRackEnabled
-                    ? "Master do Show (Ativo) — clique para abrir o rack de Master / Mix Bus"
-                    : "Abrir rack de Master / Mix Bus (Tape, EQ, Bus Comp, Multibanda, Limiter)"
+                    ? withShortcut(
+                        "Master Ativo — clique para abrir o painel Master (Fita & Estéreo, EQ, Compressor, Multibanda, Limiter)",
+                        "toggle_master_rack"
+                      )
+                    : withShortcut(
+                        "Abrir painel Master (Fita & Estéreo, EQ, Compressor, Multibanda, Limiter)",
+                        "toggle_master_rack"
+                      )
                 }
-                aria-label="Abrir Master"
+                aria-label="Abrir Master (Shift+M)"
               >
                 <span className={`rack-led mini ${masterRackEnabled ? "on" : ""}`} aria-hidden="true" />
-                <SlidersHorizontal size={13} />
+                <SlidersHorizontal size={14} />
                 <span className="btn-label-md">Master</span>
               </button>
             )}
@@ -431,8 +462,16 @@ export const TopTransportBar: React.FC<TopTransportBarProps> = ({
                   id="btn-reseparate-header"
                   type="button"
                   className="btn btn-secondary btn-sm"
-                  onClick={onOpenReseparate}
+                  onClick={(e) => {
+                    if (e.detail > 0) e.currentTarget.blur();
+                    onOpenReseparate();
+                  }}
                   disabled={isActiveProjectLocked || activeProject?.import_mode === "multitrack"}
+                  aria-label={
+                    activeProject?.import_mode === "single_unseparated"
+                      ? "Separar instrumentos desta música"
+                      : "Refazer separação dos instrumentos"
+                  }
                   title={
                     activeProject?.import_mode === "multitrack"
                       ? "VS importado já em faixas separadas"
@@ -443,15 +482,19 @@ export const TopTransportBar: React.FC<TopTransportBarProps> = ({
                           : "Refazer separação dos instrumentos"
                   }
                 >
-                  <RefreshCw size={13} />
+                  <RefreshCw size={14} />
                   <span className="btn-label-md">Separar</span>
                 </button>
                 <button
                   id="btn-export-header"
                   type="button"
                   className="btn btn-primary btn-sm"
-                  onClick={onOpenExportTab}
+                  onClick={(e) => {
+                    if (e.detail > 0) e.currentTarget.blur();
+                    onOpenExportTab();
+                  }}
                   disabled={isActiveProjectLocked}
+                  aria-label="Exportar arquivos de áudio"
                   title={
                     isActiveProjectLocked
                       ? "Aguarde a atualização dos instrumentos concluir"
@@ -469,3 +512,6 @@ export const TopTransportBar: React.FC<TopTransportBarProps> = ({
     </header>
   );
 };
+
+export const TopTransportBar = React.memo(TopTransportBarInner);
+TopTransportBar.displayName = "TopTransportBar";

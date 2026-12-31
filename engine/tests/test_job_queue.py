@@ -296,3 +296,64 @@ def test_separation_engine_none_uses_fast_lane():
     assert is_neural_engine(SeparationEngine.NONE) is False
     assert is_neural_engine(SeparationEngine.FAST_DSP) is False
     assert is_neural_engine(SeparationEngine.BS_ROFORMER_CASCADE) is True
+
+
+def test_playback_guard_ignores_idle_lease():
+    suspended: list[str] = []
+    fake_proc = MagicMock(spec=subprocess.Popen)
+    fake_proc.poll.return_value = None
+
+    ctrl = PlaybackGuardController(
+        lease_ttl_sec=5.0,
+        suspend_fn=lambda _p: (suspended.append("stop") or True),
+        resume_fn=lambda _p: True,
+        start_watchdog=False,
+    )
+    ctrl.register_worker("j_idle", fake_proc, sub_stage="separating")
+    assert ctrl.update_lease("c_idle", True, "idle") is False
+    assert suspended == []
+    assert ctrl.has_active_stage_or_playback_lease() is False
+
+
+def test_playback_guard_never_suspends_after_resume_before_terminate():
+    import threading
+
+    events: list[str] = []
+    fake_proc = MagicMock(spec=subprocess.Popen)
+    fake_proc.poll.return_value = None
+
+    ctrl = PlaybackGuardController(
+        lease_ttl_sec=5.0,
+        suspend_fn=lambda _p: (events.append("suspend") or True),
+        resume_fn=lambda _p: (events.append("resume") or True),
+        start_watchdog=False,
+    )
+    ctrl.register_worker("j_term", fake_proc, sub_stage="separating")
+    ctrl.update_lease("c_play", True, "playing")
+    assert events == ["suspend"]
+
+    # Mark terminating via resume_before_terminate, then try to suspend again via lease/stage update
+    ctrl.resume_before_terminate("j_term")
+    events.clear()
+    ctrl.update_worker_sub_stage("j_term", "separating")
+    ctrl.update_lease("c_play2", True, "playing")
+    assert "suspend" not in events
+
+
+def test_queued_cancel_invokes_cleanup_once_even_after_dequeue():
+    cleaned = 0
+
+    def _cleanup():
+        nonlocal cleaned
+        cleaned += 1
+
+    q = JobQueueManager(max_queue_depth=4, start_workers=False)
+    try:
+        q.enqueue("j_c1", "p_c1", "Cancel Race", "import", SeparationEngine.NONE, lambda *_: None, cleanup_cb=_cleanup)
+        # Simulate race where task was popped from deque and marked running before cancel arrived
+        task = q._lanes["fast"].popleft()
+        q.cancel_job("j_c1")
+        q._execute_task(task)
+        assert cleaned == 1
+    finally:
+        q.stop()

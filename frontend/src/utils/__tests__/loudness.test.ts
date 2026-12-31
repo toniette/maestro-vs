@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { computeShowTrimDb, formatLufsBadge, formatTrimDb } from "../loudness";
+import {
+  computeShowTrimDb,
+  formatLufsBadge,
+  formatTrimDb,
+  resolveProjectEffectiveLoudness,
+} from "../loudness";
 
 describe("loudness utils (exact parity with Python loudness.py)", () => {
   it("computes trim from target LUFS minus song LUFS plus manual offset", () => {
@@ -29,5 +34,39 @@ describe("loudness utils (exact parity with Python loudness.py)", () => {
     expect(formatTrimDb(-1.5)).toBe("-1,5 dB");
     expect(formatLufsBadge(-14.2, 0.2)).toBe("-14,2 LUFS · +0,2 dB");
     expect(formatLufsBadge(null)).toBe("Análise pendente");
+  });
+
+  it("resolves effective loudness preferring fresh processed, then raw, then last-known processed", () => {
+    expect(resolveProjectEffectiveLoudness(null)).toEqual({
+      loudnessLufs: null,
+      truePeakDb: null,
+    });
+    expect(
+      resolveProjectEffectiveLoudness({
+        loudness_lufs: -15.0,
+        true_peak_db: -0.5,
+        processed_loudness_lufs: -11.4,
+        processed_true_peak_db: 2.6,
+        processed_loudness_dirty: false,
+      })
+    ).toEqual({ loudnessLufs: -11.4, truePeakDb: 2.6 });
+    expect(
+      resolveProjectEffectiveLoudness({
+        loudness_lufs: -15.0,
+        true_peak_db: -0.5,
+        processed_loudness_lufs: -11.4,
+        processed_true_peak_db: 2.6,
+        processed_loudness_dirty: true,
+      })
+    ).toEqual({ loudnessLufs: -15.0, truePeakDb: -0.5 });
+    expect(
+      resolveProjectEffectiveLoudness({
+        loudness_lufs: null,
+        true_peak_db: null,
+        processed_loudness_lufs: -11.4,
+        processed_true_peak_db: 2.6,
+        processed_loudness_dirty: true,
+      })
+    ).toEqual({ loudnessLufs: -11.4, truePeakDb: 2.6 });
   });
 });

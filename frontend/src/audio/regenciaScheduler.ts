@@ -343,35 +343,38 @@ export function buildRegenciaScheduleWithResult(
 
   // --- PASS 2: Elastic Regular Spoken Cues ---
   const occupiedIntervals: Array<[number, number]> = pass1Reservations.map(([a, b]) => [a, b]);
-  const regularCues = cues
+  const regularEntries = cues
     .filter((c) => c.enabled && c.cue_kind !== "count_in" && (c.text || "").trim().length > 0)
+    .map((cue) => {
+      let tEvent: number;
+      let tSpeakRaw: number;
+      if (regions.length > 0) {
+        tEvent = barBeatToQuantTime(cue.event_bar, cue.event_beat, regions, false);
+        const evReg = regionForBar(cue.event_bar, regions);
+        const leadSec = cue.lead_beats * (60 / Math.max(30, evReg.target_bpm));
+        tSpeakRaw = tEvent - leadSec;
+      } else {
+        tEvent = cue.time_quant;
+        tSpeakRaw = cue.speak_time_quant;
+      }
+      return { cue, tEvent, tSpeakRaw };
+    })
     .sort((a, b) => {
-      if (a.speak_time_quant !== b.speak_time_quant) return a.speak_time_quant - b.speak_time_quant;
-      if (a.event_bar !== b.event_bar) return a.event_bar - b.event_bar;
-      if (a.event_beat !== b.event_beat) return a.event_beat - b.event_beat;
-      return a.id.localeCompare(b.id);
+      if (a.tSpeakRaw !== b.tSpeakRaw) return a.tSpeakRaw - b.tSpeakRaw;
+      if (a.cue.event_bar !== b.cue.event_bar) return a.cue.event_bar - b.cue.event_bar;
+      if (a.cue.event_beat !== b.cue.event_beat) return a.cue.event_beat - b.cue.event_beat;
+      return a.cue.id.localeCompare(b.cue.id);
     });
 
-  for (const cue of regularCues) {
-    let tEvent: number;
-    let tSpeakRaw: number;
-    if (regions.length > 0) {
-      tEvent = barBeatToQuantTime(cue.event_bar, cue.event_beat, regions, false);
-      const evReg = regionForBar(cue.event_bar, regions);
-      const leadSec = cue.lead_beats * (60 / Math.max(30, evReg.target_bpm));
-      tSpeakRaw = tEvent - leadSec;
-    } else {
-      tEvent = cue.time_quant;
-      tSpeakRaw = cue.speak_time_quant;
-    }
-
+  for (const { cue, tEvent, tSpeakRaw } of regularEntries) {
     if (tEvent >= totalLimit) continue;
-    // Dynamic lookahead loop suppression: silence forward cues targeting >= loopEndSec - 0.05 while looping
+    // Dynamic lookahead loop suppression: silence forward cues targeting >= loopEndSec - 0.05
+    // and loop-straddling pre-roll cues starting before loopStartSec - 0.005 while looping
     if (
       loopContext &&
       loopContext.active &&
       !loopContext.exiting &&
-      tEvent >= loopContext.loopEndSec - 0.05
+      (tEvent >= loopContext.loopEndSec - 0.05 || tSpeakRaw < loopContext.loopStartSec - 0.005)
     ) {
       continue;
     }

@@ -1,16 +1,32 @@
 import React, { useEffect, useId, useRef, useState } from "react";
 import { parseNumericUnitInput } from "../EditableSlider";
 import {
+  computeKeyboardKnobValue,
   describeArc,
+  DRAG_DEADZONE_PX,
+  END_ANGLE_DEG,
+  FULL_SCALE_DRAG_PX,
   KNOB_THEMES,
   normToAngleDeg,
   normToValue,
   polarToCartesian,
+  SHIFT_FINE_FACTOR,
+  START_ANGLE_DEG,
+  SWEEP_DEG,
+  TICK_INDICES,
   valueToNorm,
   type KnobAccent,
   type KnobScale,
   type PlateTone,
 } from "./RotaryKnob";
+import {
+  computeWheelNextValue,
+  consumeWheelTick,
+  createWheelAccumulator,
+  createWheelGestureCoalescer,
+  ensureRackBodyScrollTracker,
+  isRackBodyScrollLocked,
+} from "./knobWheel";
 
 export type CoaxialRingId = "inner" | "outer";
 
@@ -45,21 +61,46 @@ export interface CoaxialRingSpec {
 export interface CoaxialKnobProps {
   outer: CoaxialRingSpec;
   inner: CoaxialRingSpec;
-  knobStyle?: "ssl" | "manley" | "aphex";
+  knobStyle?: "ssl" | "aphex";
   plateTone?: PlateTone;
   size?: "md" | "lg" | "xl";
   disabled?: boolean;
 }
 
-const SWEEP_DEG = 270;
-const START_ANGLE_DEG = -135;
-const END_ANGLE_DEG = START_ANGLE_DEG + SWEEP_DEG;
-const TICK_INDICES = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
-const DRAG_DEADZONE_PX = 4;
-const FULL_SCALE_DRAG_PX = 150;
-const SHIFT_FINE_FACTOR = 0.15;
+function areCoaxialRingEqual(a: Readonly<CoaxialRingSpec>, b: Readonly<CoaxialRingSpec>): boolean {
+  return (
+    a.label === b.label &&
+    a.value === b.value &&
+    a.min === b.min &&
+    a.max === b.max &&
+    a.step === b.step &&
+    a.defaultValue === b.defaultValue &&
+    a.scale === b.scale &&
+    a.bipolar === b.bipolar &&
+    a.invertedArc === b.invertedArc &&
+    a.inactive === b.inactive &&
+    a.disabled === b.disabled &&
+    a.accent === b.accent &&
+    a.ariaLabel === b.ariaLabel &&
+    a.title === b.title
+  );
+}
 
-export const CoaxialKnob: React.FC<CoaxialKnobProps> = ({
+function areCoaxialKnobPropsEqual(
+  prev: Readonly<CoaxialKnobProps>,
+  next: Readonly<CoaxialKnobProps>
+): boolean {
+  return (
+    prev.knobStyle === next.knobStyle &&
+    prev.plateTone === next.plateTone &&
+    prev.size === next.size &&
+    prev.disabled === next.disabled &&
+    areCoaxialRingEqual(prev.outer, next.outer) &&
+    areCoaxialRingEqual(prev.inner, next.inner)
+  );
+}
+
+const CoaxialKnobInner: React.FC<CoaxialKnobProps> = ({
   outer,
   inner,
   knobStyle = "ssl",
@@ -71,14 +112,17 @@ export const CoaxialKnob: React.FC<CoaxialKnobProps> = ({
   const outerGradId = `cx-out-${uid}`;
   const innerGradId = `cx-in-${uid}`;
   const resolvedPlateTone: PlateTone =
-    plateToneProp ?? (knobStyle === "ssl" || knobStyle === "manley" ? "light" : "dark");
+    plateToneProp ?? (knobStyle === "ssl" ? "light" : "dark");
   const isLightPlate = resolvedPlateTone === "light";
 
   const [hoveredRing, setHoveredRing] = useState<CoaxialRingId | null>(null);
+  const [hoveredDisabled, setHoveredDisabled] = useState(false);
+  const [focusedRing, setFocusedRing] = useState<CoaxialRingId | null>(null);
   const [activeRing, setActiveRing] = useState<CoaxialRingId | null>(null);
   const [editingRing, setEditingRing] = useState<CoaxialRingId | null>(null);
   const [draftText, setDraftText] = useState("");
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const dialRef = useRef<HTMLDivElement | null>(null);
   const skipBlurRef = useRef(false);
   const editStartValueRef = useRef<{ ring: CoaxialRingId; value: number } | null>(null);
 
@@ -90,11 +134,72 @@ export const CoaxialKnob: React.FC<CoaxialKnobProps> = ({
     normAcc: number;
     dragging: boolean;
     startVal: number;
+    pendingDy: number;
+    lastFine: boolean;
+    emittedVal: number;
+    rafId: number | null;
   } | null>(null);
+  const escapeCleanupRef = useRef<(() => void) | null>(null);
+
+  const cancelCoaxRaf = (d: NonNullable<typeof dragRef.current>) => {
+    if (d.rafId !== null && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(d.rafId);
+      d.rafId = null;
+    }
+  };
+
+  const flushCoaxDelta = () => {
+    const d = dragRef.current;
+    if (!d) return;
+    cancelCoaxRaf(d);
+    if (!d.dragging || d.pendingDy === 0) return;
+    const dy = d.pendingDy;
+    d.pendingDy = 0;
+    const spec = d.ring === "inner" ? latestRef.current.inner : latestRef.current.outer;
+    const factor = d.lastFine ? SHIFT_FINE_FACTOR : 1.0;
+    d.normAcc = Math.max(0, Math.min(1, d.normAcc + (dy / FULL_SCALE_DRAG_PX) * factor));
+    const next = normToValue(
+      d.normAcc,
+      spec.min,
+      spec.max,
+      spec.step,
+      spec.scale ?? "linear"
+    );
+    if (Math.abs(next - d.emittedVal) > 1e-6) {
+      d.emittedVal = next;
+      spec.onChange(next);
+    }
+  };
 
   const getSpec = (ring: CoaxialRingId): CoaxialRingSpec => (ring === "inner" ? inner : outer);
   const isRingDisabled = (ring: CoaxialRingId): boolean =>
     disabled || Boolean(getSpec(ring).disabled);
+
+  const latestRef = useRef({ outer, inner, disabled });
+  latestRef.current = { outer, inner, disabled };
+
+  const wheelAccRef = useRef<{ outer: ReturnType<typeof createWheelAccumulator>; inner: ReturnType<typeof createWheelAccumulator> }>({
+    outer: createWheelAccumulator(),
+    inner: createWheelAccumulator(),
+  });
+  const wheelGesturesRef = useRef({
+    outer: createWheelGestureCoalescer(
+      () => latestRef.current.outer.onGestureStart?.(),
+      () => latestRef.current.outer.onGestureEnd?.()
+    ),
+    inner: createWheelGestureCoalescer(
+      () => latestRef.current.inner.onGestureStart?.(),
+      () => latestRef.current.inner.onGestureEnd?.()
+    ),
+  });
+
+  useEffect(() => {
+    return () => {
+      if (dragRef.current) cancelCoaxRaf(dragRef.current);
+      escapeCleanupRef.current?.();
+      escapeCleanupRef.current = null;
+    };
+  }, []);
 
   useEffect(() => {
     if (editingRing && inputRef.current) {
@@ -104,10 +209,87 @@ export const CoaxialKnob: React.FC<CoaxialKnobProps> = ({
   }, [editingRing]);
 
   useEffect(() => {
-    if (disabled && editingRing) {
+    if (editingRing && isRingDisabled(editingRing)) {
+      editStartValueRef.current = null;
       setEditingRing(null);
     }
-  }, [disabled, editingRing]);
+    if (hoveredRing && isRingDisabled(hoveredRing)) {
+      setHoveredRing(null);
+    }
+    if (focusedRing && isRingDisabled(focusedRing)) {
+      setFocusedRing(null);
+    }
+    const d = dragRef.current;
+    if (d && isRingDisabled(d.ring)) {
+      escapeCleanupRef.current?.();
+      escapeCleanupRef.current = null;
+      dragRef.current = null;
+      setActiveRing(null);
+      if (d.dragging) {
+        const spec = d.ring === "inner" ? latestRef.current.inner : latestRef.current.outer;
+        spec.onChange(d.startVal);
+        spec.onGestureCancel?.();
+      }
+    }
+  }, [disabled, outer.disabled, inner.disabled, editingRing, hoveredRing, focusedRing]);
+
+  // Cancel active drag and flush wheel gestures on unmount
+  useEffect(() => {
+    const wg = wheelGesturesRef.current;
+    return () => {
+      wg.outer.flush();
+      wg.inner.flush();
+      escapeCleanupRef.current?.();
+      escapeCleanupRef.current = null;
+      const d = dragRef.current;
+      dragRef.current = null;
+      if (d && d.dragging) {
+        const spec = d.ring === "inner" ? latestRef.current.inner : latestRef.current.outer;
+        spec.onChange(d.startVal);
+        spec.onGestureCancel?.();
+      }
+    };
+  }, []);
+
+  // Scroll-safe native non-passive wheel listener with ring hit-testing
+  useEffect(() => {
+    const el = dialRef.current;
+    if (!el) return;
+    const rackBody = ensureRackBodyScrollTracker(el);
+    const onWheel = (e: WheelEvent) => {
+      const cur = latestRef.current;
+      const rect = el.getBoundingClientRect();
+      const ring = resolveCoaxialRing(
+        e.clientX - (rect.left + rect.width * 0.5),
+        e.clientY - (rect.top + rect.height * 0.5),
+        rect.width * 0.5
+      );
+      const spec = ring === "inner" ? cur.inner : cur.outer;
+      if (cur.disabled || spec.disabled) return;
+      if (isRackBodyScrollLocked(rackBody)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const dir = consumeWheelTick(wheelAccRef.current[ring], e.deltaY, e.deltaMode);
+      if (dir === 0) return;
+      const next = computeWheelNextValue({
+        value: spec.value,
+        min: spec.min,
+        max: spec.max,
+        step: spec.step,
+        scale: spec.scale ?? "linear",
+        dir,
+        fine: e.shiftKey,
+      });
+      if (Math.abs(next - spec.value) > 1e-6) {
+        wheelGesturesRef.current[ring].touch();
+        spec.onChange(next);
+      }
+    };
+    el.addEventListener("wheel", onWheel, { passive: false });
+    return () => {
+      el.removeEventListener("wheel", onWheel);
+    };
+  }, []);
 
   const commitAtomic = (ring: CoaxialRingId, nextVal: number) => {
     if (isRingDisabled(ring)) return;
@@ -153,17 +335,40 @@ export const CoaxialKnob: React.FC<CoaxialKnobProps> = ({
   };
 
   const endDrag = (canceled: boolean) => {
+    escapeCleanupRef.current?.();
+    escapeCleanupRef.current = null;
     const d = dragRef.current;
+    if (!d) return;
+    if (!canceled) {
+      flushCoaxDelta();
+    } else {
+      cancelCoaxRaf(d);
+    }
     dragRef.current = null;
     setActiveRing(null);
-    if (!d || !d.dragging) return;
-    const spec = getSpec(d.ring);
+    if (!d.dragging) return;
+    const spec = d.ring === "inner" ? latestRef.current.inner : latestRef.current.outer;
     if (canceled) {
       spec.onChange(d.startVal);
       spec.onGestureCancel?.();
     } else {
       spec.onGestureEnd?.();
     }
+  };
+
+  const attachDragEscape = () => {
+    escapeCleanupRef.current?.();
+    const onWinKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape" && !ev.shiftKey && dragRef.current) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        endDrag(true);
+      }
+    };
+    window.addEventListener("keydown", onWinKeyDown, true);
+    escapeCleanupRef.current = () => {
+      window.removeEventListener("keydown", onWinKeyDown, true);
+    };
   };
 
   const cx = 42;
@@ -200,19 +405,15 @@ export const CoaxialKnob: React.FC<CoaxialKnobProps> = ({
   const outerCollarStops =
     knobStyle === "ssl"
       ? { a: "#d8dce0", b: "#9aa0a6", c: "#5e646b", stroke: "#2d3136" }
-      : knobStyle === "manley"
-        ? { a: "#e0be72", b: "#a17d38", c: "#523d16", stroke: "#2b1f0b" }
-        : { a: "#3a342e", b: "#1d1a16", c: "#0b0908", stroke: "#050403" };
+      : { a: "#3a342e", b: "#1d1a16", c: "#0b0908", stroke: "#050403" };
 
   const outerPointerColor = outer.inactive
     ? isLightPlate
-      ? "#6e7275"
-      : "#827560"
+      ? "#5c6064"
+      : "#a39885"
     : knobStyle === "ssl"
       ? "#181c20"
-      : knobStyle === "manley"
-        ? "#fff4d4"
-        : outerTheme.pointer ?? "#f5c570";
+      : outerTheme.pointer ?? "#f5c570";
 
   const innerPointerColor = inner.inactive
     ? isLightPlate
@@ -220,23 +421,35 @@ export const CoaxialKnob: React.FC<CoaxialKnobProps> = ({
       : "#8a7d68"
     : innerTheme.pointer ?? "#fff8eb";
 
-  const outerFocus = activeRing === "outer" || (!activeRing && hoveredRing === "outer");
-  const innerFocus = activeRing === "inner" || (!activeRing && hoveredRing === "inner");
+  const outerFocus =
+    !isRingDisabled("outer") &&
+    (activeRing === "outer" ||
+      (!activeRing && (hoveredRing === "outer" || focusedRing === "outer")));
+  const innerFocus =
+    !isRingDisabled("inner") &&
+    (activeRing === "inner" ||
+      (!activeRing && (hoveredRing === "inner" || focusedRing === "inner")));
   const bothDisabled = isRingDisabled("outer") && isRingDisabled("inner");
 
-  const outerTip =
-    outer.title ??
-    `${outer.label}: ${outer.formatDisplay(outer.value)} (anel externo) · Arraste ↑↓ · Duplo clique: digitar · Alt+Clique: padrão`;
-  const innerTip =
-    inner.title ??
-    `${inner.label}: ${inner.formatDisplay(inner.value)} (botão interno) · Arraste ↑↓ · Duplo clique: digitar · Alt+Clique: padrão`;
+  const outerDisabled = isRingDisabled("outer");
+  const innerDisabled = isRingDisabled("inner");
+  const outerTip = outerDisabled
+    ? outer.title ?? `${outer.label}: ${outer.formatDisplay(outer.value)} (anel externo)`
+    : outer.title ??
+      `${outer.label}: ${outer.formatDisplay(outer.value)} (anel externo) · Arraste ↑↓ · Duplo clique: digitar · Alt+Clique: padrão`;
+  const innerTip = innerDisabled
+    ? inner.title ?? `${inner.label}: ${inner.formatDisplay(inner.value)} (botão interno)`
+    : inner.title ??
+      `${inner.label}: ${inner.formatDisplay(inner.value)} (botão interno) · Arraste ↑↓ · Duplo clique: digitar · Alt+Clique: padrão`;
 
   const renderReadout = (ring: CoaxialRingId) => {
     const spec = getSpec(ring);
     const ringDisabled = isRingDisabled(ring);
     const ringTheme = ring === "inner" ? innerTheme : outerTheme;
     const isEditing = editingRing === ring;
-    const isFocused = activeRing === ring || (!activeRing && hoveredRing === ring);
+    const isFocused =
+      activeRing === ring ||
+      (!activeRing && (hoveredRing === ring || focusedRing === ring));
     const norm = ring === "inner" ? innerNorm : outerNorm;
 
     if (isEditing) {
@@ -244,6 +457,7 @@ export const CoaxialKnob: React.FC<CoaxialKnobProps> = ({
         <input
           ref={inputRef}
           type="text"
+          inputMode="decimal"
           className="coaxial-readout-input"
           aria-label={`Editar ${spec.ariaLabel ?? spec.label}`}
           value={draftText}
@@ -286,8 +500,31 @@ export const CoaxialKnob: React.FC<CoaxialKnobProps> = ({
         className={`coaxial-readout-pill ring-${ring} ${isFocused ? "is-ring-active" : ""} ${
           spec.inactive ? "is-inactive" : ""
         } ${ringDisabled ? "is-disabled" : ""}`}
-        onPointerEnter={() => !activeRing && setHoveredRing(ring)}
-        onPointerLeave={() => !activeRing && setHoveredRing(null)}
+        onPointerEnter={() => {
+          if (!activeRing && !ringDisabled) setHoveredRing(ring);
+        }}
+        onPointerLeave={() => {
+          if (!activeRing) setHoveredRing(null);
+        }}
+        onFocus={() => {
+          if (!ringDisabled) setFocusedRing(ring);
+        }}
+        onBlur={() => {
+          setFocusedRing((prev) => (prev === ring ? null : prev));
+        }}
+        onClick={(e) => {
+          e.stopPropagation();
+          if (ringDisabled) return;
+          if (e.altKey) {
+            e.preventDefault();
+            commitAtomic(ring, spec.defaultValue);
+            return;
+          }
+          if (e.detail >= 2) {
+            e.preventDefault();
+            openInlineEdit(ring);
+          }
+        }}
         onDoubleClick={(e) => {
           e.stopPropagation();
           e.preventDefault();
@@ -295,25 +532,36 @@ export const CoaxialKnob: React.FC<CoaxialKnobProps> = ({
         }}
         onKeyDown={(e) => {
           if (ringDisabled) return;
-          const mult = e.shiftKey ? 0.2 : 1;
           const scale = spec.scale ?? "linear";
           if (e.key === "ArrowUp" || e.key === "ArrowRight") {
             e.preventDefault();
             e.stopPropagation();
             commitAtomic(
               ring,
-              scale === "log"
-                ? normToValue(norm + 0.02 * mult, spec.min, spec.max, spec.step, scale)
-                : spec.value + spec.step * mult
+              computeKeyboardKnobValue({
+                value: spec.value,
+                min: spec.min,
+                max: spec.max,
+                step: spec.step,
+                scale,
+                dir: 1,
+                fine: e.shiftKey,
+              })
             );
           } else if (e.key === "ArrowDown" || e.key === "ArrowLeft") {
             e.preventDefault();
             e.stopPropagation();
             commitAtomic(
               ring,
-              scale === "log"
-                ? normToValue(norm - 0.02 * mult, spec.min, spec.max, spec.step, scale)
-                : spec.value - spec.step * mult
+              computeKeyboardKnobValue({
+                value: spec.value,
+                min: spec.min,
+                max: spec.max,
+                step: spec.step,
+                scale,
+                dir: -1,
+                fine: e.shiftKey,
+              })
             );
           } else if (e.key === "PageUp") {
             e.preventDefault();
@@ -387,15 +635,34 @@ export const CoaxialKnob: React.FC<CoaxialKnobProps> = ({
       </div>
 
       <div
+        ref={dialRef}
         className={`coaxial-dial ${activeRing ? `dragging-${activeRing}` : ""} ${
           hoveredRing ? `hover-${hoveredRing}` : ""
-        }`}
+        } ${hoveredDisabled ? "hover-disabled" : ""}`}
         title={hoveredRing === "inner" ? innerTip : outerTip}
+        onDoubleClick={(e) => {
+          if (bothDisabled) return;
+          e.stopPropagation();
+          e.preventDefault();
+          const rect = e.currentTarget.getBoundingClientRect();
+          const ring = resolveCoaxialRing(
+            e.clientX - (rect.left + rect.width * 0.5),
+            e.clientY - (rect.top + rect.height * 0.5),
+            rect.width * 0.5
+          );
+          if (isRingDisabled(ring)) return;
+          dragRef.current = null;
+          setActiveRing(null);
+          openInlineEdit(ring);
+        }}
         onPointerLeave={() => {
-          if (!dragRef.current) setHoveredRing(null);
+          if (!dragRef.current) {
+            setHoveredRing(null);
+            setHoveredDisabled(false);
+          }
         }}
         onPointerDown={(e) => {
-          if (bothDisabled || e.button !== 0) return;
+          if (bothDisabled || e.button !== 0 || dragRef.current) return;
           e.stopPropagation();
           const rect = e.currentTarget.getBoundingClientRect();
           const ring = resolveCoaxialRing(
@@ -412,13 +679,17 @@ export const CoaxialKnob: React.FC<CoaxialKnobProps> = ({
           }
           if (e.detail >= 2) {
             e.preventDefault();
-            dragRef.current = null;
             openInlineEdit(ring);
             return;
           }
-          e.currentTarget.setPointerCapture(e.pointerId);
+          try {
+            e.currentTarget.setPointerCapture(e.pointerId);
+          } catch {
+            // Pointer capture can throw on synthetic or detached pointers
+          }
           setActiveRing(ring);
           setHoveredRing(ring);
+          setHoveredDisabled(false);
           dragRef.current = {
             ring,
             pointerId: e.pointerId,
@@ -427,7 +698,12 @@ export const CoaxialKnob: React.FC<CoaxialKnobProps> = ({
             normAcc: ring === "inner" ? innerNorm : outerNorm,
             dragging: false,
             startVal: spec.value,
+            pendingDy: 0,
+            lastFine: false,
+            emittedVal: spec.value,
+            rafId: null,
           };
+          attachDragEscape();
         }}
         onPointerMove={(e) => {
           const d = dragRef.current;
@@ -438,10 +714,16 @@ export const CoaxialKnob: React.FC<CoaxialKnobProps> = ({
               e.clientY - (rect.top + rect.height * 0.5),
               rect.width * 0.5
             );
-            setHoveredRing(ring);
+            const ringOff = isRingDisabled(ring);
+            setHoveredDisabled(ringOff);
+            setHoveredRing(ringOff ? null : ring);
             return;
           }
           if (d.pointerId !== e.pointerId) return;
+          if (isRingDisabled(d.ring)) {
+            endDrag(true);
+            return;
+          }
           e.stopPropagation();
           const spec = getSpec(d.ring);
           if (!d.dragging) {
@@ -452,17 +734,16 @@ export const CoaxialKnob: React.FC<CoaxialKnobProps> = ({
           }
           const dy = d.lastY - e.clientY;
           d.lastY = e.clientY;
-          const factor = e.shiftKey ? SHIFT_FINE_FACTOR : 1.0;
-          d.normAcc = Math.max(0, Math.min(1, d.normAcc + (dy / FULL_SCALE_DRAG_PX) * factor));
-          const next = normToValue(
-            d.normAcc,
-            spec.min,
-            spec.max,
-            spec.step,
-            spec.scale ?? "linear"
-          );
-          if (Math.abs(next - spec.value) > 1e-6) {
-            spec.onChange(next);
+          d.pendingDy += dy;
+          d.lastFine = e.shiftKey;
+          if (typeof requestAnimationFrame === "function") {
+            if (d.rafId === null) {
+              d.rafId = requestAnimationFrame(() => {
+                if (dragRef.current === d) flushCoaxDelta();
+              });
+            }
+          } else {
+            flushCoaxDelta();
           }
         }}
         onPointerUp={(e) => {
@@ -472,11 +753,19 @@ export const CoaxialKnob: React.FC<CoaxialKnobProps> = ({
           if (e.currentTarget.hasPointerCapture(e.pointerId)) {
             e.currentTarget.releasePointerCapture(e.pointerId);
           }
+          if (e.pointerType === "touch") {
+            setHoveredRing(null);
+            setHoveredDisabled(false);
+          }
           endDrag(false);
         }}
         onPointerCancel={(e) => {
           const d = dragRef.current;
           if (!d || d.pointerId !== e.pointerId) return;
+          if (e.pointerType === "touch") {
+            setHoveredRing(null);
+            setHoveredDisabled(false);
+          }
           endDrag(true);
         }}
         onLostPointerCapture={() => {
@@ -489,12 +778,24 @@ export const CoaxialKnob: React.FC<CoaxialKnobProps> = ({
       >
         <svg viewBox="0 0 84 84" width="100%" height="100%" aria-hidden="true">
           <defs>
-            <radialGradient id={outerGradId} cx="34%" cy="28%" r="72%">
+            <radialGradient
+              id={outerGradId}
+              gradientUnits="userSpaceOnUse"
+              cx={cx - 8}
+              cy={cy - 10}
+              r={rOuterCollar * 1.65}
+            >
               <stop offset="0%" stopColor={outerCollarStops.a} />
               <stop offset="58%" stopColor={outerCollarStops.b} />
               <stop offset="100%" stopColor={outerCollarStops.c} />
             </radialGradient>
-            <radialGradient id={innerGradId} cx="34%" cy="26%" r="72%">
+            <radialGradient
+              id={innerGradId}
+              gradientUnits="userSpaceOnUse"
+              cx={cx - 5}
+              cy={cy - 6}
+              r={rInnerCap * 1.65}
+            >
               <stop offset="0%" stopColor={inner.inactive ? "#5c5953" : innerTheme.capLight} />
               <stop offset="58%" stopColor={inner.inactive ? "#383531" : innerTheme.capMid} />
               <stop offset="100%" stopColor={inner.inactive ? "#1d1b18" : innerTheme.capDark} />
@@ -578,9 +879,7 @@ export const CoaxialKnob: React.FC<CoaxialKnobProps> = ({
               stroke={
                 knobStyle === "ssl"
                   ? "rgba(255,255,255,0.28)"
-                  : knobStyle === "manley"
-                    ? "rgba(255,240,195,0.3)"
-                    : "rgba(209,165,92,0.32)"
+                  : "rgba(209,165,92,0.32)"
               }
               strokeWidth={3.6}
               strokeDasharray="2.4 2.45"
@@ -592,9 +891,13 @@ export const CoaxialKnob: React.FC<CoaxialKnobProps> = ({
               width={4.6}
               height={11.0}
               rx={1.4}
-              fill={outer.inactive ? "#7e7971" : outerPointerColor}
-              stroke={isLightPlate && knobStyle === "ssl" ? "rgba(255,255,255,0.5)" : "rgba(0,0,0,0.45)"}
-              strokeWidth={0.7}
+              fill={outerPointerColor}
+              stroke={
+                knobStyle === "ssl"
+                  ? "rgba(255,255,255,0.65)"
+                  : "rgba(0,0,0,0.65)"
+              }
+              strokeWidth={0.75}
             />
           </g>
 
@@ -644,17 +947,6 @@ export const CoaxialKnob: React.FC<CoaxialKnobProps> = ({
               stroke={innerFocus ? "#fff4d6" : "rgba(0,0,0,0.68)"}
               strokeWidth={innerFocus ? 1.8 : 1.05}
             />
-            {knobStyle === "manley" && (
-              <circle
-                cx={cx}
-                cy={cy}
-                r={rInnerCap - 1.2}
-                fill="none"
-                stroke="#e0be72"
-                strokeWidth={0.85}
-                opacity={0.7}
-              />
-            )}
             <line
               x1={cx}
               y1={cy - 4.0}
@@ -676,3 +968,6 @@ export const CoaxialKnob: React.FC<CoaxialKnobProps> = ({
     </div>
   );
 };
+
+export const CoaxialKnob = React.memo(CoaxialKnobInner, areCoaxialKnobPropsEqual);
+CoaxialKnob.displayName = "CoaxialKnob";

@@ -268,6 +268,10 @@ export function useBackgroundJobs(
         const next = jobsRef.current.filter((j) => j.job_id !== jobId);
         jobsRef.current = next;
         setJobs(next);
+        if (next.length === 0) {
+          isOpenRef.current = false;
+          setIsOpenState(false);
+        }
         setUnreadIds((cur) => {
           const copy = new Set(cur);
           copy.delete(jobId);
@@ -286,6 +290,10 @@ export function useBackgroundJobs(
       const next = jobsRef.current.filter(isJobActive);
       jobsRef.current = next;
       setJobs(next);
+      if (next.length === 0) {
+        isOpenRef.current = false;
+        setIsOpenState(false);
+      }
       setUnreadIds(new Set());
     } catch (err) {
       showToast(err instanceof Error ? err.message : "Não foi possível limpar a lista.", true);

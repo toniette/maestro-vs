@@ -13,6 +13,8 @@ import type {
 } from "../types";
 import { apiUrl } from "../api";
 import { getShortTrackName } from "../uiLabels";
+import { formatTrimDb } from "../utils/loudness";
+import { withShortcut } from "../utils/shortcuts";
 import { TrimPanel } from "./TrimPanel";
 
 interface ExportInspectorProps {
@@ -20,6 +22,7 @@ interface ExportInspectorProps {
   clickSettings: ClickSettings;
   trimSettings: TrimSettings;
   trimDirty: boolean;
+  clickDirty?: boolean;
   isSavingTrim: boolean;
   mixStates: Record<string, TrackMixState>;
   isSavingClick: boolean;
@@ -44,6 +47,7 @@ export const ExportInspector: React.FC<ExportInspectorProps> = ({
   clickSettings,
   trimSettings,
   trimDirty,
+  clickDirty = false,
   isSavingTrim,
   mixStates,
   isSavingClick,
@@ -105,9 +109,18 @@ export const ExportInspector: React.FC<ExportInspectorProps> = ({
 
     // Keep track_gains strictly as per-track fader volume (post-treatment)
     // and pass globalTrackTrimDb separately via global_trim_db
+    const GUIDE_IDS = new Set(["click", "regencia", "regencia_original"]);
     const gains: Record<string, number> = {};
+    const trackMono: Record<string, boolean> = {};
+    const trackPans: Record<string, number> = {};
     for (const [k, st] of Object.entries(mixStates)) {
       gains[k] = st.muted ? 0.0 : st.volume;
+      if (!GUIDE_IDS.has(k)) {
+        if (st.mono) trackMono[k] = true;
+        if (typeof st.pan === "number" && Math.abs(st.pan) > 1e-4) {
+          trackPans[k] = Math.max(-1, Math.min(1, st.pan));
+        }
+      }
     }
 
     onExport({
@@ -121,6 +134,8 @@ export const ExportInspector: React.FC<ExportInspectorProps> = ({
       include_vs_mix: includeVsMix,
       exclude_vocals_from_vs_mix: excludeVocalsFromMix,
       track_gains: gains,
+      track_mono: trackMono,
+      track_pans: trackPans,
       vs_trim_db: applyShowTrimOnExport ? showVsTrimDb : 0,
       global_trim_db: globalTrackTrimDb,
       apply_track_dsp: applyTrackDspOnExport,
@@ -130,9 +145,11 @@ export const ExportInspector: React.FC<ExportInspectorProps> = ({
     });
   };
 
+  const hasAnyOutput =
+    Object.values(selectedTracks).some(Boolean) || includeCombinedGuide || includeVsMix;
+
   return (
     <fieldset disabled={readOnly} className="readonly-fieldset">
-      <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
       {/* Click Configuration */}
       <div className="inspector-section">
         <div className="section-heading">
@@ -194,8 +211,8 @@ export const ExportInspector: React.FC<ExportInspectorProps> = ({
               <option value={4}>4 compassos</option>
             </select>
           </div>
-          <div className="field" style={{ justifyContent: "flex-end" }}>
-            <label className="checkbox-row">
+          <div className="field" style={{ justifyContent: "center", paddingTop: 18 }}>
+            <label className="checkbox-row" style={{ padding: 0 }}>
               <span>Marcar tempo 1</span>
               <input
                 type="checkbox"
@@ -210,12 +227,14 @@ export const ExportInspector: React.FC<ExportInspectorProps> = ({
 
         <button
           id="btn-apply-click"
-          className="btn btn-secondary"
+          type="button"
+          className={`btn ${clickDirty ? "btn-primary" : "btn-secondary"}`}
           disabled={isSavingClick}
           onClick={onApplyClick}
+          title={withShortcut("Atualizar faixa de Click", "save_all")}
         >
-          <RefreshCw size={14} />
-          {isSavingClick ? "Atualizando Click..." : "Atualizar Faixa de Click"}
+          <RefreshCw size={14} className={isSavingClick ? "spin" : ""} />
+          {isSavingClick ? "Atualizando Click..." : clickDirty ? "Aplicar Alterações do Click" : "Atualizar Faixa de Click"}
         </button>
       </div>
 
@@ -225,6 +244,7 @@ export const ExportInspector: React.FC<ExportInspectorProps> = ({
         trimSettings={trimSettings}
         clickSettings={clickSettings}
         dirty={trimDirty}
+        clickDirty={clickDirty}
         isSaving={isSavingTrim}
         readOnly={readOnly}
         onChangeTrim={onChangeTrimSettings}
@@ -244,50 +264,53 @@ export const ExportInspector: React.FC<ExportInspectorProps> = ({
           Entrada: {project.lead_in_bars ?? project.count_in_bars} comp. (
           {project.announcement_bars ?? 0} anúncio + {project.config.click.count_in_bars} cont.
           {(project.extra_head_beats ?? 0) > 0 ? ` + ${project.extra_head_beats}t margem` : ""}) ·
-          Duração final: {project.total_duration_sec.toFixed(1)}s
+          Duração final: {project.total_duration_sec.toFixed(1).replace(".", ",")}s
           {project.click_stop_sample != null && (
-            <> · Click até {(project.click_stop_sample / (project.sample_rate || 44100)).toFixed(1)}s</>
+            <> · Click até {(project.click_stop_sample / (project.sample_rate || 44100)).toFixed(1).replace(".", ",")}s</>
           )}
+        </div>
+
+        <div className="field">
+          <label>Ganho Global por Faixa</label>
+          <select
+            className="select input-mono"
+            value={globalTrackTrimDb}
+            onChange={(e) => onChangeGlobalTrackTrimDb?.(parseInt(e.target.value, 10))}
+            title="Aplicado individualmente em cada faixa (não no Master)"
+          >
+            {[0, -3, -6, -9, -12, -15, -18, -24].map((db) => (
+              <option key={db} value={db}>
+                {db === 0 ? "0 dB" : `${db} dB`}
+              </option>
+            ))}
+          </select>
         </div>
 
         <div className="field-grid">
           <div className="field">
-            <label>Ganho Global por Faixa</label>
-            <select
-              className="select input-mono"
-              value={globalTrackTrimDb}
-              onChange={(e) => onChangeGlobalTrackTrimDb?.(parseInt(e.target.value, 10))}
-              title="Aplicado individualmente em cada faixa (não no Master)"
-            >
-              {[0, -3, -6, -9, -12, -15, -18, -24].map((db) => (
-                <option key={db} value={db}>
-                  {db === 0 ? "0dB" : `${db}dB`}
-                </option>
-              ))}
-            </select>
-          </div>
-          <div className="field">
             <label>Taxa (Hz)</label>
             <select
               className="select input-mono"
+              title="Taxa de amostragem dos arquivos exportados"
               value={sampleRate}
               onChange={(e) => setSampleRate(parseInt(e.target.value, 10))}
             >
-              <option value={44100}>44.1 kHz</option>
-              <option value={48000}>48.0 kHz</option>
+              <option value={44100}>44,1 kHz</option>
+              <option value={48000}>48,0 kHz</option>
             </select>
           </div>
-        </div>
-        <div className="field">
-          <label>Resolução</label>
-          <select
-            className="select input-mono"
-            value={bitDepth}
-            onChange={(e) => setBitDepth(parseInt(e.target.value, 10))}
-          >
-            <option value={24}>24-bit WAV</option>
-            <option value={16}>16-bit WAV</option>
-          </select>
+          <div className="field">
+            <label>Resolução</label>
+            <select
+              className="select input-mono"
+              title="Profundidade de bits dos arquivos WAV"
+              value={bitDepth}
+              onChange={(e) => setBitDepth(parseInt(e.target.value, 10))}
+            >
+              <option value={24}>24-bit WAV</option>
+              <option value={16}>16-bit WAV</option>
+            </select>
+          </div>
         </div>
 
         <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
@@ -346,7 +369,7 @@ export const ExportInspector: React.FC<ExportInspectorProps> = ({
           </label>
           {showMasterChain?.enabled && (
             <label className="checkbox-row">
-              <span>Aplicar Master do Show apenas em 10_VS_Mix_Sem_Click.wav</span>
+              <span>Aplicar Master do Show apenas no mix da banda sem Click</span>
               <input
                 type="checkbox"
                 checked={applyShowMasterOnExport}
@@ -357,7 +380,7 @@ export const ExportInspector: React.FC<ExportInspectorProps> = ({
           {showVsTrimDb !== 0 && (
             <label className="checkbox-row">
               <span>
-                Aplicar ajuste de volume do show ({showVsTrimDb > 0 ? `+${showVsTrimDb.toFixed(1)}` : showVsTrimDb.toFixed(1)} dB)
+                Aplicar ajuste de volume do show ({formatTrimDb(showVsTrimDb)})
               </span>
               <input
                 type="checkbox"
@@ -371,8 +394,14 @@ export const ExportInspector: React.FC<ExportInspectorProps> = ({
         {window.maestroDesktop ? (
           <button
             id="btn-export-folder"
+            type="button"
             className="btn btn-primary"
-            disabled={isExporting}
+            disabled={isExporting || !hasAnyOutput}
+            title={
+              hasAnyOutput
+                ? "Escolher pasta de destino e exportar arquivos WAV"
+                : "Selecione ao menos uma faixa ou mix para exportar"
+            }
             onClick={() => void triggerExport(true)}
           >
             <FolderOpen size={15} />
@@ -381,8 +410,14 @@ export const ExportInspector: React.FC<ExportInspectorProps> = ({
         ) : (
           <button
             id="btn-export-zip"
+            type="button"
             className="btn btn-primary"
-            disabled={isExporting}
+            disabled={isExporting || !hasAnyOutput}
+            title={
+              hasAnyOutput
+                ? "Gerar e baixar pacote ZIP com todos os arquivos WAV selecionados"
+                : "Selecione ao menos uma faixa ou mix para exportar"
+            }
             onClick={() => void triggerExport(false)}
           >
             <Download size={15} />
@@ -402,7 +437,7 @@ export const ExportInspector: React.FC<ExportInspectorProps> = ({
               gap: 6,
             }}
           >
-            <div style={{ display: "flex", alignItems: "center", gap: 6, color: "#6ee7b7", fontWeight: 700, fontSize: 12 }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 6, color: "var(--ok-text)", fontWeight: 700, fontSize: 12 }}>
               <CheckCircle2 size={14} /> {lastExport.files.length} arquivos exportados!
             </div>
             <div style={{ fontSize: 11, color: "var(--text-secondary)", fontFamily: "var(--font-mono)" }}>
@@ -420,6 +455,7 @@ export const ExportInspector: React.FC<ExportInspectorProps> = ({
             )}
             {!lastExport.is_zip && window.maestroDesktop && (
               <button
+                type="button"
                 className="btn btn-emerald btn-sm"
                 onClick={() => void window.maestroDesktop?.openFolder(lastExport.path)}
               >
@@ -428,7 +464,6 @@ export const ExportInspector: React.FC<ExportInspectorProps> = ({
             )}
           </div>
         )}
-      </div>
       </div>
     </fieldset>
   );

@@ -1,6 +1,6 @@
 export const METER_PROCESSOR_NAME = "maestro-meter-processor";
 
-const WORKLET_SOURCE = `
+export const METER_WORKLET_SOURCE = `
 class MaestroMeterProcessor extends AudioWorkletProcessor {
   constructor() {
     super();
@@ -10,9 +10,19 @@ class MaestroMeterProcessor extends AudioWorkletProcessor {
     this.sumSqR = 0;
     this.sampleCount = 0;
     this.reportInterval = Math.max(256, Math.round(sampleRate / 60));
+    this.disposed = false;
+    this.sentSilence = false;
+
+    this.port.onmessage = (e) => {
+      const msg = e.data;
+      if (msg && msg.type === "dispose") {
+        this.disposed = true;
+      }
+    };
   }
 
   process(inputs) {
+    if (this.disposed) return false;
     const input = inputs[0];
     if (!input || input.length === 0) {
       return true;
@@ -31,7 +41,7 @@ class MaestroMeterProcessor extends AudioWorkletProcessor {
 
     for (let i = 0; i < len; i++) {
       const l = chL[i];
-      const r = chR ? chR[i] : l;
+      const r = chR && i < chR.length ? chR[i] : l;
       const al = l < 0 ? -l : l;
       const ar = r < 0 ? -r : r;
       if (al > pL) pL = al;
@@ -48,12 +58,16 @@ class MaestroMeterProcessor extends AudioWorkletProcessor {
 
     if (this.sampleCount >= this.reportInterval) {
       const n = this.sampleCount;
-      this.port.postMessage({
-        peakL: pL,
-        peakR: pR,
-        rmsL: Math.sqrt(sL / n),
-        rmsR: Math.sqrt(sR / n),
-      });
+      const isSilent = pL === 0 && pR === 0 && sL === 0 && sR === 0;
+      if (!isSilent || !this.sentSilence) {
+        this.port.postMessage({
+          peakL: pL,
+          peakR: pR,
+          rmsL: Math.sqrt(sL / n),
+          rmsR: Math.sqrt(sR / n),
+        });
+        this.sentSilence = isSilent;
+      }
       this.peakL = 0;
       this.peakR = 0;
       this.sumSqL = 0;
@@ -68,6 +82,6 @@ registerProcessor("${METER_PROCESSOR_NAME}", MaestroMeterProcessor);
 `;
 
 export function createMeterWorkletBlobUrl(): string {
-  const blob = new Blob([WORKLET_SOURCE], { type: "application/javascript" });
+  const blob = new Blob([METER_WORKLET_SOURCE], { type: "application/javascript" });
   return URL.createObjectURL(blob);
 }

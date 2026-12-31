@@ -78,6 +78,17 @@ export function SteppedSwitchButton<T extends string>({
         e.stopPropagation();
         handleStep(-1);
       }}
+      onKeyDown={(e) => {
+        if (e.key === "ArrowRight") {
+          e.preventDefault();
+          e.stopPropagation();
+          handleStep(1);
+        } else if (e.key === "ArrowLeft") {
+          e.preventDefault();
+          e.stopPropagation();
+          handleStep(-1);
+        }
+      }}
     >
       <span className="rack-stepped-top">
         {icon && <span className="rack-stepped-icon">{icon}</span>}

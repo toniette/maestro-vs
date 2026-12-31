@@ -283,7 +283,7 @@ export interface ProjectMap {
 
 export type TrackInsertId = "polish" | "eq" | "gate" | "comp";
 export type MasterInsertId = "tape" | "eq" | "buscomp" | "multiband";
-export type EqFilterSlope = "6db" | "12db" | "lr12" | "18db" | "24db" | "lr24";
+export type EqFilterSlope = "6db" | "12db" | "lr12" | "18db" | "24db" | "lr24" | "36db" | "48db";
 export type EqBandFilterType = "bell" | "low_shelf" | "high_shelf" | "notch";
 export type EqSatMode = "tube" | "transistor";
 
@@ -307,10 +307,13 @@ export interface PolimentoParams {
 
 export interface EqParams {
   enabled: boolean;
+  hpf_enabled?: boolean;
   hpf_hz: number;
   hpf_slope?: EqFilterSlope;
+  lpf_enabled?: boolean;
   lpf_hz: number;
   lpf_slope?: EqFilterSlope;
+  sat_enabled?: boolean;
   sat_drive?: number;
   sat_mode?: EqSatMode;
   auto_makeup?: boolean;
@@ -350,10 +353,13 @@ export interface TrackDspSettings {
 
 export interface MasterEqParams {
   enabled: boolean;
+  hpf_enabled?: boolean;
   hpf_hz: number;
   hpf_slope?: EqFilterSlope;
+  lpf_enabled?: boolean;
   lpf_hz: number;
   lpf_slope?: EqFilterSlope;
+  sat_enabled?: boolean;
   sat_drive?: number;
   sat_mode?: EqSatMode;
   auto_makeup?: boolean;
@@ -373,6 +379,7 @@ export interface MasterTapeParams {
   drive: number;
   tone: number;
   width: number;
+  mono_bass_enabled?: boolean;
   mono_bass_hz: number;
   auto_makeup?: boolean;
 }
@@ -384,6 +391,7 @@ export interface MasterBusCompParams {
   attack_ms: number;
   release_ms: number;
   makeup_db: number;
+  sc_hpf_enabled?: boolean;
   sc_hpf_hz: number;
   mix: number;
   auto_makeup?: boolean;
@@ -399,9 +407,11 @@ export interface MasterChainSettings {
   mb_enabled: boolean;
   mb_auto_makeup?: boolean;
   mb_f_low_hz: number;
+  mb_f_mid_hz?: number;
   mb_f_high_hz: number;
   band_low: MasterBandParams;
   band_mid: MasterBandParams;
+  band_high_mid?: MasterBandParams;
   band_high: MasterBandParams;
   limiter_enabled: boolean;
   limiter_ceiling_dbtp: number;
@@ -523,6 +533,7 @@ export interface ShowPlan {
   updated_at: string;
   master_volume: number;
   target_lufs?: number | null;
+  target_lufs_saved?: number | null;
   auto_advance?: boolean;
   auto_advance_countdown_sec?: number;
   keep_guides_on_panic?: boolean;
@@ -541,6 +552,8 @@ export interface ExportRequest {
   include_vs_mix: boolean;
   exclude_vocals_from_vs_mix: boolean;
   track_gains: Record<string, number>;
+  track_mono?: Record<string, boolean>;
+  track_pans?: Record<string, number>;
   vs_trim_db?: number;
   global_trim_db?: number;
   apply_track_dsp?: boolean;

@@ -5,9 +5,13 @@ use dsp_core::channel_strip::ChannelStripCore;
 use dsp_core::contract::{
     master_idx, strip_idx, MASTER_PARAM_DEFAULTS, STRIP_PARAM_DEFAULTS,
 };
-use dsp_core::filters::{lin_to_db, Lr4Crossover3Band};
+use dsp_core::filters::{fast_tanh, lin_to_db, Biquad64, Lr4Crossover4Band};
 use dsp_core::master_bus::MasterBusCore;
 use dsp_core::room_ir::{generate_room_ir, room_ir_frame_count};
+use dsp_core::{
+    maestro_master_free, maestro_master_new, maestro_master_process, maestro_strip_free,
+    maestro_strip_new, maestro_strip_process,
+};
 
 #[test]
 fn lr4_crossover_unity_flatness_within_005_db() {
@@ -17,7 +21,7 @@ fn lr4_crossover_unity_flatness_within_005_db() {
         3500.0, 6000.0, 10000.0, 16000.0, 20000.0,
     ];
     for &f in &freqs {
-        let mut xover = Lr4Crossover3Band::new(sr, 200.0, 2500.0);
+        let mut xover = Lr4Crossover4Band::new(sr, 160.0, 800.0, 3500.0);
         // Measure over an exact integer number of cycles after settling
         let warmup = (sr * 0.25) as usize;
         let cycles = (f * 0.25).ceil().max(10.0);
@@ -27,8 +31,8 @@ fn lr4_crossover_unity_flatness_within_005_db() {
         let mut out_sq = 0.0_f64;
         for i in 0..total {
             let x = (2.0 * PI * f * i as f64 / sr).sin();
-            let (lo, mid, hi) = xover.process(x);
-            let y = lo + mid + hi;
+            let (lo, lmid, hmid, hi) = xover.process(x);
+            let y = lo + lmid + hmid + hi;
             if i >= warmup {
                 in_sq += x * x;
                 out_sq += y * y;
@@ -38,6 +42,35 @@ fn lr4_crossover_unity_flatness_within_005_db() {
         assert!(
             delta_db.abs() <= 0.05,
             "LR4 unity flatness violated at {f} Hz: {delta_db:.6} dB"
+        );
+    }
+
+    // Verify each of the 4 bands isolates its target test tone cleanly
+    let band_cases = [(80.0_f64, 0usize), (400.0, 1), (1800.0, 2), (8000.0, 3)];
+    for (tone_hz, expected_band) in band_cases {
+        let mut xover = Lr4Crossover4Band::new(sr, 160.0, 800.0, 3500.0);
+        let warmup = (sr * 0.2) as usize;
+        let meas = (sr * 0.1) as usize;
+        let mut sq = [0.0_f64; 4];
+        for i in 0..(warmup + meas) {
+            let x = (2.0 * PI * tone_hz * i as f64 / sr).sin();
+            let (b0, b1, b2, b3) = xover.process(x);
+            if i >= warmup {
+                sq[0] += b0 * b0;
+                sq[1] += b1 * b1;
+                sq[2] += b2 * b2;
+                sq[3] += b3 * b3;
+            }
+        }
+        let max_idx = sq
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
+            .unwrap()
+            .0;
+        assert_eq!(
+            max_idx, expected_band,
+            "Tone {tone_hz} Hz expected dominant band {expected_band}, got {max_idx} ({sq:?})"
         );
     }
 }
@@ -444,9 +477,9 @@ fn measure_sine_gain_db(strip: &mut ChannelStripCore, sr: u32, freq_hz: f64) -> 
 fn eq_filter_slopes_shelves_and_notch() {
     let sr = 48000_u32;
 
-    // 1) HPF at 200 Hz evaluated at 50 Hz: steeper slopes attenuate significantly more
-    let mut hpf_gains = [0.0_f64; 6];
-    for slope in 0..6 {
+    // 1) HPF at 200 Hz evaluated at 50 Hz: steeper slopes attenuate significantly more (0..=7 incl. 36 & 48dB/oct)
+    let mut hpf_gains = [0.0_f64; 8];
+    for slope in 0..8 {
         let mut s = ChannelStripCore::new(sr);
         let mut p = STRIP_PARAM_DEFAULTS;
         p[strip_idx::ENABLED] = 1.0;
@@ -462,8 +495,24 @@ fn eq_filter_slopes_shelves_and_notch() {
     assert!(hpf_gains[3] < hpf_gains[1] - 8.0, "18dB HPF not steeper than 12dB: {hpf_gains:?}");
     assert!(hpf_gains[4] < hpf_gains[3] - 8.0, "24dB HPF not steeper than 18dB: {hpf_gains:?}");
     assert!(hpf_gains[5] < -44.0, "LR24 HPF expected < -44dB at 2 oct below cutoff: {}", hpf_gains[5]);
+    assert!(hpf_gains[7] < hpf_gains[4] - 15.0, "36dB HPF not steeper than 24dB: {hpf_gains:?}");
+    assert!(hpf_gains[6] < hpf_gains[7] - 15.0, "48dB HPF not steeper than 36dB: {hpf_gains:?}");
 
-    // 2) LPF at 1500 Hz evaluated at 6000 Hz: LR24 attenuates > 20 dB more than 6 dB
+    // Confirm 36 dB/oct and 48 dB/oct Butterworth HPF are ~-3.0 dB right at cutoff (200 Hz)
+    for (sc, label) in [(7.0, "36dB"), (6.0, "48dB")] {
+        let mut hpf_fc = ChannelStripCore::new(sr);
+        let mut p_fc = STRIP_PARAM_DEFAULTS;
+        p_fc[strip_idx::ENABLED] = 1.0;
+        p_fc[strip_idx::EQ_ENABLED] = 1.0;
+        p_fc[strip_idx::EQ_AUTO_MAKEUP] = 0.0;
+        p_fc[strip_idx::EQ_HPF_HZ] = 200.0;
+        p_fc[strip_idx::EQ_HPF_SLOPE] = sc;
+        hpf_fc.set_params(&p_fc);
+        let g_fc = measure_sine_gain_db(&mut hpf_fc, sr, 200.0);
+        assert!((g_fc - (-3.01)).abs() < 0.35, "{label} HPF at fc expected ~-3.01 dB, got {g_fc:.2}");
+    }
+
+    // 2) LPF at 1500 Hz evaluated at 6000 Hz: LR24, 36dB & 48dB attenuate sharply more than 6 dB
     let mut lpf_6 = ChannelStripCore::new(sr);
     let mut p_l6 = STRIP_PARAM_DEFAULTS;
     p_l6[strip_idx::ENABLED] = 1.0;
@@ -478,9 +527,23 @@ fn eq_filter_slopes_shelves_and_notch() {
     p_lr24[strip_idx::EQ_LPF_SLOPE] = 5.0;
     lpf_lr24.set_params(&p_lr24);
 
+    let mut lpf_36 = ChannelStripCore::new(sr);
+    let mut p_l36 = p_l6;
+    p_l36[strip_idx::EQ_LPF_SLOPE] = 7.0;
+    lpf_36.set_params(&p_l36);
+
+    let mut lpf_48 = ChannelStripCore::new(sr);
+    let mut p_l48 = p_l6;
+    p_l48[strip_idx::EQ_LPF_SLOPE] = 6.0;
+    lpf_48.set_params(&p_l48);
+
     let g_l6 = measure_sine_gain_db(&mut lpf_6, sr, 6000.0);
     let g_lr24 = measure_sine_gain_db(&mut lpf_lr24, sr, 6000.0);
+    let g_l36 = measure_sine_gain_db(&mut lpf_36, sr, 6000.0);
+    let g_l48 = measure_sine_gain_db(&mut lpf_48, sr, 6000.0);
     assert!(g_lr24 < g_l6 - 20.0, "LR24 LPF ({g_lr24:.2} dB) should be >20dB below 6dB ({g_l6:.2} dB)");
+    assert!(g_l36 < g_lr24 - 12.0, "36dB LPF ({g_l36:.2} dB) should be >12dB below LR24 ({g_lr24:.2} dB)");
+    assert!(g_l48 < g_l36 - 12.0, "48dB LPF ({g_l48:.2} dB) should be >12dB below 36dB ({g_l36:.2} dB)");
 
     // 3) Low Shelf (+6 dB @ 300 Hz) & High Shelf (+6 dB @ 3000 Hz)
     let mut ls = ChannelStripCore::new(sr);
@@ -629,7 +692,7 @@ fn master_tape_width_mono_bass_and_bus_comp_glue() {
     pbc[master_idx::BUS_COMP_MIX] = 1.0;
     assert_eq!(m_bc_flat.set_params(&pbc), 0);
     m_bc_flat.process(&loud_50, &loud_50, &mut ol, &mut or_);
-    let mut meters_flat = [0.0_f32; 6];
+    let mut meters_flat = [0.0_f32; 7];
     assert_eq!(m_bc_flat.get_meters(&mut meters_flat), 0);
     assert!(meters_flat[5] < -3.0, "Bus comp expected significant GR at 50Hz: {}", meters_flat[5]);
 
@@ -638,7 +701,7 @@ fn master_tape_width_mono_bass_and_bus_comp_glue() {
     pbc_sc[master_idx::BUS_COMP_SC_HPF_HZ] = 200.0;
     assert_eq!(m_bc_sc.set_params(&pbc_sc), 0);
     m_bc_sc.process(&loud_50, &loud_50, &mut ol, &mut or_);
-    let mut meters_sc = [0.0_f32; 6];
+    let mut meters_sc = [0.0_f32; 7];
     assert_eq!(m_bc_sc.get_meters(&mut meters_sc), 0);
     assert!(
         meters_sc[5] > meters_flat[5] + 2.0,
@@ -731,6 +794,43 @@ fn eq_input_saturation_tube_vs_transistor_distinguishable_and_dc_free() {
     assert!(m_diff > 0.01, "Master Tube vs Transistor EQ sat indistinguishable: diff={m_diff}");
     let m_dc = mt_out[8192..].iter().map(|&v| v as f64).sum::<f64>() / (n - 8192) as f64;
     assert!(m_dc.abs() < 0.01, "Master EQ sat DC offset too high: {m_dc}");
+
+    // Typical stem level (0.25) at Drive=0.75 must show strong audible saturation (>0.03 RMS vs clean)
+    let stem: Vec<f32> = (0..n)
+        .map(|i| (0.25 * (2.0 * PI * 440.0 * i as f64 / sr as f64).sin()) as f32)
+        .collect();
+    let mut s_dry = ChannelStripCore::new(sr);
+    let mut ps = STRIP_PARAM_DEFAULTS;
+    ps[strip_idx::ENABLED] = 1.0;
+    ps[strip_idx::EQ_ENABLED] = 1.0;
+    ps[strip_idx::EQ_AUTO_MAKEUP] = 0.0;
+    ps[strip_idx::EQ_SAT_DRIVE] = 0.0;
+    assert_eq!(s_dry.set_params(&ps), 0);
+    let mut sd = vec![0.0_f32; n];
+    s_dry.process(&stem, &stem, &mut sd, &mut tmp);
+
+    for (mode, name) in [(0.0, "tube"), (1.0, "transistor")] {
+        let mut s_sat = ChannelStripCore::new(sr);
+        ps[strip_idx::EQ_SAT_DRIVE] = 0.75;
+        ps[strip_idx::EQ_SAT_MODE] = mode;
+        assert_eq!(s_sat.set_params(&ps), 0);
+        let mut sy = vec![0.0_f32; n];
+        s_sat.process(&stem, &stem, &mut sy, &mut tmp);
+        assert!(sy.iter().all(|v| v.is_finite()));
+        let diff_rms = (sy[8192..]
+            .iter()
+            .zip(&sd[8192..])
+            .map(|(a, b)| (*a as f64 - *b as f64).powi(2))
+            .sum::<f64>()
+            / (n - 8192) as f64)
+            .sqrt();
+        let dc = sy[8192..].iter().map(|&v| v as f64).sum::<f64>() / (n - 8192) as f64;
+        assert!(
+            diff_rms > 0.03,
+            "Stem EQ {name} drive=0.75 too subtle: diff_rms={diff_rms:.4}"
+        );
+        assert!(dc.abs() < 0.01, "Stem EQ {name} DC offset too high: {dc}");
+    }
 }
 
 fn rms_db(buf: &[f32]) -> f64 {
@@ -739,7 +839,7 @@ fn rms_db(buf: &[f32]) -> f64 {
 }
 
 #[test]
-fn eq_18db_range_and_bidirectional_auto_makeup_track_and_master() {
+fn eq_24db_range_and_bidirectional_auto_makeup_track_and_master() {
     let sr = 48000_u32;
     let n = (sr * 2) as usize; // 2.0 s so 250ms RMS + 120ms smoother settle fully
     let sig: Vec<f32> = (0..n)
@@ -754,8 +854,8 @@ fn eq_18db_range_and_bidirectional_auto_makeup_track_and_master() {
     let mut ol = vec![0.0_f32; n];
     let mut or_ = vec![0.0_f32; n];
 
-    // Track EQ raw +18 / -18 dB at 100 Hz low shelf (AUTO OFF)
-    for target_db in [18.0_f64, -18.0_f64] {
+    // Track EQ raw +24 / -24 dB at 100 Hz low shelf (AUTO OFF)
+    for target_db in [24.0_f64, -24.0_f64] {
         let mut s = ChannelStripCore::new(sr);
         let mut p = STRIP_PARAM_DEFAULTS;
         p[strip_idx::ENABLED] = 1.0;
@@ -768,12 +868,12 @@ fn eq_18db_range_and_bidirectional_auto_makeup_track_and_master() {
         let g = measure_sine_gain_db(&mut s, sr, 80.0);
         assert!(
             (g - target_db).abs() < 1.2,
-            "Track EQ ±18 dB range failed: target={target_db} measured={g:.2}"
+            "Track EQ ±24 dB range failed: target={target_db} measured={g:.2}"
         );
     }
 
-    // Track EQ bidirectional AUTO makeup (AUTO ON default) matches RMS within ±1.5 dB for +18 & -18 dB
-    for target_db in [18.0_f64, -18.0_f64] {
+    // Track EQ bidirectional AUTO makeup (AUTO ON default) matches RMS within ±1.5 dB for +24 & -24 dB
+    for target_db in [24.0_f64, -24.0_f64] {
         let mut s = ChannelStripCore::new(sr);
         let mut p = STRIP_PARAM_DEFAULTS;
         p[strip_idx::ENABLED] = 1.0;
@@ -817,18 +917,18 @@ fn eq_18db_range_and_bidirectional_auto_makeup_track_and_master() {
     let tiny_out_db = rms_db(&ol[sr as usize / 2..sr as usize]);
     assert!(tiny_out_db < -60.0, "AUTO makeup boosted near-silence: {tiny_out_db:.2} dB");
 
-    // Master EQ +18/-18 dB with AUTO ON + Tape + BusComp + MB AUTO ON
+    // Master EQ +24/-24 dB with AUTO ON + Tape + BusComp + MB AUTO ON
     let mut m_eq = MasterBusCore::new(sr);
     let mut mp = MASTER_PARAM_DEFAULTS;
     mp[master_idx::ENABLED] = 1.0;
     mp[master_idx::EQ_ENABLED] = 1.0;
     mp[master_idx::EQ_B1_TYPE] = 1.0;
     mp[master_idx::EQ_B1_HZ] = 300.0;
-    mp[master_idx::EQ_B1_DB] = -18.0;
+    mp[master_idx::EQ_B1_DB] = -24.0;
     mp[master_idx::LIMITER_CEILING_DBTP] = -0.5;
     assert_eq!(m_eq.set_params(&mp), 0);
     m_eq.process(&sig, &sig, &mut ol, &mut or_);
-    assert!((rms_db(&ol[n * 3 / 4..]) - in_db).abs() <= 1.5, "Master EQ -18dB AUTO makeup failed");
+    assert!((rms_db(&ol[n * 3 / 4..]) - in_db).abs() <= 1.5, "Master EQ -24dB AUTO makeup failed");
 
     let mut m_all = MasterBusCore::new(sr);
     let mut ma = MASTER_PARAM_DEFAULTS;
@@ -841,6 +941,7 @@ fn eq_18db_range_and_bidirectional_auto_makeup_track_and_master() {
     ma[master_idx::MB_ENABLED] = 1.0;
     ma[master_idx::BAND_LOW_THRESHOLD_DB] = -28.0;
     ma[master_idx::BAND_MID_THRESHOLD_DB] = -28.0;
+    ma[master_idx::BAND_HIGH_MID_THRESHOLD_DB] = -28.0;
     ma[master_idx::BAND_HIGH_THRESHOLD_DB] = -28.0;
     assert_eq!(m_all.set_params(&ma), 0);
     m_all.process(&sig, &sig, &mut ol, &mut or_);
@@ -1011,4 +1112,564 @@ fn polish_exciter_tune_shifts_presence_band() {
         g_2k_at_1500 > g_2k_at_7000 + 2.0,
         "Exciter Tune=1500 Hz must boost 2 kHz more than Tune=7000 Hz: 1500={g_2k_at_1500:.2} dB, 7000={g_2k_at_7000:.2} dB"
     );
+}
+
+#[test]
+fn eq_high_q_shelf_and_bell_stability_across_sample_rates() {
+    for &sr in &[44100_u32, 48000_u32, 96000_u32] {
+        let sr_f = sr as f64;
+        // 1) Low/High shelf with extreme Q=6.0 and ±24 dB must stay stable & free of extreme resonant spikes
+        for &gain_db in &[24.0_f64, -24.0_f64] {
+            for &is_high in &[false, true] {
+                let mut max_gain_db = -120.0_f64;
+                // Sweep frequencies around shelf corner (300 Hz low / 4000 Hz high)
+                let probe_freqs: &[f64] = if is_high {
+                    &[500.0, 2000.0, 3000.0, 3600.0, 4000.0, 4500.0, 6000.0, 10000.0, 16000.0]
+                } else {
+                    &[40.0, 100.0, 200.0, 260.0, 300.0, 350.0, 500.0, 1000.0, 4000.0]
+                };
+                for &f in probe_freqs {
+                    let mut bq = Biquad64::identity();
+                    if is_high {
+                        bq.set_high_shelf_q(sr_f, 4000.0, 6.0, gain_db);
+                    } else {
+                        bq.set_low_shelf_q(sr_f, 300.0, 6.0, gain_db);
+                    }
+                    let warmup = (sr_f * 0.15) as usize;
+                    let meas = (sr_f * 0.10) as usize;
+                    let mut in_sq = 0.0_f64;
+                    let mut out_sq = 0.0_f64;
+                    for i in 0..(warmup + meas) {
+                        let x = 0.25 * (2.0 * PI * f * i as f64 / sr_f).sin();
+                        let y = bq.process(x);
+                        assert!(y.is_finite(), "Shelf produced non-finite at sr={sr} f={f}");
+                        if i >= warmup {
+                            in_sq += x * x;
+                            out_sq += y * y;
+                        }
+                    }
+                    let g_db = 10.0 * (out_sq / in_sq.max(1e-18)).log10();
+                    if g_db > max_gain_db {
+                        max_gain_db = g_db;
+                    }
+                }
+                if gain_db > 0.0 {
+                    assert!(
+                        max_gain_db <= 29.0,
+                        "Shelf +24dB Q=6 overshoot too high at sr={sr} is_high={is_high}: {max_gain_db:.2} dB"
+                    );
+                } else {
+                    assert!(
+                        max_gain_db <= 5.5,
+                        "Shelf -24dB Q=6 resonant peak too high at sr={sr} is_high={is_high}: {max_gain_db:.2} dB"
+                    );
+                }
+            }
+        }
+
+        // 2) Bell ±24 dB Q=6.0 stays finite & bounded across 44.1/48/96 kHz
+        for &gain_db in &[24.0_f64, -24.0_f64] {
+            let mut s = ChannelStripCore::new(sr);
+            let mut p = STRIP_PARAM_DEFAULTS;
+            p[strip_idx::ENABLED] = 1.0;
+            p[strip_idx::EQ_ENABLED] = 1.0;
+            p[strip_idx::EQ_AUTO_MAKEUP] = 0.0;
+            p[strip_idx::EQ_B1_HZ] = 40.0;
+            p[strip_idx::EQ_B1_DB] = gain_db;
+            p[strip_idx::EQ_B1_Q] = 6.0;
+            p[strip_idx::EQ_B4_HZ] = 12000.0;
+            p[strip_idx::EQ_B4_DB] = gain_db;
+            p[strip_idx::EQ_B4_Q] = 6.0;
+            assert_eq!(s.set_params(&p), 0);
+            let n = 4096_usize;
+            let mut imp = vec![0.0_f32; n];
+            imp[0] = 0.5;
+            let mut ol = vec![0.0_f32; n];
+            let mut or_ = vec![0.0_f32; n];
+            s.process(&imp, &imp, &mut ol, &mut or_);
+            assert!(ol.iter().all(|v| v.is_finite() && v.abs() < 100.0));
+            // Impulse response tail must decay (stable poles)
+            let tail_peak = ol[n - 256..].iter().fold(0.0_f32, |m, &v| m.max(v.abs()));
+            assert!(tail_peak < 0.25, "Bell Q=6 tail failed to decay at sr={sr}: {tail_peak}");
+        }
+
+        // 3) Surgical Notch Q=10 and Q=30 stay finite & bounded across 44.1/48/96 kHz
+        for &q_val in &[10.0_f64, 30.0_f64] {
+            for &fc in &[40.0_f64, 1800.0_f64, 12000.0_f64] {
+                let mut bq = Biquad64::identity();
+                bq.set_notch(sr_f, fc, q_val);
+                let n = 4096_usize;
+                let mut imp_max = 0.0_f64;
+                for i in 0..n {
+                    let x = if i == 0 { 0.5 } else { 0.0 };
+                    let y = bq.process(x);
+                    assert!(y.is_finite(), "Notch Q={q_val} fc={fc} non-finite at sr={sr}");
+                    if y.abs() > imp_max {
+                        imp_max = y.abs();
+                    }
+                }
+                assert!(imp_max < 2.0, "Notch Q={q_val} fc={fc} impulse blew up at sr={sr}: {imp_max}");
+            }
+            // Deep cut at 1800 Hz + surgical selectivity at Q=10 (±15%)
+            let mut s = ChannelStripCore::new(sr);
+            let mut p = STRIP_PARAM_DEFAULTS;
+            p[strip_idx::ENABLED] = 1.0;
+            p[strip_idx::EQ_ENABLED] = 1.0;
+            p[strip_idx::EQ_AUTO_MAKEUP] = 0.0;
+            p[strip_idx::EQ_B3_TYPE] = 3.0; // notch
+            p[strip_idx::EQ_B3_HZ] = 1800.0;
+            p[strip_idx::EQ_B3_Q] = q_val;
+            assert_eq!(s.set_params(&p), 0);
+            let center_db = measure_sine_gain_db(&mut s, sr, 1800.0);
+            assert!(center_db < -35.0, "Notch Q={q_val} center cut too shallow at sr={sr}: {center_db:.2} dB");
+            if (q_val - 10.0).abs() < 1e-6 {
+                let low_side = measure_sine_gain_db(&mut s, sr, 1800.0 / 1.15);
+                let high_side = measure_sine_gain_db(&mut s, sr, 1800.0 * 1.15);
+                assert!(low_side > -1.5, "Notch Q=10 low side too wide at sr={sr}: {low_side:.2} dB");
+                assert!(high_side > -1.5, "Notch Q=10 high side too wide at sr={sr}: {high_side:.2} dB");
+            }
+        }
+    }
+}
+
+#[test]
+fn fast_tanh_strictly_monotonic_and_bounded_across_knee() {
+    // Odd symmetry & bounds across wide range including extreme values
+    for &x in &[0.0_f64, 1e-9, 0.1, 1.0, 3.6, 4.0, 5.0, 15.0, 100.0, 1e6] {
+        let y = fast_tanh(x);
+        let yn = fast_tanh(-x);
+        assert!(y.is_finite() && y.abs() <= 1.0, "fast_tanh({x}) out of bounds: {y}");
+        assert!((y + yn).abs() < 1e-15, "fast_tanh not odd at {x}: {y} vs {yn}");
+        assert!(
+            (y - x.tanh()).abs() < 0.001,
+            "fast_tanh({x}) diverged from tanh: {y} vs {}",
+            x.tanh()
+        );
+    }
+
+    // Strict monotonicity & continuity across [3.5, 4.5] (old discontinuity was at 4.0)
+    let steps = 10_000_usize;
+    let mut prev = fast_tanh(3.5);
+    for i in 1..=steps {
+        let x = 3.5 + (i as f64 / steps as f64);
+        let cur = fast_tanh(x);
+        assert!(
+            cur > prev,
+            "fast_tanh not strictly increasing at x={x}: prev={prev:.15} cur={cur:.15}"
+        );
+        assert!(cur <= 1.0, "fast_tanh exceeded 1.0 at x={x}: {cur:.15}");
+        assert!(
+            (cur - prev) < 1e-4,
+            "fast_tanh step discontinuity at x={x}: delta={}",
+            cur - prev
+        );
+        prev = cur;
+    }
+
+    // Monotonic across [-6.0, 6.0]
+    let mut prev_all = fast_tanh(-6.0);
+    for i in 1..=12_000 {
+        let x = -6.0 + (i as f64) * 1e-3;
+        let cur = fast_tanh(x);
+        assert!(cur >= prev_all, "fast_tanh non-monotonic at x={x}");
+        prev_all = cur;
+    }
+}
+
+#[test]
+fn polish_tune_hz_sweep_continuity_and_auto_match() {
+    let sr = 48000_u32;
+    let measure_at_tune = |stem: f64, tune: f64, probe_hz: f64| -> f64 {
+        let mut s = ChannelStripCore::new(sr);
+        let mut p = STRIP_PARAM_DEFAULTS;
+        p[strip_idx::ENABLED] = 1.0;
+        p[strip_idx::STEM_TYPE] = stem;
+        p[strip_idx::POLISH_ENABLED] = 1.0;
+        p[strip_idx::POLISH_AMOUNT] = 0.85;
+        p[strip_idx::POLISH_AUTO_MAKEUP] = 0.0;
+        p[strip_idx::POLISH_TUNE_HZ] = tune;
+        assert_eq!(s.set_params(&p), 0);
+        measure_sine_gain_db(&mut s, sr, probe_hz)
+    };
+
+    // 1) Auto (0.0 and 0.5) match Vocals presence_hz (4000 Hz) exactly
+    let g_auto0 = measure_at_tune(4.0, 0.0, 1800.0);
+    let g_auto05 = measure_at_tune(4.0, 0.5, 1800.0);
+    let g_4000 = measure_at_tune(4.0, 4000.0, 1800.0);
+    assert!((g_auto0 - g_4000).abs() < 1e-6, "Auto 0.0 != 4000 Hz: {g_auto0} vs {g_4000}");
+    assert!((g_auto05 - g_4000).abs() < 1e-6, "Auto 0.5 != 4000 Hz: {g_auto05} vs {g_4000}");
+
+    // 2) No cliff across 800..1000 Hz (all custom values <= 1000 clamp cleanly to 1000 Hz)
+    let g_799 = measure_at_tune(4.0, 799.0, 1800.0);
+    let g_800 = measure_at_tune(4.0, 800.0, 1800.0);
+    let g_1000 = measure_at_tune(4.0, 1000.0, 1800.0);
+    assert!((g_799 - g_1000).abs() < 1e-6 && (g_800 - g_1000).abs() < 1e-6);
+
+    // 3) Smooth sweep across curve.presence_hz ± 5 Hz on Vocals (4000 Hz) & Bass (2200 Hz)
+    for &(stem, center, probe) in &[(4.0_f64, 4000.0_f64, 1500.0_f64), (1.0_f64, 2200.0_f64, 1000.0_f64)] {
+        let mut prev = measure_at_tune(stem, center - 5.0, probe);
+        for d in -4..=5 {
+            let cur = measure_at_tune(stem, center + d as f64, probe);
+            assert!(
+                (cur - prev).abs() < 0.05,
+                "POLISH_TUNE_HZ jump at stem={stem} hz={}: prev={prev:.4} cur={cur:.4}",
+                center + d as f64
+            );
+            prev = cur;
+        }
+    }
+
+    // 4) Low sample rate (16 kHz) with high POLISH_TUNE_HZ = 8000 stays clamped & finite
+    let mut s_low = ChannelStripCore::new(16000);
+    let mut p = STRIP_PARAM_DEFAULTS;
+    p[strip_idx::ENABLED] = 1.0;
+    p[strip_idx::POLISH_ENABLED] = 1.0;
+    p[strip_idx::POLISH_AMOUNT] = 1.0;
+    p[strip_idx::POLISH_TUNE_HZ] = 8000.0;
+    assert_eq!(s_low.set_params(&p), 0);
+    let sig: Vec<f32> = (0..1024).map(|i| (0.3 * (2.0 * PI * 2000.0 * i as f64 / 16000.0).sin()) as f32).collect();
+    let mut ol = vec![0.0_f32; 1024];
+    let mut or_ = vec![0.0_f32; 1024];
+    s_low.process(&sig, &sig, &mut ol, &mut or_);
+    assert!(ol.iter().all(|v| v.is_finite() && v.abs() < 10.0));
+}
+
+#[test]
+fn auto_makeup_silence_decay_and_burst_recovery() {
+    let sr = 48000_u32;
+    let mut s = ChannelStripCore::new(sr);
+    let mut p = STRIP_PARAM_DEFAULTS;
+    p[strip_idx::ENABLED] = 1.0;
+    p[strip_idx::EQ_ENABLED] = 1.0;
+    p[strip_idx::EQ_AUTO_MAKEUP] = 1.0;
+    p[strip_idx::EQ_B1_TYPE] = 1.0; // low shelf
+    p[strip_idx::EQ_B1_HZ] = 400.0;
+    p[strip_idx::EQ_B1_DB] = -24.0;
+    assert_eq!(s.set_params(&p), 0);
+
+    // 1) Drive with 100 Hz tone for 1.5s so AutoMakeup builds ~+23 dB boost
+    let n_loud = (sr as usize) * 3 / 2;
+    let loud: Vec<f32> = (0..n_loud)
+        .map(|i| (0.2 * (2.0 * PI * 100.0 * i as f64 / sr as f64).sin()) as f32)
+        .collect();
+    let mut ol = vec![0.0_f32; n_loud];
+    let mut or_ = vec![0.0_f32; n_loud];
+    s.process(&loud, &loud, &mut ol, &mut or_);
+
+    // 2) Feed -55 dBFS quiet bleed at 1 kHz (unaffected by low shelf) for 1.5s:
+    //    gain must decay toward 1.0 instead of staying frozen at +24 dB!
+    let amp_55 = 10.0_f64.powf(-55.0 / 20.0) * std::f64::consts::SQRT_2;
+    let quiet: Vec<f32> = (0..n_loud)
+        .map(|i| (amp_55 * (2.0 * PI * 1000.0 * i as f64 / sr as f64).sin()) as f32)
+        .collect();
+    s.process(&quiet, &quiet, &mut ol, &mut or_);
+    let quiet_tail_db = rms_db(&ol[n_loud * 3 / 4..]);
+    assert!(
+        quiet_tail_db < -50.0,
+        "AutoMakeup froze boost on -55 dBFS noise floor: tail={quiet_tail_db:.2} dBFS"
+    );
+
+    // 3) Sudden 1 kHz transient burst (0.75 peak) immediately after silence must NOT blast +24 dB
+    let n_burst = 2048_usize;
+    let burst: Vec<f32> = (0..n_burst)
+        .map(|i| (0.75 * (2.0 * PI * 1000.0 * i as f64 / sr as f64).sin()) as f32)
+        .collect();
+    let mut bl = vec![0.0_f32; n_burst];
+    let mut br = vec![0.0_f32; n_burst];
+    s.process(&burst, &burst, &mut bl, &mut br);
+    let burst_peak = bl.iter().fold(0.0_f32, |m, &v| m.max(v.abs()));
+    assert!(
+        burst_peak < 1.15,
+        "Post-silence burst blasted by frozen AutoMakeup: peak={burst_peak:.3}"
+    );
+
+    // 4) Extreme attenuation (steep LR24 HPF at 400 Hz on 35 Hz sine: out_pwr < 1e-5 * in_pwr)
+    let mut s_hpf = ChannelStripCore::new(sr);
+    let mut ph = STRIP_PARAM_DEFAULTS;
+    ph[strip_idx::ENABLED] = 1.0;
+    ph[strip_idx::EQ_ENABLED] = 1.0;
+    ph[strip_idx::EQ_AUTO_MAKEUP] = 1.0;
+    ph[strip_idx::EQ_HPF_HZ] = 400.0;
+    ph[strip_idx::EQ_HPF_SLOPE] = 5.0; // LR24
+    assert_eq!(s_hpf.set_params(&ph), 0);
+    let sub: Vec<f32> = (0..sr as usize)
+        .map(|i| (0.5 * (2.0 * PI * 35.0 * i as f64 / sr as f64).sin()) as f32)
+        .collect();
+    let mut sl = vec![0.0_f32; sr as usize];
+    let mut sr_buf = vec![0.0_f32; sr as usize];
+    s_hpf.process(&sub, &sub, &mut sl, &mut sr_buf);
+    assert!(sl.iter().all(|v| v.is_finite()));
+    // Immediately follow with 1 kHz burst: must NOT blast +24 dB from HPF-filtered sub!
+    s_hpf.process(&burst, &burst, &mut bl, &mut br);
+    let hpf_burst_peak = bl.iter().fold(0.0_f32, |m, &v| m.max(v.abs()));
+    assert!(
+        hpf_burst_peak < 1.15,
+        "Extreme HPF cut slammed AutoMakeup to +24 dB: burst_peak={hpf_burst_peak:.3}"
+    );
+}
+
+#[test]
+fn shadow_chain_reorder_no_cold_spike_or_3db_bump() {
+    let sr = 48000_u32;
+    let warmup = sr as usize; // 1.0 s settle
+    let post = 8192_usize;
+    let total = warmup + post;
+    let sig: Vec<f32> = (0..total)
+        .map(|i| (0.25 * (2.0 * PI * 220.0 * i as f64 / sr as f64).sin()) as f32)
+        .collect();
+
+    // 1) ChannelStripCore with heavy -12 dB EQ + AUTO_MAKEUP (+12 dB active) + Comp
+    let mut strip = ChannelStripCore::new(sr);
+    let mut sp = STRIP_PARAM_DEFAULTS;
+    sp[strip_idx::ENABLED] = 1.0;
+    sp[strip_idx::EQ_ENABLED] = 1.0;
+    sp[strip_idx::EQ_AUTO_MAKEUP] = 1.0;
+    sp[strip_idx::EQ_B1_TYPE] = 1.0;
+    sp[strip_idx::EQ_B1_HZ] = 400.0;
+    sp[strip_idx::EQ_B1_DB] = -12.0;
+    sp[strip_idx::COMP_ENABLED] = 1.0;
+    sp[strip_idx::COMP_AUTO_MAKEUP] = 1.0;
+    sp[strip_idx::COMP_THRESHOLD_DB] = -24.0;
+    sp[strip_idx::COMP_RATIO] = 4.0;
+    assert_eq!(strip.set_params(&sp), 0);
+
+    let mut ol = vec![0.0_f32; total];
+    let mut or_ = vec![0.0_f32; total];
+    strip.process(&sig[..warmup], &sig[..warmup], &mut ol[..warmup], &mut or_[..warmup]);
+    let steady_peak = ol[warmup - 2048..warmup].iter().fold(0.0_f32, |m, &v| m.max(v.abs()));
+
+    // Reorder live (swap Polish & Gate, keeping EQ->Comp relative order coherent to isolate xfade & warm-copy)
+    sp[strip_idx::ORDER_SLOT_0] = 2.0;
+    sp[strip_idx::ORDER_SLOT_2] = 0.0;
+    assert_eq!(strip.set_params(&sp), 0);
+    strip.process(&sig[warmup..], &sig[warmup..], &mut ol[warmup..], &mut or_[warmup..]);
+
+    let xfade_peak = ol[warmup..warmup + 2048].iter().fold(0.0_f32, |m, &v| m.max(v.abs()));
+    let xfade_rms = (ol[warmup..warmup + 1024].iter().map(|v| (*v as f64).powi(2)).sum::<f64>() / 1024.0).sqrt();
+    let steady_rms = (ol[warmup - 1024..warmup].iter().map(|v| (*v as f64).powi(2)).sum::<f64>() / 1024.0).sqrt();
+    assert!(
+        xfade_peak <= steady_peak * 1.15,
+        "ChannelStrip reorder surge (+3 dB bump or cold spike): steady={steady_peak:.4} xfade={xfade_peak:.4}"
+    );
+    assert!(
+        (xfade_rms / steady_rms.max(1e-9) - 1.0).abs() < 0.20,
+        "ChannelStrip reorder loudness drop/blast: steady_rms={steady_rms:.4} xfade_rms={xfade_rms:.4}"
+    );
+
+    // 2) MasterBusCore with heavy -12 dB EQ + AUTO_MAKEUP + BusComp
+    let mut mb = MasterBusCore::new(sr);
+    let mut mp = MASTER_PARAM_DEFAULTS;
+    mp[master_idx::ENABLED] = 1.0;
+    mp[master_idx::EQ_ENABLED] = 1.0;
+    mp[master_idx::EQ_AUTO_MAKEUP] = 1.0;
+    mp[master_idx::EQ_B1_TYPE] = 1.0;
+    mp[master_idx::EQ_B1_HZ] = 400.0;
+    mp[master_idx::EQ_B1_DB] = -12.0;
+    mp[master_idx::BUS_COMP_ENABLED] = 1.0;
+    mp[master_idx::BUS_COMP_AUTO_MAKEUP] = 1.0;
+    mp[master_idx::BUS_COMP_THRESHOLD_DB] = -24.0;
+    mp[master_idx::BUS_COMP_RATIO] = 4.0;
+    assert_eq!(mb.set_params(&mp), 0);
+
+    mb.process(&sig[..warmup], &sig[..warmup], &mut ol[..warmup], &mut or_[..warmup]);
+    let m_steady_peak = ol[warmup - 2048..warmup].iter().fold(0.0_f32, |m, &v| m.max(v.abs()));
+    let m_steady_rms = (ol[warmup - 1024..warmup].iter().map(|v| (*v as f64).powi(2)).sum::<f64>() / 1024.0).sqrt();
+
+    // Reorder live (swap Tape & Multiband)
+    mp[master_idx::ORDER_SLOT_0] = 3.0;
+    mp[master_idx::ORDER_SLOT_3] = 0.0;
+    assert_eq!(mb.set_params(&mp), 0);
+    mb.process(&sig[warmup..], &sig[warmup..], &mut ol[warmup..], &mut or_[warmup..]);
+
+    let m_xfade_peak = ol[warmup..warmup + 2048].iter().fold(0.0_f32, |m, &v| m.max(v.abs()));
+    let m_xfade_rms = (ol[warmup + 256..warmup + 1280].iter().map(|v| (*v as f64).powi(2)).sum::<f64>() / 1024.0).sqrt();
+    assert!(
+        m_xfade_peak <= m_steady_peak * 1.15,
+        "MasterBus reorder surge (+3 dB bump or cold spike): steady={m_steady_peak:.4} xfade={m_xfade_peak:.4}"
+    );
+    assert!(
+        (m_xfade_rms / m_steady_rms.max(1e-9) - 1.0).abs() < 0.20,
+        "MasterBus reorder loudness drop/blast: steady_rms={m_steady_rms:.4} xfade_rms={m_xfade_rms:.4}"
+    );
+}
+
+#[test]
+fn master_limiter_isp_and_initial_transient_ceiling() {
+    let sr = 48000_u32;
+    let mut mb = MasterBusCore::new(sr);
+    let mut mp = MASTER_PARAM_DEFAULTS;
+    mp[master_idx::ENABLED] = 1.0;
+    mp[master_idx::LIMITER_ENABLED] = 1.0;
+    mp[master_idx::LIMITER_CEILING_DBTP] = -1.0;
+    assert_eq!(mb.set_params(&mp), 0);
+
+    // 0) Cold-start offline sample-0 hot signal (no warmup!) must obey ceiling from sample 0
+    let n_tr = 2048_usize;
+    let cold_hot: Vec<f32> = (0..n_tr)
+        .map(|i| (2.0 * (2.0 * PI * 440.0 * i as f64 / sr as f64).sin()) as f32)
+        .collect();
+    let mut ol = vec![0.0_f32; n_tr];
+    let mut or_ = vec![0.0_f32; n_tr];
+    mb.process(&cold_hot, &cold_hot, &mut ol, &mut or_);
+    let cold_peak_db = lin_to_db(ol.iter().fold(0.0_f64, |m, &v| m.max((v as f64).abs())));
+    assert!(
+        cold_peak_db <= -0.90,
+        "Cold-start limiter exceeded -1.0 dBTP ceiling: {cold_peak_db:.3} dB"
+    );
+
+    // 1) Warmed-up sudden hot transient burst (amplitude 2.0) must respect ceiling from the very first sample
+    mb.reset();
+    assert_eq!(mb.set_params(&mp), 0);
+    let zeros = vec![0.0_f32; 1024];
+    let mut zl = vec![0.0_f32; 1024];
+    let mut zr = vec![0.0_f32; 1024];
+    mb.process(&zeros, &zeros, &mut zl, &mut zr);
+
+    let mut trans = vec![0.0_f32; n_tr];
+    for i in 256..n_tr {
+        trans[i] = (2.0 * (2.0 * PI * 1000.0 * (i - 256) as f64 / sr as f64).sin()) as f32;
+    }
+    mb.process(&trans, &trans, &mut ol, &mut or_);
+    let tr_peak_db = lin_to_db(ol.iter().fold(0.0_f64, |m, &v| m.max((v as f64).abs())));
+    assert!(
+        tr_peak_db <= -0.90,
+        "Limiter initial transient exceeded -1.0 dBTP ceiling: {tr_peak_db:.3} dB"
+    );
+
+    // 2) fs/4 cosine swept across 32 phases (guarantees hitting ~45° post-LR4 allpass phase where ISP > sample peak by ~1.9 dB)
+    let n_isp = 4096_usize;
+    let mut saw_true_isp_meter = false;
+    for k in 0..32 {
+        let phase = (k as f64) * PI / 32.0;
+        mb.reset();
+        mb.set_params(&mp);
+        mb.process(&zeros, &zeros, &mut zl, &mut zr);
+
+        let isp_sig: Vec<f32> = (0..n_isp)
+            .map(|i| (1.2 * (2.0 * PI * 0.25 * i as f64 + phase).cos()) as f32)
+            .collect();
+        let mut il = vec![0.0_f32; n_isp];
+        let mut ir = vec![0.0_f32; n_isp];
+        // Process first 2048 samples to settle, then measure steady-state block for meter check
+        mb.process(&isp_sig[..2048], &isp_sig[..2048], &mut il[..2048], &mut ir[..2048]);
+        mb.process(&isp_sig[2048..], &isp_sig[2048..], &mut il[2048..], &mut ir[2048..]);
+
+        let mut measured_tp = 0.0_f64;
+        let mut measured_sp = 0.0_f64;
+        for w in il[2048..].windows(4) {
+            let (y0, y1, y2, y3) = (w[0] as f64, w[1] as f64, w[2] as f64, w[3] as f64);
+            measured_sp = measured_sp.max(y2.abs());
+            let p50 = (-0.0625 * y0 + 0.5625 * y1 + 0.5625 * y2 - 0.0625 * y3).abs();
+            measured_tp = measured_tp.max(y2.abs()).max(p50);
+        }
+        let measured_tp_db = lin_to_db(measured_tp);
+        let measured_sp_db = lin_to_db(measured_sp);
+        assert!(
+            measured_tp_db <= -0.90,
+            "Limiter leaked fs/4 ISP above -1.0 dBTP ceiling at phase {k}*pi/32: tp={measured_tp_db:.3} dBTP (sp={measured_sp_db:.3} dBFS)"
+        );
+
+        let mut meters = [0.0_f32; 7];
+        assert_eq!(mb.get_meters(&mut meters), 0);
+        if measured_tp_db > measured_sp_db + 1.2 {
+            assert!(
+                (meters[4] as f64) > measured_sp_db + 1.0
+                    && ((meters[4] as f64) - measured_tp_db).abs() < 0.25,
+                "output_tp_dbtp meter failed to report true peak at phase {k}*pi/32: meter={:.3} tp={measured_tp_db:.3} sp={measured_sp_db:.3}",
+                meters[4]
+            );
+            saw_true_isp_meter = true;
+        }
+    }
+    assert!(saw_true_isp_meter, "Expected at least one fs/4 phase with >1.2 dB ISP above sample peak");
+}
+
+#[test]
+fn punch_soft_clip_tape_dc_gate_room_ir_clamp_and_ffi_aliasing_guard() {
+    let sr = 48000_u32;
+
+    // 1) Punch +1.0 soft-clips safely <= 1.0 on loud percussive burst & avoids 50 Hz bass boost
+    let n = 16384_usize;
+    let mut hot_burst = vec![0.0_f32; n];
+    for i in 4096..n {
+        let dt = (i - 4096) as f64 / sr as f64;
+        hot_burst[i] = (0.85 * (-dt / 0.025).exp() * (2.0 * PI * 300.0 * dt).sin()) as f32;
+    }
+    let mut s_punch = ChannelStripCore::new(sr);
+    let mut pp = STRIP_PARAM_DEFAULTS;
+    pp[strip_idx::ENABLED] = 1.0;
+    pp[strip_idx::POLISH_ENABLED] = 1.0;
+    pp[strip_idx::POLISH_PUNCH] = 1.0;
+    pp[strip_idx::POLISH_AUTO_MAKEUP] = 0.0;
+    assert_eq!(s_punch.set_params(&pp), 0);
+    let z = vec![0.0_f32; 2048];
+    let mut zl = vec![0.0_f32; 2048];
+    let mut zr = vec![0.0_f32; 2048];
+    s_punch.process(&z, &z, &mut zl, &mut zr);
+    let mut ol = vec![0.0_f32; n];
+    let mut or_ = vec![0.0_f32; n];
+    s_punch.process(&hot_burst, &hot_burst, &mut ol, &mut or_);
+    let punch_peak = ol.iter().fold(0.0_f32, |m, &v| m.max(v.abs()));
+    assert!(punch_peak <= 1.0001, "Punch soft safety clip failed: peak={punch_peak:.4}");
+
+    // 2) Master Tape with TAPE_DRIVE=0 (Stereo Width only) leaves 20 Hz flat (DC blocker gated)
+    let mut mb = MasterBusCore::new(sr);
+    let mut mp = MASTER_PARAM_DEFAULTS;
+    mp[master_idx::ENABLED] = 1.0;
+    mp[master_idx::TAPE_ENABLED] = 1.0;
+    mp[master_idx::TAPE_AUTO_MAKEUP] = 0.0;
+    mp[master_idx::TAPE_DRIVE] = 0.0;
+    mp[master_idx::STEREO_WIDTH] = 1.0;
+    mp[master_idx::MONO_BASS_HZ] = 20.0;
+    assert_eq!(mb.set_params(&mp), 0);
+    let n20 = sr as usize;
+    let s20: Vec<f32> = (0..n20).map(|i| (0.25 * (2.0 * PI * 20.0 * i as f64 / sr as f64).sin()) as f32).collect();
+    let mut m_ol = vec![0.0_f32; n20];
+    let mut m_or = vec![0.0_f32; n20];
+    mb.process(&s20, &s20, &mut m_ol, &mut m_or);
+    let g20_db = rms_db(&m_ol[n20 / 2..]) - rms_db(&s20[n20 / 2..]);
+    assert!(g20_db.abs() < 0.2, "Tape DC blocker active at DRIVE=0 attenuated 20 Hz: {g20_db:.3} dB");
+
+    // 3) room_ir_frame_count clamps sample_rate < 8000 consistently with generate_room_ir
+    assert_eq!(room_ir_frame_count(100), room_ir_frame_count(8000));
+    assert_eq!(room_ir_frame_count(0), room_ir_frame_count(8000));
+
+    // 4) FFI aliasing guard rejects overlapping input/output buffers with -1
+    let mut buf_a = vec![0.1_f32; 64];
+    let mut buf_b = vec![0.2_f32; 64];
+    let mut buf_c = vec![0.0_f32; 64];
+    let sp_ptr = maestro_strip_new(sr);
+    assert!(!sp_ptr.is_null());
+    // Aliased in_l == out_l must be rejected
+    assert_eq!(
+        maestro_strip_process(sp_ptr, buf_a.as_ptr(), buf_b.as_ptr(), buf_a.as_mut_ptr(), buf_c.as_mut_ptr(), 64),
+        -1
+    );
+    // Aliased out_l == out_r must be rejected
+    assert_eq!(
+        maestro_strip_process(sp_ptr, buf_a.as_ptr(), buf_b.as_ptr(), buf_c.as_mut_ptr(), buf_c.as_mut_ptr(), 64),
+        -1
+    );
+    // Disjoint outputs with shared immutable in_l == in_r must succeed
+    assert_eq!(
+        maestro_strip_process(sp_ptr, buf_a.as_ptr(), buf_a.as_ptr(), buf_b.as_mut_ptr(), buf_c.as_mut_ptr(), 64),
+        0
+    );
+    maestro_strip_free(sp_ptr);
+
+    let mb_ptr = maestro_master_new(sr);
+    assert!(!mb_ptr.is_null());
+    assert_eq!(
+        maestro_master_process(mb_ptr, buf_a.as_ptr(), buf_b.as_ptr(), buf_a.as_mut_ptr(), buf_c.as_mut_ptr(), 64),
+        -1
+    );
+    assert_eq!(
+        maestro_master_process(mb_ptr, buf_a.as_ptr(), buf_b.as_ptr(), buf_c.as_mut_ptr(), buf_c.as_mut_ptr(), 64),
+        -1
+    );
+    assert_eq!(
+        maestro_master_process(mb_ptr, buf_a.as_ptr(), buf_a.as_ptr(), buf_b.as_mut_ptr(), buf_c.as_mut_ptr(), 64),
+        0
+    );
+    maestro_master_free(mb_ptr);
 }

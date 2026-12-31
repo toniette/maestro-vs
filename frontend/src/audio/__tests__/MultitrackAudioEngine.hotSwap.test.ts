@@ -266,4 +266,95 @@ describe("MultitrackAudioEngine hotSwapTrack & authKey", () => {
     expect(createdSources.length).toBe(3);
     engine.dispose();
   });
+
+  it("reattaches authoritative onended on authKey swap, guards regencia in sparse/original modes, downmixes click, and aborts hot-swaps on batch swap", async () => {
+    const endedCb = vi.fn();
+    const engine = new MultitrackAudioEngine(undefined, endedCb);
+    const tracks: StemTrackInfo[] = [
+      { id: "drums", name: "Bateria", category: "stem", color: "#fff", filename: "drums.wav", duration_sec: 30, default_volume: 1, default_pan: 0, muted: false, solo: false, peaks: [] },
+      { id: "click", name: "Click", category: "guide", color: "#ff0", filename: "click.wav", duration_sec: 30, default_volume: 1, default_pan: 0, muted: false, solo: false, peaks: [] },
+      { id: "regencia", name: "Regência", category: "guide", color: "#0ff", filename: "regencia.wav", duration_sec: 30, default_volume: 1, default_pan: 0, muted: false, solo: false, peaks: [] },
+    ];
+    const mix: Record<string, TrackMixState> = {
+      drums: { volume: 1, pan: 0, muted: false, solo: false },
+      click: { volume: 1, pan: 0, muted: false, solo: false },
+      regencia: { volume: 1, pan: 0, muted: false, solo: false },
+    };
+
+    class StereoFakeAudioContext extends FakeAudioContext {
+      createBuffer = (channels: number, length: number, sr: number) => {
+        const data = Array.from({ length: channels }, () => new Float32Array(length));
+        return {
+          numberOfChannels: channels,
+          length,
+          sampleRate: sr,
+          duration: length / sr,
+          getChannelData: (c: number) => data[c],
+        };
+      };
+      override decodeAudioData = vi.fn(async () => {
+        const ch0 = new Float32Array(100).fill(0.4);
+        const ch1 = new Float32Array(100).fill(0.8);
+        return {
+          duration: 30,
+          numberOfChannels: 2,
+          length: 100,
+          sampleRate: 44100,
+          getChannelData: (c: number) => (c === 0 ? ch0 : ch1),
+        };
+      });
+    }
+    vi.stubGlobal("AudioContext", StereoFakeAudioContext);
+
+    try {
+      await engine.loadProjectTracks("p_auth", tracks, mix, 1, undefined, "v1");
+      await engine.play(0);
+
+      // 1) Hot-swap authKey ("drums"): newSrc MUST inherit onended and trigger onPlaybackEnded
+      const beforeDrumsSwap = createdSources.length;
+      await engine.hotSwapTrack("p_auth", "drums", 2, "v2");
+      const newDrumsSrc = createdSources[beforeDrumsSwap];
+      expect(newDrumsSrc.onended).toBeTypeOf("function");
+
+      // 2) Hot-swap "click": downmixed to 1ch mono buffer
+      await engine.hotSwapTrack("p_auth", "click", 3, "v3");
+      const internalTracks = (engine as unknown as { tracks: Map<string, { buffer: AudioBuffer }> }).tracks;
+      expect(internalTracks.get("click")!.buffer.numberOfChannels).toBe(1);
+
+      // 3) Hot-swap "regencia" while sparse enabled: MUST NOT spawn overlapping monolithic source
+      engine.setRegenciaSchedule([], 1.0, true);
+      const sourcesBeforeRegSwap = createdSources.length;
+      await engine.hotSwapTrack("p_auth", "regencia", 4, "v4");
+      expect(createdSources.length).toBe(sourcesBeforeRegSwap);
+
+      // Verify newDrumsSrc.onended still fires end-of-song cleanly
+      newDrumsSrc.onended?.();
+      expect(endedCb).toHaveBeenCalledTimes(1);
+
+      // 4) swapMusicalStemsBatch aborts an in-flight hotSwapTrack so stale audio cannot overwrite
+      let resolveStale!: (res: { ok: boolean; arrayBuffer: () => Promise<ArrayBuffer> }) => void;
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(
+          () =>
+            new Promise((r) => {
+              resolveStale = r;
+            })
+        )
+      );
+      const staleSwap = engine.hotSwapTrack("p_auth", "drums", 5, "v5");
+      const transposedBuf = {
+        duration: 30,
+        numberOfChannels: 2,
+        length: 100,
+        sampleRate: 44100,
+      } as AudioBuffer;
+      expect(engine.swapMusicalStemsBatch(new Map([["drums", transposedBuf]]), "v6", 2)).toBe(true);
+      resolveStale({ ok: true, arrayBuffer: async () => new ArrayBuffer(16) });
+      await staleSwap;
+      expect(internalTracks.get("drums")!.buffer).toBe(transposedBuf);
+    } finally {
+      engine.dispose();
+    }
+  });
 });

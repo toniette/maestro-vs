@@ -266,4 +266,46 @@ describe("showMix", () => {
     expect(openedAll.nextMix.piano.muted).toBe(false);
     expect(openedAll.nextMix.other.muted).toBe(false);
   });
+
+  it("computeVsMuteToggle preserves mono flags and defaults fallback mono to false", () => {
+    const tracks = [
+      {
+        id: "bass",
+        name: "Baixo",
+        filename: "bass.wav",
+        color: "#10b981",
+        category: "stem" as const,
+        default_volume: 1,
+        default_pan: 0,
+        muted: false,
+        solo: false,
+        duration_sec: 120,
+        peaks: [],
+      },
+      {
+        id: "guitar",
+        name: "Guitarra",
+        filename: "guitar.wav",
+        color: "#38bdf8",
+        category: "stem" as const,
+        default_volume: 1,
+        default_pan: 0,
+        muted: false,
+        solo: false,
+        duration_sec: 120,
+        peaks: [],
+      },
+    ];
+    const muted = computeVsMuteToggle(
+      tracks,
+      { bass: { volume: 1, pan: 0, muted: false, solo: false, mono: true } },
+      null
+    );
+    expect(muted.nextMix.bass.mono).toBe(true);
+    expect(muted.nextMix.guitar.mono).toBe(false);
+
+    const restored = computeVsMuteToggle(tracks, muted.nextMix, muted.nextSnapshot);
+    expect(restored.nextMix.bass.mono).toBe(true);
+    expect(restored.nextMix.guitar.mono).toBe(false);
+  });
 });

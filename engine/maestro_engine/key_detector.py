@@ -297,12 +297,18 @@ def detect_key_from_mono(
     hop_frames = max(2, int(round(WINDOW_HOP_SEC * fps)))
 
     win_scores_list: List[np.ndarray] = []
+    win_indices: List[int] = []
     if min_f <= win_frames:
         mask = frame_rms >= active_frame_thresh
         c_vec = np.mean(blended_chroma[:, mask], axis=1) if np.any(mask) else np.mean(blended_chroma, axis=1)
         win_scores_list.append(_safe_correlate_chroma(c_vec))
+        win_indices.append(0)
     else:
-        for start in range(0, min_f - win_frames + 1, hop_frames):
+        starts = list(range(0, min_f - win_frames + 1, hop_frames))
+        tail_start = min_f - win_frames
+        if not starts or starts[-1] != tail_start:
+            starts.append(tail_start)
+        for win_pos, start in enumerate(starts):
             end = start + win_frames
             w_rms = frame_rms[start:end]
             mask = w_rms >= active_frame_thresh
@@ -310,14 +316,30 @@ def detect_key_from_mono(
                 continue
             c_vec = np.mean(blended_chroma[:, start:end][:, mask], axis=1)
             win_scores_list.append(_safe_correlate_chroma(c_vec))
+            win_indices.append(win_pos)
 
     if not win_scores_list:
         c_vec = np.mean(blended_chroma, axis=1)
         win_scores_list.append(_safe_correlate_chroma(c_vec))
+        win_indices.append(0)
+
+    # Split into contiguous non-silent segments so silent gaps break Viterbi/run contiguity
+    segments: List[List[int]] = [[0]]
+    for k in range(1, len(win_indices)):
+        if win_indices[k] == win_indices[k - 1] + 1:
+            segments[-1].append(k)
+        else:
+            segments.append([k])
 
     score_mat = np.stack(win_scores_list, axis=0)
-    path = _viterbi_smooth(score_mat, self_bonus=SELF_TRANSITION_BONUS)
-    runs = _extract_stable_runs(path, min_len=2)
+    path: List[int] = [0] * len(win_scores_list)
+    runs: List[Tuple[int, int]] = []
+    for seg in segments:
+        seg_scores = score_mat[seg]
+        seg_path = _viterbi_smooth(seg_scores, self_bonus=SELF_TRANSITION_BONUS)
+        for local_i, global_i in enumerate(seg):
+            path[global_i] = seg_path[local_i]
+        runs.extend(_extract_stable_runs(seg_path, min_len=2))
 
     distinct_stable_keys: List[int] = []
     for state_idx, _length in runs:

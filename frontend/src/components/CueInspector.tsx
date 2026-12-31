@@ -32,6 +32,7 @@ import {
 import { CATEGORY_LABELS, REGENCIA_PRESET_GROUPS } from "../data/regenciaCatalog";
 import { getVoiceLabel } from "../uiLabels";
 import { beatsBeforeBar1ToBarBeat, computeCueTimes } from "../utils/timelineGrid";
+import { withShortcut } from "../utils/shortcuts";
 import { NumericInput } from "./NumericInput";
 
 export interface CueEditMeta {
@@ -125,7 +126,9 @@ export const CueInspector: React.FC<CueInspectorProps> = ({
   const firstReg = regions[0] ?? null;
   const firstNBeats = firstReg ? Math.max(1, firstReg.time_signature_num) : 4;
   const firstDen = firstReg ? Math.max(1, firstReg.time_signature_den) : 4;
-  const minNegBar = leadInBeatsTotal > 0 ? beatsBeforeBar1ToBarBeat(leadInBeatsTotal, firstNBeats).bar : 1;
+  const minNegPos = leadInBeatsTotal > 0 ? beatsBeforeBar1ToBarBeat(leadInBeatsTotal, firstNBeats) : null;
+  const minNegBar = minNegPos ? minNegPos.bar : 1;
+  const minNegBeat = minNegPos ? minNegPos.beat : 1;
 
   const sortedCues = useMemo(() => {
     const filtered = filterCat === "all" ? cues : cues.filter((c) => c.category === filterCat);
@@ -158,17 +161,21 @@ export const CueInspector: React.FC<CueInspectorProps> = ({
         if (merged.event_bar === 0) {
           merged.event_bar = c.event_bar < 0 ? -1 : 1;
         }
+        const targetReg = regionForBar(merged.event_bar);
+        const maxBeatForBar = Math.max(1, targetReg?.time_signature_num ?? firstNBeats);
+        const minBeatForBar =
+          leadInBeatsTotal > 0 && merged.event_bar === minNegBar ? minNegBeat : 1;
+        merged.event_beat = Math.max(minBeatForBar, Math.min(maxBeatForBar, merged.event_beat));
         if (merged.cue_kind === "count_in") {
           const pat = normalizeCountInPattern(merged.count_in_pattern);
-          const reg = regionForBar(merged.event_bar);
           merged.count_in_pattern = pat;
           merged.category = "contagem";
           merged.lead_beats = 0;
           merged.text = formatCountInCanonicalText(pat);
           merged.display_label = formatCountInDisplayLabel(
             pat,
-            reg?.time_signature_num ?? firstNBeats,
-            reg?.time_signature_den ?? firstDen
+            targetReg?.time_signature_num ?? firstNBeats,
+            targetReg?.time_signature_den ?? firstDen
           );
         }
         if (
@@ -344,7 +351,12 @@ export const CueInspector: React.FC<CueInspectorProps> = ({
           {(onApplyRegions || onDiscardRegions) && (
             <div className="regions-lock-actions">
               {onApplyRegions && (
-                <button type="button" className="btn btn-primary btn-sm" onClick={onApplyRegions}>
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  onClick={onApplyRegions}
+                  title={withShortcut("Aplicar alterações pendentes", "save_all")}
+                >
                   Aplicar andamento
                 </button>
               )}
@@ -408,7 +420,6 @@ export const CueInspector: React.FC<CueInspectorProps> = ({
       </div>
 
       <fieldset disabled={controlsDisabled} className="readonly-fieldset">
-        <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
           {/* Voice Settings */}
           <div className="inspector-section">
             <div className="section-heading">
@@ -519,7 +530,7 @@ export const CueInspector: React.FC<CueInspectorProps> = ({
                   type="button"
                   className="btn btn-secondary btn-sm"
                   onClick={() => addCueAtPlayhead()}
-                  title={`Adicionar aviso livre no compasso ${insertBarDisplay}`}
+                  title={withShortcut(`Adicionar aviso livre no compasso ${insertBarDisplay}`, "new_cue")}
                 >
                   <Plus size={12} /> Livre
                 </button>
@@ -586,7 +597,8 @@ export const CueInspector: React.FC<CueInspectorProps> = ({
                     className="btn btn-danger btn-sm"
                     style={{ width: 26, height: 26, padding: 0, flexShrink: 0 }}
                     onClick={removeSelected}
-                    title={selected.cue_kind === "count_in" ? "Remover contagem" : "Remover aviso"}
+                    aria-label={selected.cue_kind === "count_in" ? "Remover contagem" : "Remover aviso"}
+                    title={withShortcut(selected.cue_kind === "count_in" ? "Remover contagem" : "Remover aviso", "delete_cue")}
                   >
                     <Trash2 size={12} />
                   </button>
@@ -669,7 +681,7 @@ export const CueInspector: React.FC<CueInspectorProps> = ({
                       <label>Tempo no Compasso</label>
                       <NumericInput
                         className="input input-mono"
-                        min={1}
+                        min={leadInBeatsTotal > 0 && selected.event_bar === minNegBar ? minNegBeat : 1}
                         max={selectedMaxBeat}
                         step={1}
                         integer
@@ -785,7 +797,7 @@ export const CueInspector: React.FC<CueInspectorProps> = ({
                       <label>Tempo no Compasso</label>
                       <NumericInput
                         className="input input-mono"
-                        min={1}
+                        min={leadInBeatsTotal > 0 && selected.event_bar === minNegBar ? minNegBeat : 1}
                         max={selectedMaxBeat}
                         step={1}
                         integer
@@ -838,8 +850,10 @@ export const CueInspector: React.FC<CueInspectorProps> = ({
             <div className="section-heading" style={{ gap: 6, flexWrap: "nowrap" }}>
               <span style={{ whiteSpace: "nowrap" }}>Todos os Avisos ({sortedCues.length})</span>
               <select
-                className="select"
-                style={{ width: 112, height: 26, padding: "0 22px 0 8px", fontSize: 11, flexShrink: 0 }}
+                className="select select-sm"
+                style={{ width: 112, flexShrink: 0 }}
+                aria-label="Filtrar avisos por categoria"
+                title="Filtrar avisos por categoria"
                 value={filterCat}
                 onChange={(e) => setFilterCat(e.target.value)}
               >
@@ -872,11 +886,23 @@ export const CueInspector: React.FC<CueInspectorProps> = ({
                 return (
                   <div
                     key={c.id}
+                    role="button"
+                    tabIndex={controlsDisabled ? -1 : 0}
+                    aria-disabled={controlsDisabled || undefined}
                     className={`list-row ${selected?.id === c.id ? "selected" : ""}`}
                     style={{ opacity: c.enabled && !isOut ? 1 : 0.55 }}
                     onClick={() => {
+                      if (controlsDisabled) return;
                       onSelectCue(c.id);
                       onSeekToCue(c);
+                    }}
+                    onKeyDown={(e) => {
+                      if (controlsDisabled) return;
+                      if (e.key === "Enter" || e.key === " ") {
+                        e.preventDefault();
+                        onSelectCue(c.id);
+                        onSeekToCue(c);
+                      }
                     }}
                   >
                     <div className="list-row-left">
@@ -890,7 +916,7 @@ export const CueInspector: React.FC<CueInspectorProps> = ({
                         <div className="list-row-title">{c.text}</div>
                         <div className="list-row-sub">
                           c.{c.event_bar}:{c.event_beat}
-                          {c.cue_kind !== "count_in" ? ` · -${c.lead_beats}t` : ""}
+                          {c.cue_kind !== "count_in" ? ` · -${String(c.lead_beats).replace(".", ",")}t` : ""}
                           {isOut ? " · fora do início" : isSup ? " · ocultado" : ""}
                         </div>
                       </div>
@@ -900,7 +926,6 @@ export const CueInspector: React.FC<CueInspectorProps> = ({
               })}
             </div>
           </div>
-        </div>
       </fieldset>
     </div>
   );

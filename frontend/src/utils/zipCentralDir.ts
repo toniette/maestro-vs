@@ -1,5 +1,6 @@
 const AUDIO_EXTS = new Set([".wav", ".mp3", ".flac", ".m4a", ".ogg", ".aiff", ".aif"]);
 const JUNK_NAMES = new Set([".ds_store", "thumbs.db", "desktop.ini"]);
+const MAX_CENTRAL_DIR_BYTES = 16 * 1024 * 1024; // 16 MiB cap against forged CD sizes
 
 export interface ZipCentralEntry {
   name: string;
@@ -42,6 +43,9 @@ export function parseZipCentralDirectory(tailBytes: Uint8Array, totalFileSize: n
     if (cdOffset === 0xffffffff || cdSize === 0xffffffff || cdOffset + cdSize > totalFileSize) {
       return { audioEntries: [], ignoredCount: 0, error: "Formato ZIP64 não suportado no navegador." };
     }
+    if (cdSize > MAX_CENTRAL_DIR_BYTES) {
+      return { audioEntries: [], ignoredCount: 0, error: "Diretório central do ZIP excede o limite de segurança (16 MB)." };
+    }
 
     const cdBytes = await readSlice(cdOffset, cdSize);
     const cdView = new DataView(cdBytes.buffer, cdBytes.byteOffset, cdBytes.byteLength);
@@ -58,8 +62,12 @@ export function parseZipCentralDirectory(tailBytes: Uint8Array, totalFileSize: n
       const extraLen = cdView.getUint16(pos + 30, true);
       const commentLen = cdView.getUint16(pos + 32, true);
       const extAttr = cdView.getUint32(pos + 38, true);
+      const headerEnd = pos + 46 + nameLen + extraLen + commentLen;
+      if (pos + 46 + nameLen > cdBytes.byteLength || headerEnd > cdBytes.byteLength) {
+        return { audioEntries: [], ignoredCount, error: "Cabeçalho ZIP truncado ou inválido." };
+      }
       const rawName = decoder.decode(cdBytes.subarray(pos + 46, pos + 46 + nameLen)).replace(/\\/g, "/");
-      pos += 46 + nameLen + extraLen + commentLen;
+      pos = headerEnd;
 
       if (rawName.endsWith("/")) continue;
       if (rawName.includes("__MACOSX/")) {

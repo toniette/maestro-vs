@@ -3,6 +3,7 @@ import { ShieldCheck, SlidersHorizontal } from "lucide-react";
 import type { MultitrackAudioEngine } from "../audio/MultitrackAudioEngine";
 import type { MasterChainSettings, ShowPlan } from "../types";
 import { DEFAULT_MASTER_ORDER, normalizeMasterChain } from "../utils/dspParams";
+import { withShortcut } from "../utils/shortcuts";
 import { ShowMasterMiniMeter } from "./rack/RackMeters";
 
 interface ShowMasterLauncherProps {
@@ -42,18 +43,20 @@ export const ShowMasterLauncher: React.FC<ShowMasterLauncherProps> = ({
         <button
           type="button"
           className={`rack-power-btn ${cfg.enabled ? "on" : ""}`}
+          aria-pressed={cfg.enabled}
           disabled={locked}
-          onClick={() =>
+          onClick={(e) => {
+            if (e.detail > 0) e.currentTarget.blur();
             onToggleEnabled({
               ...cfg,
               enabled: !cfg.enabled,
               limiter_enabled: !cfg.enabled ? true : cfg.limiter_enabled,
-            })
-          }
+            });
+          }}
           title={cfg.enabled ? "Desligar Master do Show" : "Ligar Master do Show"}
         >
           <span className={`rack-led ${cfg.enabled ? "on" : ""}`} />
-          {cfg.enabled ? "Ativo" : "Original"}
+          {cfg.enabled ? "Ligado" : "Desligado"}
         </button>
       </div>
 
@@ -62,8 +65,12 @@ export const ShowMasterLauncher: React.FC<ShowMasterLauncherProps> = ({
         <button
           type="button"
           className="btn btn-secondary btn-sm"
-          onClick={onOpenRack}
+          onClick={(e) => {
+            if (e.detail > 0) e.currentTarget.blur();
+            onOpenRack();
+          }}
           style={{ whiteSpace: "nowrap" }}
+          title={withShortcut("Abrir / Fechar Painel Master", "toggle_master_rack")}
         >
           <SlidersHorizontal size={12} /> Abrir Rack
         </button>

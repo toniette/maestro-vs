@@ -264,6 +264,10 @@ describe("MultitrackAudioEngine live safety & memory hygiene", () => {
     expect(internal.musicBusGain.gain.value).toBeCloseTo(Math.pow(10, -6 / 20), 4);
     expect(internal.musicGlobalTrimGain.gain.value).toBeCloseTo(Math.pow(10, -12 / 20), 4);
 
+    engine.setSongLoudnessTrimDb(5.4);
+    expect(internal.musicBusGain.gain.value).toBeCloseTo(Math.pow(10, 5.4 / 20), 4);
+    expect(engine.getSongLoudnessTrimDb()).toBeCloseTo(5.4, 4);
+
     engine.dispose();
     expect(lastCtx!.closed).toBe(true);
     expect(lastCtx!.onstatechange).toBeNull();
@@ -613,6 +617,177 @@ describe("MultitrackAudioEngine live safety & memory hygiene", () => {
     // Active 12.0s clip MUST stay alive (not stopped, not duplicated)
     expect(activeClipSrc.stoppedAt).toBeNull();
     expect(lastCtx!.sources.length).toBe(sourcesBeforeEdit + 1);
+
+    engine.dispose();
+  });
+
+  it("enforces Split L/R StageOutputMode unity (pan=0 override), mono fold, zero startup bleed, and explicit 2ch buses", async () => {
+    const engine = new MultitrackAudioEngine();
+    await engine.loadProjectTracks(
+      "vs_split",
+      [makeTrack("click"), makeTrack("drums"), makeTrack("guitar")],
+      {
+        click: { volume: 1.0, pan: -1, muted: false, solo: false },
+        drums: { volume: 1.0, pan: 1, muted: false, solo: false },
+        guitar: { volume: 1.0, pan: -1, muted: false, solo: false, mono: true },
+      },
+      "v1",
+      undefined,
+      "v1"
+    );
+
+    const priv = engine as unknown as {
+      musicBusGain: MockGainNode;
+      guideBusGain: MockGainNode;
+      stageRouter: {
+        mLL: MockGainNode; mRL: MockGainNode; mLR: MockGainNode; mRR: MockGainNode;
+        gLL: MockGainNode; gRL: MockGainNode; gLR: MockGainNode; gRR: MockGainNode;
+      };
+      tracks: Map<string, { pan: { gainLL: MockGainNode; gainRL: MockGainNode; gainLR: MockGainNode; gainRR: MockGainNode } }>;
+    };
+
+    // Explicit 2-channel stereo configuration on musicBusGain and guideBusGain
+    expect(priv.musicBusGain.channelCount).toBe(2);
+    expect(priv.musicBusGain.channelCountMode).toBe("explicit");
+    expect(priv.guideBusGain.channelCount).toBe(2);
+    expect(priv.guideBusGain.channelCountMode).toBe("explicit");
+
+    // StageOutputRouter initialized directly with zero cross-bleed (no setTargetAtTime startup ramp from 1.0)
+    expect(priv.stageRouter.mRL.gain.value).toBe(0);
+    expect(priv.stageRouter.mLR.gain.value).toBe(0);
+    expect(priv.stageRouter.gRL.gain.value).toBe(0);
+    expect(priv.stageRouter.gLR.gain.value).toBe(0);
+
+    // In stereo mode, panned tracks keep their stereo pan matrix
+    expect(priv.tracks.get("drums")!.pan.gainLL.gain.value).toBeCloseTo(0, 6);
+    expect(priv.tracks.get("drums")!.pan.gainRR.gain.value).toBeCloseTo(0.5, 6);
+
+    // Switch to Split L/R (Guides Left, Music Right): effective pan MUST be forced to 0 for unity!
+    engine.setStageOutputMode("split_lr_guides_left");
+    // Router isolates guides -> L (0.5/0.5) and music -> R (0.5/0.5)
+    expect(priv.stageRouter.gLL.gain.value).toBeCloseTo(0.5, 6);
+    expect(priv.stageRouter.gRL.gain.value).toBeCloseTo(0.5, 6);
+    expect(priv.stageRouter.gLR.gain.value).toBe(0);
+    expect(priv.stageRouter.gRR.gain.value).toBe(0);
+    expect(priv.stageRouter.mLL.gain.value).toBe(0);
+    expect(priv.stageRouter.mRL.gain.value).toBe(0);
+    expect(priv.stageRouter.mLR.gain.value).toBeCloseTo(0.5, 6);
+    expect(priv.stageRouter.mRR.gain.value).toBeCloseTo(0.5, 6);
+
+    // Panned click (-1) and drums (+1) get pan=0 -> (ll=1, rl=0, lr=0, rr=1) => 0 dB unity after 0.5*(L+R) fold
+    const clickPan = priv.tracks.get("click")!.pan;
+    expect(clickPan.gainLL.gain.value).toBe(1);
+    expect(clickPan.gainRR.gain.value).toBe(1);
+    const drumsPan = priv.tracks.get("drums")!.pan;
+    expect(drumsPan.gainLL.gain.value).toBe(1);
+    expect(drumsPan.gainRR.gain.value).toBe(1);
+    // Mono guitar with pan=-1 gets pan=0 + mono=true -> (0.5, 0.5, 0.5, 0.5) => 0 dB unity after 0.5*(L+R) fold
+    const guitarPan = priv.tracks.get("guitar")!.pan;
+    expect(guitarPan.gainLL.gain.value).toBeCloseTo(0.5, 6);
+    expect(guitarPan.gainRL.gain.value).toBeCloseTo(0.5, 6);
+    expect(guitarPan.gainLR.gain.value).toBeCloseTo(0.5, 6);
+    expect(guitarPan.gainRR.gain.value).toBeCloseTo(0.5, 6);
+
+    engine.dispose();
+  });
+
+  it("holds panic gain attenuated until after 10ms fade-out stops (no 100% burst) on 2nd press, pause, stop, and timer completion", async () => {
+    const engine = new MultitrackAudioEngine();
+    await engine.loadProjectTracks(
+      "vs_panic_safe",
+      [makeTrack("click"), makeTrack("drums")],
+      {},
+      "v1",
+      undefined,
+      "v1"
+    );
+
+    const priv = engine as unknown as {
+      musicPanicGain: MockGainNode;
+      guidePanicGain: MockGainNode;
+      playbackGen: number;
+      outgoingSources: Set<MockBufferSourceNode>;
+      dspMasterNode: { port: { postMessage: ReturnType<typeof vi.fn> } } | null;
+    };
+    const masterPost = vi.fn();
+    priv.dspMasterNode = { port: { postMessage: masterPost } };
+
+    // 1) 2nd panic press: must NOT schedule 1.0 at now (must hold attenuated at now and restore at >= now + 0.015),
+    // must increment playbackGen, update currentTimeSec, and clear outgoingSources
+    lastCtx!.currentTime = 1.0;
+    await engine.play(0);
+    lastCtx!.currentTime = 1.525; // song t = 0.5s
+    const fakeOutgoing = new MockBufferSourceNode();
+    priv.outgoingSources.add(fakeOutgoing);
+    const genBefore = priv.playbackGen;
+
+    engine.triggerPanicFade(2.0, true);
+    priv.musicPanicGain.gain.ops.length = 0;
+    priv.musicPanicGain.gain.value = 0.4; // simulate mid-fade attenuated gain
+
+    engine.triggerPanicFade(2.0, true);
+    expect(priv.playbackGen).toBe(genBefore + 1);
+    expect(engine.getCurrentTime()).toBeCloseTo(0.5, 2);
+    expect(priv.outgoingSources.size).toBe(0);
+    expect(fakeOutgoing.stoppedAt).not.toBeNull();
+
+    const ops2nd = priv.musicPanicGain.gain.ops;
+    const holdOp = ops2nd.find((o) => o.type === "set" && o.time === 1.525);
+    const restoreOp = ops2nd.find((o) => o.type === "set" && o.value === 1.0);
+    expect(holdOp?.value).toBeCloseTo(0.4, 4);
+    expect(restoreOp).toBeDefined();
+    expect(restoreOp!.time).toBeGreaterThanOrEqual(1.525 + 0.015 - 1e-6);
+
+    // 2) Timer completion: stops immediately, resets dspMasterNode, and restores gain only at >= now + 0.015
+    lastCtx!.currentTime = 2.0;
+    await engine.play(0);
+    engine.triggerPanicFade(0.2, false);
+    priv.musicPanicGain.gain.ops.length = 0;
+    masterPost.mockClear();
+    lastCtx!.currentTime = 2.25;
+    vi.advanceTimersByTime(300);
+
+    expect(engine.getPlaying()).toBe(false);
+    expect(engine.isPanicActive()).toBe(false);
+    expect(masterPost).toHaveBeenCalledWith({ type: "reset" });
+    const restoreAfterTimer = priv.musicPanicGain.gain.ops.find((o) => o.type === "set" && o.value === 1.0);
+    expect(restoreAfterTimer).toBeDefined();
+    expect(restoreAfterTimer!.time).toBeGreaterThanOrEqual(2.25 + 0.015 - 1e-6);
+
+    // Clear mock node before dispose so dispose doesn't call disconnect on plain object
+    priv.dspMasterNode = null;
+    engine.dispose();
+  });
+
+  it("handles seek-while-playing via 7ms crossfade splice, pauses on suspended/interrupted statechange, and emits initial state", async () => {
+    const states: AudioContextState[] = [];
+    const engine = new MultitrackAudioEngine(undefined, undefined, (st) => states.push(st));
+    await engine.loadProjectTracks(
+      "vs_seek_ctx",
+      [makeTrack("drums")],
+      {},
+      "v1",
+      undefined,
+      "v1"
+    );
+    // Initial AudioContext state emitted in ensureContext()
+    expect(states).toContain("running");
+
+    lastCtx!.currentTime = 0.0;
+    await engine.play(0);
+    const initialSrc = lastCtx!.sources[lastCtx!.sources.length - 1];
+
+    // Seek while playing uses performQuantizedSplice (7ms crossfade, not 0ms hard cut)
+    lastCtx!.currentTime = 0.2;
+    engine.seek(1.0);
+    expect(engine.getPlaying()).toBe(true);
+    expect(initialSrc.stoppedAt).toBeCloseTo(0.2 + 0.005 + 0.007 + 0.002, 4);
+
+    // Unexpected suspension mid-playback pauses cleanly
+    lastCtx!.state = "suspended";
+    lastCtx!.onstatechange?.();
+    expect(engine.getPlaying()).toBe(false);
+    expect(states[states.length - 1]).toBe("suspended");
 
     engine.dispose();
   });

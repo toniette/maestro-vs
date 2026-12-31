@@ -170,7 +170,12 @@ export class RegenciaAutoSaveController {
       this.debounceTimer = null;
     }
     this.debouncedPayload = null;
-    if (hasBlankCue) return;
+    if (hasBlankCue) {
+      if (!this.inFlight && this.queued === null && this.status === "saving") {
+        this.setSaveStatus("idle", null);
+      }
+      return;
+    }
 
     const gen = ++this.clientGen;
     const payload: SavePayload = {
@@ -247,6 +252,7 @@ export class RegenciaAutoSaveController {
     if (projectId && this.debouncedPayload && this.debouncedPayload.projectId !== projectId) {
       return;
     }
+    this.clientGen += 1;
     if (this.debounceTimer !== null) {
       clearTimeout(this.debounceTimer);
       this.debounceTimer = null;

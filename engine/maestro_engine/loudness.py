@@ -163,9 +163,18 @@ def measure_project_processed_loudness(
         ir = generate_room_ir(sr)
         mix += convolve_stereo_room_ir(pad_or_trim(room_send_sum, max_len), ir, target_len=max_len)
 
-    with tempfile.NamedTemporaryFile(suffix=".wav", delete=True) as tmp:
-        save_audio_wav(tmp.name, mix, sr=sr, bit_depth=32, peak_limit=False)
-        return measure_loudness_ebur128_files([Path(tmp.name)], timeout_sec=timeout_sec)
+    tmp_path: Optional[Path] = None
+    try:
+        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
+            tmp_path = Path(tmp.name)
+        save_audio_wav(tmp_path, mix, sr=sr, bit_depth=32, peak_limit=False)
+        return measure_loudness_ebur128_files([tmp_path], timeout_sec=timeout_sec)
+    finally:
+        if tmp_path is not None and tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
 
 
 def compute_show_trim_db(

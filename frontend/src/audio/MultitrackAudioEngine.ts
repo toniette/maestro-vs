@@ -24,6 +24,7 @@ export interface TrackDspMeters {
 export interface MasterDspMeters {
   lowGrDb: number;
   midGrDb: number;
+  highMidGrDb: number;
   highGrDb: number;
   limiterGrDb: number;
   outputTpDbtp: number;
@@ -291,6 +292,28 @@ function downmixToMonoBuffer(ctx: AudioContext, buf: AudioBuffer): AudioBuffer {
   return mono;
 }
 
+async function runWithConcurrency<T>(
+  items: T[],
+  concurrency: number,
+  worker: (item: T) => Promise<void>
+): Promise<void> {
+  if (items.length === 0) return;
+  const limit = Math.max(1, Math.min(concurrency, items.length));
+  let cursor = 0;
+  const runners: Promise<void>[] = [];
+  for (let i = 0; i < limit; i++) {
+    runners.push(
+      (async () => {
+        while (cursor < items.length) {
+          const idx = cursor++;
+          await worker(items[idx]);
+        }
+      })()
+    );
+  }
+  await Promise.all(runners);
+}
+
 /**
  * Sample-accurate Web Audio API multitrack playback engine for MaestroVS.
  * - Authoritative natural end-of-song via AudioBufferSourceNode.onended (immune to rAF throttling).
@@ -312,6 +335,7 @@ export class MultitrackAudioEngine {
   // Persistent Phase 2 DSP pool (7 musical strips, 1 master bus, 1 integer guide delay, 1 shared room bus)
   private dspInitPromise: Promise<void> | null = null;
   private dspReady = false;
+  private dspMetersActive = true;
   private dspWasmBytes: ArrayBuffer | null = null;
   private dspRoomIr: { left: Float32Array; right: Float32Array } | null = null;
   private dspLatencySamples = 132;
@@ -326,6 +350,7 @@ export class MultitrackAudioEngine {
   private masterDspMeters: MasterDspMeters = {
     lowGrDb: 0,
     midGrDb: 0,
+    highMidGrDb: 0,
     highGrDb: 0,
     limiterGrDb: 0,
     outputTpDbtp: -96,
@@ -368,6 +393,8 @@ export class MultitrackAudioEngine {
     gain: GainNode;
     dedupKey: string;
     clipSig: string;
+    targetGain: number;
+    startWhen: number;
   }> = [];
   private activePreviewNodes: Array<{ src: AudioBufferSourceNode; gain: GainNode }> = [];
 
@@ -407,6 +434,12 @@ export class MultitrackAudioEngine {
   private lastSpliceKey = "";
 
   private loopTimerId: ReturnType<typeof setInterval> | null = null;
+  private pendingTrackDspPosts = new Map<string, TrackDspSettings>();
+  private trackDspSentThisFrame = new Set<string>();
+  private trackDspRafId: number | null = null;
+  private pendingMasterDspPost: MasterChainSettings | null | undefined = undefined;
+  private masterDspSentThisFrame = false;
+  private masterDspRafId: number | null = null;
   private outputDeviceId = "";
   private onOutputDeviceFallback?: (message: string) => void;
   private deviceChangeHandler: (() => void) | null = null;
@@ -430,11 +463,19 @@ export class MultitrackAudioEngine {
     if (!this.ctx) {
       this.ctx = new AudioContext({ latencyHint: "playback" });
       this.ctx.onstatechange = () => {
-        if (this.ctx) this.onAudioStateChange?.(this.ctx.state);
+        if (!this.ctx) return;
+        const st = this.ctx.state;
+        if (this.isPlaying && (st === "suspended" || (st as string) === "interrupted")) {
+          this.pause();
+        }
+        this.onAudioStateChange?.(st);
       };
 
       const musicBus = this.ctx.createGain();
       musicBus.gain.value = this.songLoudnessTrimLinear;
+      musicBus.channelCount = 2;
+      musicBus.channelCountMode = "explicit";
+      musicBus.channelInterpretation = "speakers";
       const musicGlobalTrim = this.ctx.createGain();
       musicGlobalTrim.gain.value = this.globalTrackTrimLinear;
       const musicPanic = this.ctx.createGain();
@@ -463,6 +504,9 @@ export class MultitrackAudioEngine {
 
       const guideBus = this.ctx.createGain();
       guideBus.gain.value = this.guideVolume;
+      guideBus.channelCount = 2;
+      guideBus.channelCountMode = "explicit";
+      guideBus.channelInterpretation = "speakers";
       const guidePanic = this.ctx.createGain();
       guidePanic.gain.value = 1.0;
       // guideBus -> [IntegerDelayWorklet(L_master, zero-lookahead clamp) spliced on init] -> guidePanic
@@ -471,7 +515,6 @@ export class MultitrackAudioEngine {
       this.guidePanicGain = guidePanic;
 
       this.stageRouter = this.createStageOutputRouter(this.ctx, previewGain, guidePanic);
-      this.applyStageOutputMode();
 
       this.silentSinkGain = this.ctx.createGain();
       this.silentSinkGain.gain.value = 0;
@@ -480,6 +523,7 @@ export class MultitrackAudioEngine {
       this.masterMeterTap = this.createMeterTap(this.ctx, this.masterGain, true);
       void this.initMeterWorklet(this.ctx);
       this.dspInitPromise = this.initDspPool(this.ctx);
+      this.onAudioStateChange?.(this.ctx.state);
 
       try {
         const storedOut = typeof localStorage !== "undefined" ? localStorage.getItem(AUDIO_OUTPUT_STORAGE_KEY) : null;
@@ -748,6 +792,7 @@ export class MultitrackAudioEngine {
     this.disconnectTapFallback(tap);
     if (tap.workletNode) {
       try {
+        tap.workletNode.port.postMessage({ type: "dispose" });
         tap.workletNode.port.onmessage = null;
         tap.sourceNode.disconnect(tap.workletNode);
         tap.workletNode.disconnect();
@@ -811,6 +856,9 @@ export class MultitrackAudioEngine {
       if (cur.size === 0) {
         this.meterSubscribers.delete(id);
       }
+      if (this.meterSubscribers.size === 0) {
+        this.stopMeterLoop();
+      }
     };
   }
 
@@ -834,6 +882,10 @@ export class MultitrackAudioEngine {
     if (this.meterRafId !== null || this.meterSubscribers.size === 0) return;
     this.meterLastTickMs = performance.now();
     const tick = (nowMs: number) => {
+      if (this.meterSubscribers.size === 0) {
+        this.meterRafId = null;
+        return;
+      }
       const dtSec = Math.min(0.1, Math.max(0.001, (nowMs - this.meterLastTickMs) / 1000));
       this.meterLastTickMs = nowMs;
       let anyAboveFloor = false;
@@ -937,6 +989,15 @@ export class MultitrackAudioEngine {
     const gainLR = ctx.createGain();
     const gainRR = ctx.createGain();
     const merger = ctx.createChannelMerger(2);
+
+    const st = this.mixStates[trackId];
+    const isMono = !GUIDE_TRACK_IDS.has(trackId) && Boolean(st?.mono);
+    const effectivePan = this.stageOutputMode === "stereo" ? (st?.pan ?? 0) : 0;
+    const m = computePanMatrix(effectivePan, isMono);
+    gainLL.gain.value = m.ll;
+    gainRL.gain.value = m.rl;
+    gainLR.gain.value = m.lr;
+    gainRR.gain.value = m.rr;
 
     gainNode.connect(splitter);
     splitter.connect(gainLL, 0);
@@ -1120,7 +1181,7 @@ export class MultitrackAudioEngine {
   }
 
   private fadeOutSingleRegenciaClip(
-    node: { src: AudioBufferSourceNode; gain: GainNode },
+    node: { src: AudioBufferSourceNode; gain: GainNode; targetGain: number; startWhen: number },
     atTime: number
   ): void {
     try {
@@ -1133,9 +1194,17 @@ export class MultitrackAudioEngine {
         }
       };
       node.gain.gain.cancelScheduledValues(atTime);
-      node.gain.gain.setValueAtTime(node.gain.gain.value, atTime);
-      node.gain.gain.linearRampToValueAtTime(0.0, atTime + 0.005);
-      node.src.stop(atTime + 0.006);
+      if (atTime < node.startWhen) {
+        node.gain.gain.setValueAtTime(0.0, atTime);
+        node.src.stop(atTime);
+      } else {
+        const curVal = Number.isFinite(node.gain.gain.value)
+          ? Math.min(node.targetGain, Math.max(0, node.gain.gain.value))
+          : node.targetGain;
+        node.gain.gain.setValueAtTime(curVal, atTime);
+        node.gain.gain.linearRampToValueAtTime(0.0, atTime + 0.005);
+        node.src.stop(atTime + 0.006);
+      }
     } catch {
       try {
         node.src.disconnect();
@@ -1157,6 +1226,32 @@ export class MultitrackAudioEngine {
 
     if (!enabled) {
       const regTrack = this.tracks.get("regencia");
+      if (this.isPlaying && this.ctx) {
+        const now = this.ctx.currentTime;
+        const swapAt = Math.max(now + 0.005, this.startCtxTime);
+        const offsetAtSwap = this.startOffsetSec + Math.max(0, swapAt - this.startCtxTime);
+        this.fadeOutActiveRegenciaClips(swapAt);
+        if (
+          this.regenciaSourceMode !== "original" &&
+          regTrack &&
+          !regTrack.isSparsePlaceholder &&
+          !regTrack.source &&
+          offsetAtSwap < regTrack.buffer.duration
+        ) {
+          const src = this.ctx.createBufferSource();
+          src.buffer = regTrack.buffer;
+          const fadeGain = this.ctx.createGain();
+          fadeGain.gain.setValueAtTime(0.0, swapAt);
+          fadeGain.gain.linearRampToValueAtTime(1.0, swapAt + 0.006);
+          src.connect(fadeGain);
+          fadeGain.connect(regTrack.gainNode);
+          src.start(swapAt, offsetAtSwap);
+          regTrack.source = src;
+          regTrack.fadeGain = fadeGain;
+        }
+      } else {
+        this.stopRegenciaClipNodesImmediate();
+      }
       if (regTrack?.isSparsePlaceholder && this.activeProjectId) {
         void this.hotSwapTrack(
           this.activeProjectId,
@@ -1255,13 +1350,23 @@ export class MultitrackAudioEngine {
       this.scheduledClipKeys.add(dedupKey);
       const gain = ctx.createGain();
       const targetGain = Math.min(1.2, clip.gain * this.regenciaVolumeScale);
-      const truncated = clip.max_duration_sec < buf.duration - 0.002;
+      const truncated = clipEnd < clip.start_sec + buf.duration - 0.002;
       const src = ctx.createBufferSource();
       src.buffer = buf;
       src.connect(gain);
       gain.connect(regTrack.gainNode);
 
-      const entry = { src, gain, dedupKey, clipSig };
+      const isMidClipStart = clip.start_sec < effectiveOffset;
+      const startWhen = isMidClipStart
+        ? effectiveScheduleAt
+        : effectiveScheduleAt + (clip.start_sec - effectiveOffset);
+      const playOffset = isMidClipStart ? effectiveOffset - clip.start_sec : 0;
+      const playDur = Math.max(
+        0.001,
+        isMidClipStart ? clipEnd - effectiveOffset : clipEnd - clip.start_sec
+      );
+
+      const entry = { src, gain, dedupKey, clipSig, targetGain, startWhen };
       src.onended = () => {
         const idx = this.activeRegenciaClipNodes.indexOf(entry);
         if (idx >= 0) this.activeRegenciaClipNodes.splice(idx, 1);
@@ -1273,19 +1378,16 @@ export class MultitrackAudioEngine {
         }
       };
 
-      const startWhen =
-        clip.start_sec < effectiveOffset
-          ? effectiveScheduleAt
-          : effectiveScheduleAt + (clip.start_sec - effectiveOffset);
-      const playOffset = clip.start_sec < effectiveOffset ? effectiveOffset - clip.start_sec : 0;
-      const playDur = Math.max(
-        0.001,
-        clip.start_sec < effectiveOffset ? clipEnd - effectiveOffset : clipEnd - clip.start_sec
-      );
-      gain.gain.setValueAtTime(targetGain, startWhen);
+      const fadeInSec = isMidClipStart && playDur > 0.006 ? Math.min(0.005, playDur * 0.25) : 0;
+      if (fadeInSec > 0) {
+        gain.gain.setValueAtTime(0.0, startWhen);
+        gain.gain.linearRampToValueAtTime(targetGain, startWhen + fadeInSec);
+      } else {
+        gain.gain.setValueAtTime(targetGain, startWhen);
+      }
       if (truncated && playDur > 0.004) {
         const fadeSec = Math.min(0.010, playDur * 0.4);
-        const fadeStart = Math.max(startWhen, startWhen + playDur - fadeSec);
+        const fadeStart = Math.max(startWhen + fadeInSec, startWhen + playDur - fadeSec);
         gain.gain.setValueAtTime(targetGain, fadeStart);
         gain.gain.linearRampToValueAtTime(0.0, startWhen + playDur);
       }
@@ -1326,6 +1428,16 @@ export class MultitrackAudioEngine {
     const gRR = ctx.createGain();
     const merger = ctx.createChannelMerger(2);
 
+    const m = computeStageRouterMatrix(this.stageOutputMode);
+    mLL.gain.value = m.music.ll;
+    mRL.gain.value = m.music.rl;
+    mLR.gain.value = m.music.lr;
+    mRR.gain.value = m.music.rr;
+    gLL.gain.value = m.guide.ll;
+    gRL.gain.value = m.guide.rl;
+    gLR.gain.value = m.guide.lr;
+    gRR.gain.value = m.guide.rr;
+
     musicSrc.connect(mSplit);
     mSplit.connect(mLL, 0);
     mSplit.connect(mRL, 1);
@@ -1365,6 +1477,30 @@ export class MultitrackAudioEngine {
     setParamSmooth(r.gRR.gain, m.guide.rr, ctx, 0.008);
   }
 
+  private postInitWasm(
+    node: AudioWorkletNode,
+    wasmBytes: ArrayBuffer,
+    wasmModule?: WebAssembly.Module | null
+  ): void {
+    if (wasmModule) {
+      try {
+        node.port.postMessage({
+          type: "init-wasm",
+          wasmModule,
+          abiVersion: DSP_ABI_VERSION,
+        });
+        return;
+      } catch {
+        // Fallback to cloning ArrayBuffer bytes if environment disallows structured-cloning Module
+      }
+    }
+    const copy = wasmBytes.slice(0);
+    node.port.postMessage(
+      { type: "init-wasm", wasmBytes: copy, abiVersion: DSP_ABI_VERSION },
+      [copy]
+    );
+  }
+
   private async initDspPool(ctx: AudioContext): Promise<void> {
     const res: DspWorkletLoadResult = await loadDspWorklets(ctx);
     if (!res.ready || !res.wasmBytes || this.ctx !== ctx) return;
@@ -1372,7 +1508,26 @@ export class MultitrackAudioEngine {
     this.dspRoomIr = res.roomIr;
     this.dspLatencySamples = res.latencySamples;
 
+    const createdStrips = new Map<string, AudioWorkletNode>();
+    let masterNode: AudioWorkletNode | null = null;
+    let delayNode: AudioWorkletNode | null = null;
+    let readyTimeoutId: ReturnType<typeof setTimeout> | null = null;
+
+    const disposeNode = (node: AudioWorkletNode | null | undefined) => {
+      if (!node) return;
+      try {
+        node.port.postMessage({ type: "dispose" });
+        node.port.onmessage = null;
+        node.disconnect();
+      } catch {
+        // ignore
+      }
+    };
+
     try {
+      const readyPromises: Promise<void>[] = [];
+      let masterLatency = res.latencySamples;
+
       // 1) Persistent 7 musical WASM channel strips (guides never allocate WASM strips)
       for (const id of MUSICAL_DSP_TRACK_IDS) {
         const node = new AudioWorkletNode(ctx, CHANNEL_STRIP_PROCESSOR_NAME, {
@@ -1382,10 +1537,24 @@ export class MultitrackAudioEngine {
           channelCount: 2,
           channelCountMode: "explicit",
         });
+        let settled = false;
+        let resolveReady!: () => void;
+        let rejectReady!: (err: Error) => void;
+        readyPromises.push(
+          new Promise<void>((resolve, reject) => {
+            resolveReady = resolve;
+            rejectReady = reject;
+          })
+        );
         node.port.onmessage = (ev) => {
           const msg = ev.data;
           if (!msg) return;
-          if (msg.type === "meters") {
+          if (msg.type === "ready") {
+            if (!settled) {
+              settled = true;
+              resolveReady();
+            }
+          } else if (msg.type === "meters") {
             this.trackDspMeters.set(id, {
               gateOpen: Number(msg.gateOpen ?? 1),
               gateGrDb: Number(msg.gateGrDb ?? 0),
@@ -1394,31 +1563,56 @@ export class MultitrackAudioEngine {
             });
           } else if (msg.type === "error") {
             console.error(`[AudioWorklet:${id}]`, msg.message, msg.code ?? "");
+            if (!settled) {
+              settled = true;
+              rejectReady(new Error(String(msg.message ?? "strip init error")));
+            }
           }
         };
-        const wasmCopy = res.wasmBytes.slice(0);
-        node.port.postMessage({ type: "init-wasm", wasmBytes: wasmCopy, abiVersion: DSP_ABI_VERSION }, [wasmCopy]);
+        this.postInitWasm(node, res.wasmBytes, res.wasmModule);
         node.port.postMessage({ type: "set-params", params: trackDspToFloat64Array(this.trackDspMap[id], id) });
-        this.dspStripPool.set(id, node);
+        node.port.postMessage({ type: "set-meters-active", active: this.dspMetersActive });
+        createdStrips.set(id, node);
       }
 
-      // 2) MasterBusWorklet spliced between musicBusGain and musicGlobalTrimGain
-      const masterNode = new AudioWorkletNode(ctx, MASTER_BUS_PROCESSOR_NAME, {
+      // 2) MasterBusWorklet (wait for ready before splicing into audio graph)
+      masterNode = new AudioWorkletNode(ctx, MASTER_BUS_PROCESSOR_NAME, {
         numberOfInputs: 1,
         numberOfOutputs: 1,
         outputChannelCount: [2],
         channelCount: 2,
         channelCountMode: "explicit",
       });
+      let masterSettled = false;
+      let resolveMaster!: () => void;
+      let rejectMaster!: (err: Error) => void;
+      readyPromises.push(
+        new Promise<void>((resolve, reject) => {
+          resolveMaster = resolve;
+          rejectMaster = reject;
+        })
+      );
       masterNode.port.onmessage = (ev) => {
         const msg = ev.data;
         if (!msg) return;
-        if (msg.type === "ready" && typeof msg.latencySamples === "number") {
-          this.dspLatencySamples = msg.latencySamples;
+        if (msg.type === "ready") {
+          if (typeof msg.latencySamples === "number" && msg.latencySamples > 0) {
+            masterLatency = msg.latencySamples;
+            this.dspLatencySamples = msg.latencySamples;
+            this.guideDelayNode?.port.postMessage({
+              type: "set-delay",
+              delaySamples: msg.latencySamples,
+            });
+          }
+          if (!masterSettled) {
+            masterSettled = true;
+            resolveMaster();
+          }
         } else if (msg.type === "meters") {
           this.masterDspMeters = {
             lowGrDb: Number(msg.lowGrDb ?? 0),
             midGrDb: Number(msg.midGrDb ?? 0),
+            highMidGrDb: Number(msg.highMidGrDb ?? 0),
             highGrDb: Number(msg.highGrDb ?? 0),
             limiterGrDb: Number(msg.limiterGrDb ?? 0),
             outputTpDbtp: Number(msg.outputTpDbtp ?? -96),
@@ -1426,29 +1620,58 @@ export class MultitrackAudioEngine {
           };
         } else if (msg.type === "error") {
           console.error("[AudioWorklet:master]", msg.message, msg.code ?? "");
+          if (!masterSettled) {
+            masterSettled = true;
+            rejectMaster(new Error(String(msg.message ?? "master init error")));
+          }
         }
       };
-      const mWasm = res.wasmBytes.slice(0);
-      masterNode.port.postMessage({ type: "init-wasm", wasmBytes: mWasm, abiVersion: DSP_ABI_VERSION }, [mWasm]);
+      this.postInitWasm(masterNode, res.wasmBytes, res.wasmModule);
       masterNode.port.postMessage({ type: "set-params", params: masterChainToFloat64Array(this.masterChain) });
+      masterNode.port.postMessage({ type: "set-meters-active", active: this.dspMetersActive });
+
+      // Wait for all WASM worklets to finish initializing before splicing the graph
+      await Promise.race([
+        Promise.all(readyPromises),
+        new Promise<never>((_, reject) => {
+          readyTimeoutId = setTimeout(() => reject(new Error("DSP worklet ready timeout")), 5000);
+        }),
+      ]);
+      if (readyTimeoutId !== null) {
+        clearTimeout(readyTimeoutId);
+        readyTimeoutId = null;
+      }
+
+      if (this.ctx !== ctx) {
+        for (const node of createdStrips.values()) disposeNode(node);
+        disposeNode(masterNode);
+        return;
+      }
+
+      this.dspLatencySamples = masterLatency;
+
+      // 3) IntegerDelayWorklet(L_master, zero-lookahead clamp) synced to master's actual latencySamples
+      delayNode = new AudioWorkletNode(ctx, INTEGER_DELAY_PROCESSOR_NAME, {
+        numberOfInputs: 1,
+        numberOfOutputs: 1,
+        outputChannelCount: [2],
+        channelCount: 2,
+        channelCountMode: "explicit",
+        processorOptions: { delaySamples: this.dspLatencySamples, clamp: true, ceiling: 0.995 },
+      });
+
+      // Commit pool and splice atomically now that every worklet is ready
+      for (const [id, node] of createdStrips.entries()) {
+        this.dspStripPool.set(id, node);
+      }
       this.dspMasterNode = masterNode;
+      this.guideDelayNode = delayNode;
 
       if (this.musicBusGain && this.musicGlobalTrimGain) {
         try { this.musicBusGain.disconnect(this.musicGlobalTrimGain); } catch { /* ignore */ }
         this.musicBusGain.connect(masterNode);
         masterNode.connect(this.musicGlobalTrimGain);
       }
-
-      // 3) IntegerDelayWorklet(L_master, zero-lookahead clamp) on guideBus
-      const delayNode = new AudioWorkletNode(ctx, INTEGER_DELAY_PROCESSOR_NAME, {
-        numberOfInputs: 1,
-        numberOfOutputs: 1,
-        outputChannelCount: [2],
-        channelCount: 2,
-        channelCountMode: "explicit",
-        processorOptions: { delaySamples: res.latencySamples, clamp: true, ceiling: 0.995 },
-      });
-      this.guideDelayNode = delayNode;
       if (this.guideBusGain && this.guidePanicGain) {
         try { this.guideBusGain.disconnect(this.guidePanicGain); } catch { /* ignore */ }
         this.guideBusGain.connect(delayNode);
@@ -1472,6 +1695,34 @@ export class MultitrackAudioEngine {
       this.dspReady = true;
       this.applyAllMixStates();
     } catch {
+      if (readyTimeoutId !== null) {
+        clearTimeout(readyTimeoutId);
+        readyTimeoutId = null;
+      }
+      for (const node of createdStrips.values()) disposeNode(node);
+      for (const node of this.dspStripPool.values()) disposeNode(node);
+      this.dspStripPool.clear();
+      disposeNode(masterNode);
+      if (this.dspMasterNode && this.dspMasterNode !== masterNode) disposeNode(this.dspMasterNode);
+      this.dspMasterNode = null;
+      disposeNode(delayNode);
+      if (this.guideDelayNode && this.guideDelayNode !== delayNode) disposeNode(this.guideDelayNode);
+      this.guideDelayNode = null;
+
+      // Restore direct bypass connections so audio graph is never left severed
+      if (this.ctx === ctx) {
+        if (this.musicBusGain && this.musicGlobalTrimGain) {
+          try { this.musicBusGain.disconnect(); } catch { /* ignore */ }
+          this.musicBusGain.connect(this.musicGlobalTrimGain);
+        }
+        if (this.guideBusGain && this.guidePanicGain) {
+          try { this.guideBusGain.disconnect(); } catch { /* ignore */ }
+          this.guideBusGain.connect(this.guidePanicGain);
+        }
+        for (const tr of this.tracks.values()) {
+          tr.inputNode = undefined;
+        }
+      }
       this.dspReady = false;
     }
   }
@@ -1505,10 +1756,29 @@ export class MultitrackAudioEngine {
   setStageOutputMode(mode: StageOutputMode): void {
     this.stageOutputMode = mode;
     this.applyStageOutputMode();
+    this.applyAllMixStates();
   }
 
   getStageOutputMode(): StageOutputMode {
     return this.stageOutputMode;
+  }
+
+  setDspMetersActive(active: boolean): void {
+    this.dspMetersActive = Boolean(active);
+    for (const strip of this.dspStripPool.values()) {
+      try {
+        strip.port.postMessage({ type: "set-meters-active", active: this.dspMetersActive });
+      } catch {
+        // ignore
+      }
+    }
+    if (this.dspMasterNode) {
+      try {
+        this.dspMasterNode.port.postMessage({ type: "set-meters-active", active: this.dspMetersActive });
+      } catch {
+        // ignore
+      }
+    }
   }
 
   setTrackDspMap(trackDsp: Record<string, TrackDspSettings>): void {
@@ -1525,9 +1795,22 @@ export class MultitrackAudioEngine {
     }
   }
 
-  setTrackDsp(trackId: string, cfg: TrackDspSettings): void {
-    if (isGuideTrack(trackId)) return;
-    this.trackDspMap = { ...this.trackDspMap, [trackId]: cfg };
+  private cancelDspCoalescers(): void {
+    if (this.trackDspRafId !== null && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(this.trackDspRafId);
+      this.trackDspRafId = null;
+    }
+    this.pendingTrackDspPosts.clear();
+    this.trackDspSentThisFrame.clear();
+    if (this.masterDspRafId !== null && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(this.masterDspRafId);
+      this.masterDspRafId = null;
+    }
+    this.pendingMasterDspPost = undefined;
+    this.masterDspSentThisFrame = false;
+  }
+
+  private postTrackDspNow(trackId: string, cfg: TrackDspSettings): void {
     const strip = this.dspStripPool.get(trackId);
     if (strip) {
       strip.port.postMessage({ type: "set-params", params: trackDspToFloat64Array(cfg, trackId) });
@@ -1538,10 +1821,62 @@ export class MultitrackAudioEngine {
     }
   }
 
-  setMasterChain(cfg: MasterChainSettings | null): void {
-    this.masterChain = cfg;
+  private postMasterDspNow(cfg: MasterChainSettings | null): void {
     if (this.dspMasterNode) {
       this.dspMasterNode.port.postMessage({ type: "set-params", params: masterChainToFloat64Array(cfg) });
+    }
+  }
+
+  setTrackDsp(trackId: string, cfg: TrackDspSettings): void {
+    if (isGuideTrack(trackId)) return;
+    this.trackDspMap = { ...this.trackDspMap, [trackId]: cfg };
+    if (typeof requestAnimationFrame !== "function") {
+      this.postTrackDspNow(trackId, cfg);
+      return;
+    }
+    if (!this.trackDspSentThisFrame.has(trackId)) {
+      this.trackDspSentThisFrame.add(trackId);
+      this.postTrackDspNow(trackId, cfg);
+    } else {
+      this.pendingTrackDspPosts.set(trackId, cfg);
+    }
+    if (this.trackDspRafId === null) {
+      this.trackDspRafId = requestAnimationFrame(() => {
+        this.trackDspRafId = null;
+        this.trackDspSentThisFrame.clear();
+        if (this.pendingTrackDspPosts.size > 0) {
+          const batch = Array.from(this.pendingTrackDspPosts.entries());
+          this.pendingTrackDspPosts.clear();
+          for (const [id, pendingCfg] of batch) {
+            this.postTrackDspNow(id, pendingCfg);
+          }
+        }
+      });
+    }
+  }
+
+  setMasterChain(cfg: MasterChainSettings | null): void {
+    this.masterChain = cfg;
+    if (typeof requestAnimationFrame !== "function") {
+      this.postMasterDspNow(cfg);
+      return;
+    }
+    if (!this.masterDspSentThisFrame) {
+      this.masterDspSentThisFrame = true;
+      this.postMasterDspNow(cfg);
+    } else {
+      this.pendingMasterDspPost = cfg;
+    }
+    if (this.masterDspRafId === null) {
+      this.masterDspRafId = requestAnimationFrame(() => {
+        this.masterDspRafId = null;
+        this.masterDspSentThisFrame = false;
+        if (this.pendingMasterDspPost !== undefined) {
+          const pending = this.pendingMasterDspPost;
+          this.pendingMasterDspPost = undefined;
+          this.postMasterDspNow(pending);
+        }
+      });
     }
   }
 
@@ -1613,6 +1948,7 @@ export class MultitrackAudioEngine {
       try { strip.disconnect(); } catch { /* ignore */ }
       strip.port.postMessage({ type: "reset" });
     }
+    this.dspMasterNode?.port.postMessage({ type: "reset" });
     this.guideDelayNode?.port.postMessage({ type: "reset" });
     this.tracks.clear();
     this.activeBytes = 0;
@@ -1654,7 +1990,7 @@ export class MultitrackAudioEngine {
     }
   }
 
-  private resetPanicState(): void {
+  private resetPanicState(restoreDelaySec = 0): void {
     this.panicGen += 1;
     if (this.panicTimer !== null) {
       clearTimeout(this.panicTimer);
@@ -1663,14 +1999,61 @@ export class MultitrackAudioEngine {
     this.panicActive = false;
     this.onPanicStateChange?.(false);
     const now = this.ctx?.currentTime ?? 0;
+    const delay = Math.max(0, restoreDelaySec);
     if (this.musicPanicGain) {
+      const cur = Number.isFinite(this.musicPanicGain.gain.value) ? this.musicPanicGain.gain.value : 1.0;
       this.musicPanicGain.gain.cancelScheduledValues(now);
-      this.musicPanicGain.gain.setValueAtTime(1.0, now);
+      if (delay > 0) {
+        this.musicPanicGain.gain.setValueAtTime(cur, now);
+        this.musicPanicGain.gain.setValueAtTime(1.0, now + delay);
+      } else {
+        this.musicPanicGain.gain.setValueAtTime(1.0, now);
+      }
     }
     if (this.guidePanicGain) {
+      const cur = Number.isFinite(this.guidePanicGain.gain.value) ? this.guidePanicGain.gain.value : 1.0;
       this.guidePanicGain.gain.cancelScheduledValues(now);
-      this.guidePanicGain.gain.setValueAtTime(1.0, now);
+      if (delay > 0) {
+        this.guidePanicGain.gain.setValueAtTime(cur, now);
+        this.guidePanicGain.gain.setValueAtTime(1.0, now + delay);
+      } else {
+        this.guidePanicGain.gain.setValueAtTime(1.0, now);
+      }
     }
+  }
+
+  private stopOutgoingSourcesImmediate(): void {
+    for (const oldSrc of this.outgoingSources) {
+      try {
+        oldSrc.onended = null;
+        oldSrc.stop();
+        oldSrc.buffer = null;
+        oldSrc.disconnect();
+      } catch {
+        // ignore
+      }
+    }
+    this.outgoingSources.clear();
+  }
+
+  private getAuthoritativeTrackId(): string | null {
+    let authKey: string | null = null;
+    let authDur = -1;
+    let hasNonRegencia = false;
+    for (const id of this.tracks.keys()) {
+      if (id !== "regencia") {
+        hasNonRegencia = true;
+        break;
+      }
+    }
+    for (const [id, tr] of this.tracks.entries()) {
+      if (hasNonRegencia && id === "regencia") continue;
+      if (tr.buffer.duration > authDur) {
+        authDur = tr.buffer.duration;
+        authKey = id;
+      }
+    }
+    return authKey;
   }
 
   setPanicStateListener(cb?: (active: boolean) => void): void {
@@ -1685,11 +2068,9 @@ export class MultitrackAudioEngine {
     if (!this.isPlaying || !this.ctx) return;
     const now = this.ctx.currentTime;
     if (this.panicActive) {
-      this.panicGen += 1;
-      if (this.panicTimer !== null) {
-        clearTimeout(this.panicTimer);
-        this.panicTimer = null;
-      }
+      this.playbackGen += 1;
+      this.currentTimeSec = this.getCurrentTime();
+      this.stopOutgoingSourcesImmediate();
       for (const tr of this.tracks.values()) {
         if (tr.source) this.retireSourceWithFade(tr.source, tr.fadeGain, now, 0.010);
         tr.source = undefined;
@@ -1698,7 +2079,7 @@ export class MultitrackAudioEngine {
       this.stopRegenciaClipNodesImmediate();
       this.isPlaying = false;
       this.stopLoopTicker();
-      this.resetPanicState();
+      this.resetPanicState(0.015);
       this.onTimeUpdate?.(this.currentTimeSec, false);
       return;
     }
@@ -1722,8 +2103,21 @@ export class MultitrackAudioEngine {
     this.panicTimer = setTimeout(() => {
       if (this.panicGen !== myPanicGen) return;
       this.panicTimer = null;
-      this.stop();
-      this.resetPanicState();
+      this.playbackGen += 1;
+      this.stopSourcesOnly();
+      this.dspMasterNode?.port.postMessage({ type: "reset" });
+      if (this.ctx && this.dspReady) {
+        this.rebuildRoomConvolver(this.ctx);
+      }
+      this.isPlaying = false;
+      this.currentTimeSec = 0;
+      this.startOffsetSec = 0;
+      if (this.previewFadeGain && this.ctx) {
+        setParamSmooth(this.previewFadeGain.gain, 1.0, this.ctx, 0.01);
+      }
+      this.stopLoopTicker();
+      this.resetPanicState(0.015);
+      this.onTimeUpdate?.(0, false);
     }, Math.round((rampDur + 0.04) * 1000));
   }
 
@@ -1735,8 +2129,21 @@ export class MultitrackAudioEngine {
     mixStates: Record<string, TrackMixState>
   ): void {
     const ctx = this.ensureContext();
-    this.resetPanicState();
+    const prevProjectId = this.activeProjectId;
+    this.resetPanicState(0);
     this.disposeActiveTracks();
+    this.queuedJump = null;
+    this.queuedJumpListener?.(null);
+    this.loopEnabled = false;
+    this.loopStartSec = 0;
+    this.loopEndSec = 0;
+    this.loopExiting = false;
+    this.loopExitBoundaries = [];
+    this.activeTransposeSemitones = 0;
+    this.lastSpliceKey = "";
+    if (prevProjectId !== null && prevProjectId !== projectId) {
+      this.regenciaSchedule = [];
+    }
     if (this.dspReady) {
       this.rebuildRoomConvolver(ctx);
     }
@@ -1817,7 +2224,8 @@ export class MultitrackAudioEngine {
     projectId: string,
     trackInfos: StemTrackInfo[],
     versionKey: string,
-    cacheBust: string | number
+    cacheBust: string | number,
+    useSparseRegencia?: boolean
   ): Promise<void> {
     if (
       this.preloaded &&
@@ -1836,46 +2244,45 @@ export class MultitrackAudioEngine {
     this.preloadAbort = abort;
 
     const ctx = this.ensureContext();
+    const sparseMode = useSparseRegencia !== undefined ? useSparseRegencia : this.regenciaSparseEnabled;
     const buffers = new Map<string, AudioBuffer>();
     let maxDur = 0;
     let totalBytes = 0;
+    let aborted = false;
 
     try {
-      for (const info of trackInfos) {
-        if (info.id === "regencia" && this.regenciaSparseEnabled) {
+      await runWithConcurrency(trackInfos, 3, async (info) => {
+        if (aborted || myGen !== this.preloadGen || abort.signal.aborted) return;
+        if (info.id === "regencia" && sparseMode) {
           buffers.set("regencia", ctx.createBuffer(1, 1, ctx.sampleRate || 44100));
-          continue;
-        }
-        if (myGen !== this.preloadGen || abort.signal.aborted) {
-          buffers.clear();
           return;
         }
         const res = await fetch(trackWavUrl(projectId, info.id, cacheBust), {
           signal: abort.signal,
         });
         if (!res.ok) {
-          buffers.clear();
+          aborted = true;
+          abort.abort();
           return;
         }
         const arrBuf = await res.arrayBuffer();
-        if (myGen !== this.preloadGen || abort.signal.aborted) {
-          buffers.clear();
-          return;
-        }
+        if (aborted || myGen !== this.preloadGen || abort.signal.aborted) return;
         let audioBuf = await ctx.decodeAudioData(arrBuf);
+        if (aborted || myGen !== this.preloadGen || abort.signal.aborted) return;
         if (info.id === "click" && audioBuf.numberOfChannels > 1) {
           audioBuf = downmixToMonoBuffer(ctx, audioBuf);
         }
         totalBytes += estimateBufferBytes(audioBuf);
         if (this.activeBytes + totalBytes > MAX_PRELOAD_TOTAL_BYTES) {
+          aborted = true;
+          abort.abort();
           buffers.clear();
           return;
         }
         buffers.set(info.id, audioBuf);
         maxDur = Math.max(maxDur, audioBuf.duration);
-        await new Promise((r) => window.setTimeout(r, 12));
-      }
-      if (myGen !== this.preloadGen || abort.signal.aborted) {
+      });
+      if (aborted || myGen !== this.preloadGen || abort.signal.aborted) {
         buffers.clear();
         return;
       }
@@ -1897,6 +2304,7 @@ export class MultitrackAudioEngine {
     onProgress?: (loaded: number, total: number) => void,
     versionKey = ""
   ): Promise<void> {
+    this.invalidateCache(projectId);
     this.stop();
     this.loadAbort?.abort();
     const abort = new AbortController();
@@ -1910,31 +2318,27 @@ export class MultitrackAudioEngine {
     let maxDur = 0;
 
     try {
-      for (const info of trackInfos) {
+      await runWithConcurrency(trackInfos, 4, async (info) => {
+        if (myGen !== this.loadGen || abort.signal.aborted) return;
         if (info.id === "regencia" && this.regenciaSparseEnabled) {
           buffers.set("regencia", ctx.createBuffer(1, 1, ctx.sampleRate || 44100));
           loadedCount += 1;
           onProgress?.(loadedCount, trackInfos.length);
-          continue;
-        }
-        if (myGen !== this.loadGen || abort.signal.aborted) {
-          buffers.clear();
           return;
         }
         try {
           const res = await fetch(trackWavUrl(projectId, info.id, cacheBust), {
             signal: abort.signal,
           });
+          if (myGen !== this.loadGen || abort.signal.aborted) return;
           if (!res.ok) {
             failed.push(info.name || info.id);
-            continue;
-          }
-          const arrBuf = await res.arrayBuffer();
-          if (myGen !== this.loadGen || abort.signal.aborted) {
-            buffers.clear();
             return;
           }
+          const arrBuf = await res.arrayBuffer();
+          if (myGen !== this.loadGen || abort.signal.aborted) return;
           let audioBuf = await ctx.decodeAudioData(arrBuf);
+          if (myGen !== this.loadGen || abort.signal.aborted) return;
           if (info.id === "click" && audioBuf.numberOfChannels > 1) {
             audioBuf = downmixToMonoBuffer(ctx, audioBuf);
           }
@@ -1943,13 +2347,10 @@ export class MultitrackAudioEngine {
           loadedCount += 1;
           onProgress?.(loadedCount, trackInfos.length);
         } catch {
-          if (abort.signal.aborted || myGen !== this.loadGen) {
-            buffers.clear();
-            return;
-          }
+          if (abort.signal.aborted || myGen !== this.loadGen) return;
           failed.push(info.name || info.id);
         }
-      }
+      });
     } catch (err) {
       buffers.clear();
       throw err;
@@ -2000,6 +2401,9 @@ export class MultitrackAudioEngine {
         return;
       }
       audioBuf = await ctx.decodeAudioData(arrBuf);
+      if (trackId === "click" && audioBuf.numberOfChannels > 1) {
+        audioBuf = downmixToMonoBuffer(ctx, audioBuf);
+      }
     } catch (err) {
       if (abort.signal.aborted || mySwapGen !== this.hotSwapGens.get(trackId)) return;
       throw err;
@@ -2037,6 +2441,9 @@ export class MultitrackAudioEngine {
       maxDur = Math.max(maxDur, tr.buffer.duration);
       totalBytes += estimateBufferBytes(tr.buffer);
     }
+    if (this.regenciaOriginalBuffer) {
+      totalBytes += estimateBufferBytes(this.regenciaOriginalBuffer);
+    }
     this.durationSec = maxDur || audioBuf.duration;
     this.activeBytes = totalBytes;
     if (versionKey !== undefined) {
@@ -2046,10 +2453,15 @@ export class MultitrackAudioEngine {
     this.applyAllMixStates();
 
     if (!this.isPlaying) return;
+    if (trackId === "regencia" && (this.regenciaSourceMode === "original" || this.regenciaSparseEnabled)) {
+      return;
+    }
 
     // Crossfade only this track's source over 5ms without pausing the rest of the band
     const swapAt = Math.max(ctx.currentTime + 0.02, this.startCtxTime);
     const offsetAtSwap = this.startOffsetSec + Math.max(0, swapAt - this.startCtxTime);
+    const isAuthTrack = Boolean(existing.source?.onended) || trackId === this.getAuthoritativeTrackId();
+    const myPlayGen = this.playbackGen;
 
     const oldSrc = existing.source;
     const oldFade = existing.fadeGain;
@@ -2067,6 +2479,13 @@ export class MultitrackAudioEngine {
       newFade.gain.linearRampToValueAtTime(1.0, swapAt + 0.005);
       newSrc.connect(newFade);
       newFade.connect(existing.inputNode ?? existing.gainNode);
+      if (isAuthTrack) {
+        newSrc.onended = () => {
+          if (myPlayGen !== this.playbackGen || !this.isPlaying || this.loopEnabled) return;
+          this.stop();
+          this.onPlaybackEnded?.();
+        };
+      }
       newSrc.start(swapAt, offsetAtSwap);
       existing.source = newSrc;
       existing.fadeGain = newFade;
@@ -2094,6 +2513,7 @@ export class MultitrackAudioEngine {
     if (this.isPlaying) {
       return false;
     }
+    this.abortAllHotSwaps();
     const ctx = this.ensureContext();
     let swapped = 0;
     for (const [id, buf] of buffers.entries()) {
@@ -2148,10 +2568,31 @@ export class MultitrackAudioEngine {
     }
   }
 
+  private async resumeContextBounded(ctx: AudioContext, timeoutMs = 1500): Promise<boolean> {
+    if (ctx.state === "running") return true;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    try {
+      await Promise.race([
+        ctx.resume(),
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, timeoutMs);
+        }),
+      ]);
+    } catch {
+      // resume rejected without user gesture
+    } finally {
+      if (timer !== null) clearTimeout(timer);
+    }
+    return (ctx.state as AudioContextState) === "running";
+  }
+
   async playVoicePreview(wavBytes: ArrayBuffer): Promise<void> {
     this.stopPreviews();
     const ctx = this.ensureContext();
-    if (ctx.state === "suspended") await ctx.resume();
+    if (!(await this.resumeContextBounded(ctx))) {
+      this.onAudioStateChange?.(ctx.state);
+      return;
+    }
     const buf = await ctx.decodeAudioData(wavBytes.slice(0));
     const gain = ctx.createGain();
     gain.gain.setValueAtTime(Math.min(1.2, this.regenciaVolumeScale), ctx.currentTime);
@@ -2179,7 +2620,10 @@ export class MultitrackAudioEngine {
   ): Promise<number> {
     this.stopPreviews();
     const ctx = this.ensureContext();
-    if (ctx.state === "suspended") await ctx.resume();
+    if (!(await this.resumeContextBounded(ctx))) {
+      this.onAudioStateChange?.(ctx.state);
+      return 0;
+    }
     const now = ctx.currentTime + 0.02;
     let scheduled = 0;
     for (const step of steps) {
@@ -2353,22 +2797,7 @@ export class MultitrackAudioEngine {
     this.fadeOutActiveRegenciaClips(spliceAt);
 
     // Choose authoritative end-of-song track
-    let authKey: string | null = null;
-    let authDur = -1;
-    let hasNonReg = false;
-    for (const id of this.tracks.keys()) {
-      if (id !== "regencia") {
-        hasNonReg = true;
-        break;
-      }
-    }
-    for (const [id, tr] of this.tracks.entries()) {
-      if (hasNonReg && id === "regencia") continue;
-      if (tr.buffer.duration > authDur) {
-        authDur = tr.buffer.duration;
-        authKey = id;
-      }
-    }
+    const authKey = this.getAuthoritativeTrackId();
 
     for (const [id, tr] of this.tracks.entries()) {
       if (id === "regencia") {
@@ -2458,7 +2887,9 @@ export class MultitrackAudioEngine {
     const clamped = Math.max(-18, Math.min(12, Number.isFinite(db) ? db : 0));
     this.songLoudnessTrimDb = clamped;
     this.songLoudnessTrimLinear = clamped === 0 ? 1.0 : Math.pow(10, clamped / 20);
-    this.applyAllMixStates();
+    if (this.musicBusGain && this.ctx) {
+      setParamSmooth(this.musicBusGain.gain, this.songLoudnessTrimLinear, this.ctx, 0.012);
+    }
   }
 
   getSongLoudnessTrimDb(): number {
@@ -2486,7 +2917,8 @@ export class MultitrackAudioEngine {
       const audible = !st.muted && (!anySolo || st.solo);
       setParamSmooth(tr.gainNode.gain, audible ? st.volume : 0.0, ctx, 0.012);
       const isMono = !GUIDE_TRACK_IDS.has(id) && Boolean(st.mono);
-      const m = computePanMatrix(st.pan, isMono);
+      const effectivePan = this.stageOutputMode === "stereo" ? st.pan : 0;
+      const m = computePanMatrix(effectivePan, isMono);
       setParamSmooth(tr.pan.gainLL.gain, m.ll, ctx, 0.012);
       setParamSmooth(tr.pan.gainRL.gain, m.rl, ctx, 0.012);
       setParamSmooth(tr.pan.gainLR.gain, m.lr, ctx, 0.012);
@@ -2500,15 +2932,25 @@ export class MultitrackAudioEngine {
   async play(fromSec?: number): Promise<void> {
     if (this.tracks.size === 0 || this.durationSec <= 0.05) return;
     const ctx = this.ensureContext();
+    const myPlayGen = ++this.playbackGen;
     await this.awaitDspReady();
-    if (ctx.state === "suspended") {
-      await ctx.resume();
+    if (myPlayGen !== this.playbackGen || this.ctx !== ctx || this.tracks.size === 0) {
+      return;
     }
-    this.resetPanicState();
+    if (ctx.state !== "running") {
+      const running = await this.resumeContextBounded(ctx);
+      if (myPlayGen !== this.playbackGen || this.ctx !== ctx || this.tracks.size === 0) {
+        return;
+      }
+      if (!running) {
+        this.onAudioStateChange?.(ctx.state);
+        return;
+      }
+    }
+    this.stopSourcesOnly();
+    this.resetPanicState(0);
     this.stopPreviews();
     this.applyAllMixStates();
-    this.stopSourcesOnly();
-    const myPlayGen = ++this.playbackGen;
 
     const offset = Math.max(
       0,
@@ -2517,22 +2959,7 @@ export class MultitrackAudioEngine {
 
     // Prefer longest non-"regencia" track as authoritative natural-end trigger so hot-swapping
     // regencia never orphans onended; fall back to "regencia" only if it is the sole track.
-    let authKey: string | null = null;
-    let authDur = -1;
-    let hasNonRegencia = false;
-    for (const id of this.tracks.keys()) {
-      if (id !== "regencia") {
-        hasNonRegencia = true;
-        break;
-      }
-    }
-    for (const [id, tr] of this.tracks.entries()) {
-      if (hasNonRegencia && id === "regencia") continue;
-      if (tr.buffer.duration > authDur) {
-        authDur = tr.buffer.duration;
-        authKey = id;
-      }
-    }
+    const authKey = this.getAuthoritativeTrackId();
 
     const scheduleAt = ctx.currentTime + 0.025;
     for (const [id, tr] of this.tracks.entries()) {
@@ -2559,6 +2986,9 @@ export class MultitrackAudioEngine {
           continue;
         }
       }
+      if (offset >= tr.buffer.duration) {
+        continue;
+      }
       const src = ctx.createBufferSource();
       src.buffer = tr.buffer;
       const fadeGain = ctx.createGain();
@@ -2572,9 +3002,7 @@ export class MultitrackAudioEngine {
           this.onPlaybackEnded?.();
         };
       }
-      if (offset < tr.buffer.duration) {
-        src.start(scheduleAt, offset);
-      }
+      src.start(scheduleAt, offset);
       tr.source = src;
       tr.fadeGain = fadeGain;
     }
@@ -2590,10 +3018,11 @@ export class MultitrackAudioEngine {
 
   pause(): void {
     if (!this.isPlaying) return;
+    const wasPanic = this.panicActive;
     this.playbackGen += 1;
     this.currentTimeSec = this.getCurrentTime();
-    this.resetPanicState();
     const now = this.ctx?.currentTime ?? 0;
+    this.stopOutgoingSourcesImmediate();
     for (const tr of this.tracks.values()) {
       if (tr.source) {
         this.retireSourceWithFade(tr.source, tr.fadeGain, now, 0.010);
@@ -2602,17 +3031,19 @@ export class MultitrackAudioEngine {
       }
     }
     this.stopRegenciaClipNodesImmediate();
+    this.resetPanicState(wasPanic ? 0.015 : 0);
     this.isPlaying = false;
     this.stopLoopTicker();
     this.onTimeUpdate?.(this.currentTimeSec, false);
   }
 
   stop(): void {
+    const wasPanic = this.panicActive;
     this.playbackGen += 1;
     const wasPlaying = this.isPlaying;
-    this.resetPanicState();
     const now = this.ctx?.currentTime ?? 0;
     if (wasPlaying && this.ctx) {
+      this.stopOutgoingSourcesImmediate();
       for (const tr of this.tracks.values()) {
         if (tr.source) {
           this.retireSourceWithFade(tr.source, tr.fadeGain, now, 0.010);
@@ -2621,8 +3052,10 @@ export class MultitrackAudioEngine {
         }
       }
       this.stopRegenciaClipNodesImmediate();
+      this.resetPanicState(wasPanic ? 0.015 : 0);
     } else {
       this.stopSourcesOnly();
+      this.resetPanicState(0);
     }
     this.isPlaying = false;
     this.currentTimeSec = 0;
@@ -2637,8 +3070,9 @@ export class MultitrackAudioEngine {
   seek(sec: number): void {
     const clamped = Math.max(0, Math.min(this.durationSec, sec));
     this.currentTimeSec = clamped;
-    if (this.isPlaying) {
-      void this.play(clamped);
+    if (this.isPlaying && this.ctx) {
+      this.performQuantizedSplice(this.ctx.currentTime + 0.005, clamped);
+      this.onTimeUpdate?.(clamped, true);
     } else {
       this.onTimeUpdate?.(clamped, false);
     }
@@ -2656,17 +3090,7 @@ export class MultitrackAudioEngine {
 
   private stopSourcesOnly(): void {
     this.stopRegenciaClipNodesImmediate();
-    for (const oldSrc of this.outgoingSources) {
-      try {
-        oldSrc.onended = null;
-        oldSrc.stop();
-        oldSrc.buffer = null;
-        oldSrc.disconnect();
-      } catch {
-        // ignore
-      }
-    }
-    this.outgoingSources.clear();
+    this.stopOutgoingSourcesImmediate();
     this.lastSpliceKey = "";
     for (const tr of this.tracks.values()) {
       if (tr.source) {
@@ -2711,9 +3135,10 @@ export class MultitrackAudioEngine {
           const fadeStart = this.previewEndSec - this.previewTailFadeSec;
           if (this.previewTailFadeSec > 0.01 && t >= fadeStart) {
             const frac = Math.max(0, Math.min(1, (this.previewEndSec - t) / this.previewTailFadeSec));
-            this.previewFadeGain.gain.value = Math.cos((1 - frac) * 0.5 * Math.PI);
+            const target = Math.cos((1 - frac) * 0.5 * Math.PI);
+            setParamSmooth(this.previewFadeGain.gain, target, this.ctx, 0.012);
           } else {
-            this.previewFadeGain.gain.value = 1.0;
+            setParamSmooth(this.previewFadeGain.gain, 1.0, this.ctx, 0.012);
           }
         }
       }
@@ -2795,9 +3220,20 @@ export class MultitrackAudioEngine {
     this.stopPreviews();
     this.stop();
     this.stopMeterLoop();
+    this.cancelDspCoalescers();
     this.disposeActiveTracks();
     this.disposeMeterTap(this.masterMeterTap);
     this.masterMeterTap = null;
+    for (const worklet of [this.dspMasterNode, this.guideDelayNode, ...this.dspStripPool.values()]) {
+      if (worklet) {
+        try {
+          worklet.port.postMessage({ type: "dispose" });
+          worklet.port.onmessage = null;
+        } catch {
+          // ignore
+        }
+      }
+    }
     for (const node of [
       this.musicBusGain,
       this.musicGlobalTrimGain,

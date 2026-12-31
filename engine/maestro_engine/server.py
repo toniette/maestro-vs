@@ -7,6 +7,8 @@ import shutil
 import tempfile
 import threading
 import uuid
+import zipfile
+import zlib
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, List, Literal, Optional
@@ -16,8 +18,9 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
+from .archive_utils import AUDIO_EXTENSIONS
 from .audio_io import save_audio_wav
 from .demo_generator import generate_demo_song
 from .exporter import export_project_multitrack
@@ -107,10 +110,32 @@ logger = logging.getLogger(__name__)
 
 app = FastAPI(title="MaestroVS Audio Engine API", version="1.1.0")
 
+_DEFAULT_CORS_ORIGINS = [
+    "http://127.0.0.1:5173",
+    "http://localhost:5173",
+    "http://127.0.0.1:8765",
+    "http://localhost:8765",
+    "http://127.0.0.1:4173",
+    "http://localhost:4173",
+]
+
+
+def _parse_cors_origins() -> tuple[List[str], bool]:
+    raw = (os.environ.get("MAESTRO_CORS_ORIGINS") or "").strip()
+    if not raw:
+        return list(_DEFAULT_CORS_ORIGINS), True
+    origins = [o.strip() for o in raw.split(",") if o.strip()]
+    if "*" in origins:
+        return ["*"], False
+    return origins, True
+
+
+_CORS_ORIGINS, _CORS_CREDENTIALS = _parse_cors_origins()
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
+    allow_origins=_CORS_ORIGINS,
+    allow_credentials=_CORS_CREDENTIALS,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -194,12 +219,44 @@ def _cleanup_expired_show_backups() -> None:
     if not bdir.exists():
         return
     now_ts = datetime.now(timezone.utc).timestamp()
-    for fp in bdir.glob("*.maestroshow.zip"):
-        try:
-            if now_ts - fp.stat().st_mtime > BACKUP_TTL_SEC:
-                fp.unlink()
-        except OSError:
-            pass
+    for pattern in ("*.maestroshow.zip", "*.tmp"):
+        for fp in bdir.glob(pattern):
+            try:
+                if now_ts - fp.stat().st_mtime > BACKUP_TTL_SEC:
+                    fp.unlink()
+            except OSError:
+                pass
+
+
+def _has_symlink_in_path(path: Path) -> bool:
+    cur = path
+    while True:
+        if cur.is_symlink():
+            return True
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+    return False
+
+
+def _parse_allowlist_dirs(env_var: str) -> List[Path]:
+    raw = (os.environ.get(env_var) or "").strip()
+    if not raw:
+        return []
+    out: List[Path] = []
+    for part in raw.split(os.pathsep):
+        cleaned = part.strip()
+        if cleaned:
+            out.append(Path(cleaned).resolve())
+    return out
+
+
+def _sanitize_upload_filename(filename: Optional[str], fallback: str) -> str:
+    norm = (filename or fallback).replace("\\", "/")
+    name = Path(norm).name
+    name = "".join(ch for ch in name if ord(ch) >= 32 and ch not in "/\\")
+    name = name.strip().strip(".")
+    return name or fallback
 
 
 @app.on_event("startup")
@@ -221,27 +278,27 @@ def _get_show_lock(show_id: str) -> threading.Lock:
 
 
 class UpdateRegionsPayload(BaseModel):
-    regions: List[TempoRegion]
+    regions: List[TempoRegion] = Field(max_length=500)
     click: Optional[ClickSettings] = None
     regencia: Optional[RegenciaSettings] = None
 
 
 class UpdateCuesPayload(BaseModel):
-    cues: List[CueEvent]
+    cues: List[CueEvent] = Field(max_length=1000)
     regencia: Optional[RegenciaSettings] = None
     defer_wav: bool = False
 
 
 class VoiceClipManifestItem(BaseModel):
-    text: str
-    rate: Optional[str] = None
+    text: str = Field(max_length=300)
+    rate: Optional[str] = Field(default=None, max_length=16)
 
 
 class VoiceClipManifestPayload(BaseModel):
-    voice: str
-    speech_rate: str = "+10%"
-    sample_rate: int = 44100
-    items: List[VoiceClipManifestItem] = []
+    voice: str = Field(max_length=64)
+    speech_rate: str = Field(default="+10%", max_length=16)
+    sample_rate: int = Field(default=44100, ge=8000, le=96000)
+    items: List[VoiceClipManifestItem] = Field(default_factory=list, max_length=500)
 
 
 _REGENCIA_MAT_TIMERS: Dict[str, threading.Timer] = {}
@@ -275,9 +332,9 @@ def _schedule_regencia_materialization(project_id: str, delay_sec: float = 2.0) 
 
 
 class VoicePreviewPayload(BaseModel):
-    text: str
-    voice: str = "pt-BR-AntonioNeural"
-    speech_rate: str = "+12%"
+    text: str = Field(min_length=1, max_length=300)
+    voice: str = Field(default="pt-BR-AntonioNeural", max_length=64)
+    speech_rate: str = Field(default="+12%", max_length=16)
 
 
 class DemoRequestPayload(BaseModel):
@@ -433,13 +490,19 @@ async def api_upload_project(
     if skip_separation:
         config.separation_engine = SeparationEngine.NONE
 
-    song_title = (title or Path(file.filename).stem).strip() or "Nova Música VS"
+    clean_upload_name = _sanitize_upload_filename(file.filename, "upload.wav")
+    suffix = Path(clean_upload_name).suffix.lower() or ".wav"
+    if suffix not in AUDIO_EXTENSIONS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Formato de áudio não suportado: '{suffix}'.",
+        )
+    song_title = (title or Path(clean_upload_name).stem).strip() or "Nova Música VS"
     project_id = f"vs_{uuid.uuid4().hex[:10]}"
     job_id = f"job_{uuid.uuid4().hex[:10]}"
 
     upload_dir = PROJECTS_BASE_DIR / ".queue_uploads" / job_id
     upload_dir.mkdir(parents=True, exist_ok=True)
-    suffix = Path(file.filename).suffix.lower() or ".wav"
     tmp_file = upload_dir / f"upload{suffix}"
 
     total_written = 0
@@ -506,6 +569,13 @@ async def api_upload_project(
 
 @app.post("/api/projects/import-multitrack-local")
 def api_import_multitrack_local(payload: MultitrackLocalImportPayload):
+    allow_local = os.environ.get("MAESTRO_ALLOW_LOCAL_EXPORT_DIR") == "1"
+    allowlist_dirs = _parse_allowlist_dirs("MAESTRO_IMPORT_ALLOWLIST_DIRS")
+    if not allow_local and not allowlist_dirs:
+        raise HTTPException(
+            status_code=403,
+            detail="Importação direta de caminho local está desativada neste servidor.",
+        )
     if not payload.paths:
         raise HTTPException(status_code=400, detail="Nenhum arquivo ou pasta selecionado.")
 
@@ -514,13 +584,16 @@ def api_import_multitrack_local(payload: MultitrackLocalImportPayload):
         p = Path(raw_p)
         if not p.is_absolute():
             raise HTTPException(status_code=400, detail=f"Caminho local inválido: {raw_p}")
-        if p.is_symlink():
+        if _has_symlink_in_path(p):
             raise HTTPException(status_code=400, detail=f"Links simbólicos não são permitidos: {p.name}")
         if not p.exists():
             raise HTTPException(status_code=400, detail=f"Caminho não encontrado: {p.name}")
         if not (p.is_file() or p.is_dir()):
             raise HTTPException(status_code=400, detail=f"Tipo de item inválido: {p.name}")
-        resolved_paths.append(p.resolve())
+        rp = p.resolve()
+        if allowlist_dirs and not any(rp.is_relative_to(root) for root in allowlist_dirs):
+            raise HTTPException(status_code=403, detail=f"Caminho fora dos diretórios permitidos: {p.name}")
+        resolved_paths.append(rp)
 
     song_title = (payload.title or resolved_paths[0].stem).strip() or "VS Multipista"
     cfg = payload.config.model_copy(deep=True)
@@ -594,7 +667,13 @@ async def api_import_multitrack(
     chunk_size = 1024 * 1024
     try:
         for idx, up in enumerate(files):
-            raw_name = Path(up.filename or f"track_{idx}.wav").name
+            raw_name = _sanitize_upload_filename(up.filename, f"track_{idx}.wav")
+            ext = Path(raw_name).suffix.lower()
+            if ext not in AUDIO_EXTENSIONS and ext != ".zip":
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Extensão de arquivo não permitida: '{raw_name}'.",
+                )
             safe_name = f"{idx:02d}_{raw_name}"
             dst = upload_dir / safe_name
             out = await run_in_threadpool(open, dst, "wb")
@@ -768,6 +847,12 @@ def api_create_show(plan: ShowPlan):
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     with _get_show_lock(plan.show_id):
+        target = SHOWS_BASE_DIR / f"{plan.show_id}.json"
+        if target.exists():
+            raise HTTPException(
+                status_code=409,
+                detail=f"Já existe um plano de show com o identificador '{plan.show_id}'.",
+            )
         save_show_plan(plan, base_dir=SHOWS_BASE_DIR)
         return load_show_plan(plan.show_id, base_dir=SHOWS_BASE_DIR)
 
@@ -927,7 +1012,8 @@ def api_transpose_project(project_id: str, payload: TransposePayload):
             save_project_map(proj, base_dir=PROJECTS_BASE_DIR)
             return Response(content=proj.model_dump_json(), media_type="application/json", status_code=200)
 
-        cached = find_cached_transposition(proj, s, bool(payload.transpose_drums))
+        pdir_check = get_project_dir(safe_id, base_dir=PROJECTS_BASE_DIR)
+        cached = find_cached_transposition(proj, s, bool(payload.transpose_drums), pdir=pdir_check)
         if cached is not None:
             proj.transpose_semitones = s
             proj.transpose_drums = bool(payload.transpose_drums)
@@ -998,8 +1084,16 @@ def api_export_show_backup(show_id: str, payload: ExportShowBackupPayload = Body
         raise HTTPException(status_code=400, detail=str(exc))
     _cleanup_expired_show_backups()
     allow_local = os.environ.get("MAESTRO_ALLOW_LOCAL_EXPORT_DIR") == "1"
+    export_allowlist = _parse_allowlist_dirs("MAESTRO_EXPORT_ALLOWLIST_DIRS")
     if payload.output_path and allow_local:
-        out_path = Path(payload.output_path).resolve()
+        raw_out = Path(payload.output_path)
+        if not raw_out.name.lower().endswith(".maestroshow.zip"):
+            raise HTTPException(status_code=400, detail="O caminho de backup deve terminar com '.maestroshow.zip'.")
+        if _has_symlink_in_path(raw_out):
+            raise HTTPException(status_code=400, detail="Links simbólicos não são permitidos no destino.")
+        out_path = raw_out.resolve()
+        if export_allowlist and not any(out_path.is_relative_to(root) for root in export_allowlist):
+            raise HTTPException(status_code=403, detail="Destino fora dos diretórios permitidos.")
         filename = out_path.name
         download_url = None
     else:
@@ -1041,8 +1135,13 @@ def api_download_show_backup(show_id: str, filename: str):
         raise HTTPException(status_code=400, detail=str(exc))
     if "/" in filename or "\\" in filename or ".." in filename or not filename.endswith(".maestroshow.zip"):
         raise HTTPException(status_code=400, detail="Nome de arquivo inválido.")
-    target = (SHOWS_BASE_DIR / ".backups" / filename).resolve()
+    if not filename.startswith(f"{safe_sid}_"):
+        raise HTTPException(status_code=403, detail="Backup não pertence ao show informado.")
     base = (SHOWS_BASE_DIR / ".backups").resolve()
+    raw_target = SHOWS_BASE_DIR / ".backups" / filename
+    if raw_target.is_symlink():
+        raise HTTPException(status_code=400, detail="Nome de arquivo inválido.")
+    target = raw_target.resolve()
     if not target.is_relative_to(base) or not target.exists():
         raise HTTPException(status_code=404, detail="Pacote de show não encontrado ou expirado.")
     return FileResponse(path=str(target), media_type="application/zip", filename=filename)
@@ -1053,10 +1152,13 @@ async def api_import_show_backup(
     file: UploadFile = File(...),
     conflict_policy: Literal["create_new", "skip_existing"] = Form("create_new"),
 ):
-    tmp_path = None
+    bdir = SHOWS_BASE_DIR / ".backups"
+    bdir.mkdir(parents=True, exist_ok=True)
+    tmp_path = bdir / f".backup_upload_{uuid.uuid4().hex[:10]}.zip.tmp"
+    out = None
     try:
-        with tempfile.NamedTemporaryFile(delete=False, suffix=".zip") as tmp:
-            tmp_path = Path(tmp.name)
+        out = await run_in_threadpool(open, tmp_path, "wb")
+        try:
             written = 0
             while True:
                 chunk = await file.read(1024 * 1024)
@@ -1065,7 +1167,10 @@ async def api_import_show_backup(
                 written += len(chunk)
                 if written > MAX_SHOW_BACKUP_UPLOAD_BYTES:
                     raise HTTPException(status_code=413, detail="Pacote excede o limite de 16 GB.")
-                tmp.write(chunk)
+                await run_in_threadpool(out.write, chunk)
+        finally:
+            await run_in_threadpool(out.close)
+            out = None
         res = await run_in_threadpool(
             import_show_backup,
             zip_path=tmp_path,
@@ -1080,10 +1185,15 @@ async def api_import_show_backup(
         }
     except HTTPException:
         raise
-    except ValueError as exc:
+    except (ValueError, zipfile.BadZipFile, zlib.error, EOFError, OSError) as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     finally:
-        if tmp_path is not None and tmp_path.exists():
+        if out is not None:
+            try:
+                await run_in_threadpool(out.close)
+            except OSError:
+                pass
+        if tmp_path.exists():
             try:
                 tmp_path.unlink()
             except OSError:
@@ -1364,9 +1474,18 @@ def api_preview_voice(payload: VoicePreviewPayload):
     if not text:
         raise HTTPException(status_code=400, detail="Texto vazio.")
     clip = synthesize_cue_phrase(text, payload.voice, payload.speech_rate, sr=44100)
-    with tempfile.NamedTemporaryFile(suffix=".wav", delete=True) as tmp:
-        save_audio_wav(tmp.name, clip, sr=44100, bit_depth=16)
-        data = Path(tmp.name).read_bytes()
+    tmp_path: Optional[Path] = None
+    try:
+        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
+            tmp_path = Path(tmp.name)
+        save_audio_wav(tmp_path, clip, sr=44100, bit_depth=16)
+        data = tmp_path.read_bytes()
+    finally:
+        if tmp_path is not None and tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
     return Response(content=data, media_type="audio/wav", headers={"Cache-Control": "no-store"})
 
 
@@ -1409,8 +1528,18 @@ def api_export_project(project_id: str, request: ExportRequest):
             project = ensure_regencia_wav_materialized(safe_id, base_dir=PROJECTS_BASE_DIR)
             pdir = get_project_dir(safe_id, base_dir=PROJECTS_BASE_DIR)
             eff_req = request
-            if request.output_dir and os.environ.get("MAESTRO_ALLOW_LOCAL_EXPORT_DIR") != "1":
-                eff_req = request.model_copy(update={"output_dir": None})
+            if request.output_dir:
+                if os.environ.get("MAESTRO_ALLOW_LOCAL_EXPORT_DIR") != "1":
+                    eff_req = request.model_copy(update={"output_dir": None})
+                else:
+                    raw_out = Path(request.output_dir)
+                    if _has_symlink_in_path(raw_out):
+                        raise HTTPException(status_code=400, detail="Links simbólicos não são permitidos no destino.")
+                    resolved_out = raw_out.resolve()
+                    export_allowlist = _parse_allowlist_dirs("MAESTRO_EXPORT_ALLOWLIST_DIRS")
+                    if export_allowlist and not any(resolved_out.is_relative_to(root) for root in export_allowlist):
+                        raise HTTPException(status_code=403, detail="Destino fora dos diretórios permitidos.")
+                    eff_req = request.model_copy(update={"output_dir": str(resolved_out)})
             export_path, files = export_project_multitrack(pdir, project, eff_req)
             is_zip = export_path.suffix.lower() == ".zip"
             return {
@@ -1430,11 +1559,21 @@ def api_export_project(project_id: str, request: ExportRequest):
 @app.get("/api/projects/{project_id}/exports/{filename}")
 def api_download_export(project_id: str, filename: str):
     safe_id = _safe_pid(project_id)
-    if Path(filename).name != filename or ".." in filename:
+    if (
+        "/" in filename
+        or "\\" in filename
+        or Path(filename).name != filename
+        or ".." in filename
+        or not filename.lower().endswith(".zip")
+    ):
         raise HTTPException(status_code=400, detail="Nome de arquivo inválido.")
     pdir = get_project_dir(safe_id, base_dir=PROJECTS_BASE_DIR)
-    file_path = pdir / "exports" / Path(filename).name
-    if not file_path.exists():
+    exports_dir = (pdir / "exports").resolve()
+    raw_file = pdir / "exports" / filename
+    if raw_file.is_symlink():
+        raise HTTPException(status_code=400, detail="Nome de arquivo inválido.")
+    file_path = raw_file.resolve()
+    if not file_path.is_relative_to(exports_dir) or not file_path.exists():
         raise HTTPException(status_code=404, detail="Arquivo de exportação não encontrado.")
     return FileResponse(path=str(file_path), media_type="application/zip", filename=file_path.name)
 
@@ -1448,8 +1587,9 @@ if FRONTEND_DIST.exists():
 def main() -> None:
     import uvicorn
 
+    host = os.environ.get("MAESTRO_HOST", "127.0.0.1")
     port = int(os.environ.get("MAESTRO_PORT", "8765"))
-    uvicorn.run(app, host="127.0.0.1", port=port, log_level="info")
+    uvicorn.run(app, host=host, port=port, log_level="info")
 
 
 if __name__ == "__main__":

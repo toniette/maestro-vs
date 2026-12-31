@@ -145,7 +145,14 @@ def plan_lead_in(
     lead_in_samples = int(round(lead_in_sec * sr))
     total_lead_in_bars = int(math.ceil(total_lead_in_beats / float(n_beats))) if total_lead_in_beats > 0 else 0
 
-    spoken_count_in_active = total_lead_in_beats >= n_beats
+    spoken_count_in_active = (
+        total_lead_in_beats >= n_beats
+        and (
+            base_count_in >= 1
+            or not announcement_active
+            or total_lead_in_beats >= (announcement_bars + 1) * n_beats
+        )
+    )
     if spoken_count_in_active:
         count_in_start_sec = max(0.0, lead_in_sec - bar_dur)
     else:

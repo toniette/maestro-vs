@@ -242,3 +242,17 @@ def test_show_plan_mono_persists_on_musical_tracks_and_strips_on_guides(tmp_path
     assert loaded.default_mix["drums"].mono is True
     assert loaded.default_mix["click"].mono is False
     assert loaded.items[0].mix_overrides["guitar"].mono is True
+
+
+def test_post_shows_returns_409_on_id_collision(tmp_path: Path, monkeypatch):
+    from fastapi.testclient import TestClient
+    import maestro_engine.server as server_mod
+
+    monkeypatch.setattr(server_mod, "SHOWS_BASE_DIR", tmp_path / "shows")
+    client = TestClient(server_mod.app)
+    payload = {"show_id": "show_dup_check", "name": "Show Original"}
+    r1 = client.post("/api/shows", json=payload)
+    assert r1.status_code == 201
+    r2 = client.post("/api/shows", json={"show_id": "show_dup_check", "name": "Show Sobrescrito"})
+    assert r2.status_code == 409
+    assert client.get("/api/shows/show_dup_check").json()["name"] == "Show Original"

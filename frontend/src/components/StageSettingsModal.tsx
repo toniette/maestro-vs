@@ -1,12 +1,12 @@
-import React, { useEffect, useState } from "react";
-import { Radio, RefreshCw, Speaker, Trash2, X } from "lucide-react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
+import { Radio, RefreshCw, Speaker, Trash2 } from "lucide-react";
 import { EditableSlider, parsePercentInput } from "./EditableSlider";
+import { ModalDialog } from "./ModalDialog";
 import type { AudioOutputDevice } from "../audio/MultitrackAudioEngine";
 import {
   MIDI_ACTIONS,
   formatMidiMappingLabel,
   type MidiActionId,
-  type MidiController,
   type MidiMapping,
 } from "../audio/midiController";
 
@@ -22,7 +22,6 @@ interface StageSettingsModalProps {
   onChangeOutputId: (id: string) => void;
   onChangeGuideVolume: (vol: number) => void;
   midiSupported: boolean;
-  midiController: MidiController | null;
   midiMappings: MidiMapping[];
   midiDevices: Array<{ id: string; name: string }>;
   learningAction: MidiActionId | null;
@@ -53,14 +52,31 @@ export const StageSettingsModal: React.FC<StageSettingsModalProps> = ({
   onChangeTriggerMode,
 }) => {
   const [tab, setTab] = useState<"audio" | "midi">("audio");
+  const closeBtnRef = useRef<HTMLButtonElement | null>(null);
+
+  const handleClose = useCallback(() => {
+    if (learningAction) onCancelLearn();
+    onClose();
+  }, [learningAction, onCancelLearn, onClose]);
+
+  useEffect(() => {
+    if (!open) return;
+    const prev = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    window.setTimeout(() => closeBtnRef.current?.focus(), 0);
+    return () => {
+      if (prev && document.contains(prev)) prev.focus();
+    };
+  }, [open]);
 
   useEffect(() => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
+        // Never swallow Shift+Esc (emergency Panic Fade)
+        if (e.shiftKey) return;
+        e.preventDefault();
+        e.stopPropagation();
         if (learningAction) {
-          e.preventDefault();
-          e.stopPropagation();
           onCancelLearn();
         } else {
           onClose();
@@ -76,26 +92,32 @@ export const StageSettingsModal: React.FC<StageSettingsModalProps> = ({
   const guidePct = Math.round(guideVolume * 100);
 
   return (
-    <div className="modal-backdrop" role="dialog" aria-label="Configurações de palco">
-      <div className="processing-card" style={{ width: "min(560px, 94vw)", maxHeight: "86vh", overflow: "auto" }}>
-        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-          <h2 style={{ fontSize: 16, fontWeight: 700, margin: 0 }}>Configurações de Palco</h2>
-          <button type="button" className="btn btn-secondary btn-sm" onClick={onClose} aria-label="Fechar">
-            <X size={14} />
-          </button>
-        </div>
+    <ModalDialog
+      title="Configurações de Palco"
+      titleId="stage-settings-title"
+      cardStyle={{ width: "min(560px, 94vw)", maxHeight: "86vh", overflow: "auto" }}
+      closeBtnRef={closeBtnRef}
+      onClose={handleClose}
+    >
 
-        <div style={{ display: "flex", gap: 6, marginTop: 10 }}>
+        <div className="import-mode-tabs" role="tablist" aria-label="Seções de configuração de palco" style={{ marginTop: 10 }}>
           <button
             type="button"
-            className={`btn btn-sm ${tab === "audio" ? "btn-primary" : "btn-secondary"}`}
-            onClick={() => setTab("audio")}
+            role="tab"
+            aria-selected={tab === "audio"}
+            className={`import-mode-tab ${tab === "audio" ? "active" : ""}`}
+            onClick={() => {
+              if (learningAction) onCancelLearn();
+              setTab("audio");
+            }}
           >
             <Speaker size={13} /> Áudio
           </button>
           <button
             type="button"
-            className={`btn btn-sm ${tab === "midi" ? "btn-primary" : "btn-secondary"}`}
+            role="tab"
+            aria-selected={tab === "midi"}
+            className={`import-mode-tab ${tab === "midi" ? "active" : ""}`}
             onClick={() => setTab("midi")}
           >
             <Radio size={13} /> Pedal e Controle MIDI
@@ -140,6 +162,7 @@ export const StageSettingsModal: React.FC<StageSettingsModalProps> = ({
                   type="button"
                   className="btn btn-secondary btn-sm"
                   onClick={onRefreshOutputs}
+                  aria-label="Atualizar lista de saídas"
                   title="Atualizar lista de saídas"
                 >
                   <RefreshCw size={13} />
@@ -159,10 +182,11 @@ export const StageSettingsModal: React.FC<StageSettingsModalProps> = ({
             </div>
 
             <div className="field">
-              <label htmlFor="range-guide-volume">
+              <label>
                 Volume Click/Regência ({guidePct}%)
               </label>
               <EditableSlider
+                sliderClassName="studio-slider amber"
                 min={0}
                 max={1.5}
                 step={0.01}
@@ -224,6 +248,7 @@ export const StageSettingsModal: React.FC<StageSettingsModalProps> = ({
                           {act.supportsMomentary && mapping && (
                             <select
                               className="select"
+                              aria-label={`Modo de acionamento de ${act.label}`}
                               style={{ width: 105, fontSize: 11 }}
                               value={mapping.triggerMode ?? "toggle"}
                               onChange={(e) =>
@@ -261,7 +286,6 @@ export const StageSettingsModal: React.FC<StageSettingsModalProps> = ({
             )}
           </div>
         )}
-      </div>
-    </div>
+    </ModalDialog>
   );
 };

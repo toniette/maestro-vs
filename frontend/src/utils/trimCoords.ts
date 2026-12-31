@@ -53,7 +53,11 @@ export function quantSecToOrigSample(quantSec: number, anchors: TrimAnchor[]): n
   if (!anchors.length) return 0;
   const t = quantSec;
   if (t <= anchors[0][1]) {
-    return Math.round(anchors[0][0]);
+    if (anchors.length >= 2 && anchors[1][1] > anchors[0][1]) {
+      const slope = (anchors[1][0] - anchors[0][0]) / (anchors[1][1] - anchors[0][1]);
+      return Math.max(0, Math.round(anchors[0][0] + (t - anchors[0][1]) * slope));
+    }
+    return Math.max(0, Math.round(anchors[0][0]));
   }
   for (let i = 0; i < anchors.length - 1; i++) {
     const [s0, t0] = anchors[i];

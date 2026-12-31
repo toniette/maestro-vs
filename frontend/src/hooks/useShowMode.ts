@@ -35,7 +35,7 @@ function clonePlan(plan: ShowPlan): ShowPlan {
   return JSON.parse(JSON.stringify(plan)) as ShowPlan;
 }
 
-function clearShowOverrideKeys(
+export function clearShowOverrideKeys(
   items: ShowItem[],
   trackIds: string[],
   keys: Array<"volume" | "pan" | "muted" | "mono">
@@ -106,6 +106,7 @@ export interface UseShowModeResult {
       Pick<
         ShowPlan,
         | "target_lufs"
+        | "target_lufs_saved"
         | "auto_advance"
         | "auto_advance_countdown_sec"
         | "keep_guides_on_panic"
@@ -144,7 +145,7 @@ export interface UseShowModeResult {
     fromIdx?: number
   ) => { index: number; item: ShowSongItem | null; crossedDividerLabel: string | null; crossedBreak: boolean };
   findPrevPlayable: (fromIdx?: number) => { index: number; item: ShowSongItem | null };
-  flushSave: () => Promise<void>;
+  flushSave: () => Promise<boolean>;
   markEndOfShow: (reached: boolean) => void;
   undoShow: () => HistoryEntry<ShowHistorySnapshot> | null;
   redoShow: () => HistoryEntry<ShowHistorySnapshot> | null;
@@ -189,8 +190,13 @@ export function useShowMode(
 
   // Single-flight latest-wins save queue (prevents older PUT responses clobbering Ctrl+Z)
   const saveTimerRef = useRef<number | null>(null);
-  const saveGenRef = useRef(0);
+  const saveGenByShowRef = useRef<Map<string, number>>(new Map());
+  const deletedShowIdsRef = useRef<Set<string>>(new Set());
   const inFlightSaveRef = useRef(false);
+  const inFlightShowIdRef = useRef<string | null>(null);
+  const inFlightAbortRef = useRef<AbortController | null>(null);
+  const inFlightPromiseRef = useRef<Promise<void> | null>(null);
+  const lastSaveOkRef = useRef(true);
   const queuedSaveRef = useRef<{ plan: ShowPlan; gen: number } | null>(null);
   const pendingPlanRef = useRef<{ plan: ShowPlan; gen: number } | null>(null);
   const idleWaitersRef = useRef<Array<() => void>>([]);
@@ -250,39 +256,68 @@ export function useShowMode(
       notifyIdle();
       return;
     }
+    const targetShowId = req.plan.show_id;
+    if (deletedShowIdsRef.current.has(targetShowId)) {
+      queuedSaveRef.current = null;
+      notifyIdle();
+      return;
+    }
     queuedSaveRef.current = null;
     inFlightSaveRef.current = true;
+    inFlightShowIdRef.current = targetShowId;
+    const abortCtrl = new AbortController();
+    inFlightAbortRef.current = abortCtrl;
     setSaveStatus("saving");
-    try {
-      const saved = await updateShow(req.plan.show_id, req.plan);
-      // Only overwrite React state if no newer local mutation/undo superseded this request
-      if (req.gen >= saveGenRef.current && queuedSaveRef.current === null && !pendingPlanRef.current) {
-        const next = showsRef.current.map((s) => (s.show_id === saved.show_id ? saved : s));
-        showsRef.current = next;
-        setShows(next);
-        setSaveStatus("saved");
+    const runPromise = (async () => {
+      try {
+        const saved = await updateShow(targetShowId, req.plan, abortCtrl.signal);
+        if (deletedShowIdsRef.current.has(targetShowId)) return;
+        const latestGen = saveGenByShowRef.current.get(targetShowId) ?? 0;
+        lastSaveOkRef.current = true;
+        // Only overwrite React state if no newer local mutation/undo superseded this request for this show
+        const hasNewerQueued =
+          (queuedSaveRef.current?.plan.show_id === targetShowId) ||
+          (pendingPlanRef.current?.plan.show_id === targetShowId);
+        if (req.gen >= latestGen && !hasNewerQueued) {
+          const next = showsRef.current.map((s) => (s.show_id === saved.show_id ? saved : s));
+          showsRef.current = next;
+          setShows(next);
+          setSaveStatus("saved");
+        }
+      } catch (err) {
+        if (abortCtrl.signal.aborted || deletedShowIdsRef.current.has(targetShowId)) {
+          return;
+        }
+        const latestGen = saveGenByShowRef.current.get(targetShowId) ?? 0;
+        const hasNewerQueued = queuedSaveRef.current?.plan.show_id === targetShowId;
+        if (req.gen >= latestGen && !hasNewerQueued) {
+          lastSaveOkRef.current = false;
+          setSaveStatus("error");
+          showToast(err instanceof Error ? err.message : "Erro ao salvar plano de show.", true);
+        }
+      } finally {
+        inFlightSaveRef.current = false;
+        inFlightShowIdRef.current = null;
+        inFlightAbortRef.current = null;
+        inFlightPromiseRef.current = null;
+        if (queuedSaveRef.current !== null) {
+          void drainSaveQueueRef.current();
+        } else {
+          notifyIdle();
+        }
       }
-    } catch (err) {
-      if (req.gen >= saveGenRef.current && queuedSaveRef.current === null) {
-        setSaveStatus("error");
-        showToast(err instanceof Error ? err.message : "Erro ao salvar plano de show.", true);
-      }
-    } finally {
-      inFlightSaveRef.current = false;
-      if (queuedSaveRef.current !== null) {
-        void drainSaveQueueRef.current();
-      } else {
-        notifyIdle();
-      }
-    }
+    })();
+    inFlightPromiseRef.current = runPromise;
+    await runPromise;
   }, [notifyIdle, showToast]);
 
   drainSaveQueueRef.current = drainSaveQueue;
 
   const schedulePlanSave = useCallback(
     (plan: ShowPlan, delayMs = 450) => {
-      const gen = ++saveGenRef.current;
-      pendingPlanRef.current = { plan, gen };
+      const nextGen = (saveGenByShowRef.current.get(plan.show_id) ?? 0) + 1;
+      saveGenByShowRef.current.set(plan.show_id, nextGen);
+      pendingPlanRef.current = { plan, gen: nextGen };
       setSaveStatus("saving");
       if (saveTimerRef.current !== null) {
         window.clearTimeout(saveTimerRef.current);
@@ -310,7 +345,7 @@ export function useShowMode(
     [drainSaveQueue]
   );
 
-  const flushSave = useCallback(async () => {
+  const flushSave = useCallback(async (): Promise<boolean> => {
     if (saveTimerRef.current !== null) {
       window.clearTimeout(saveTimerRef.current);
       saveTimerRef.current = null;
@@ -326,23 +361,28 @@ export function useShowMode(
         idleWaitersRef.current.push(resolve);
       });
     }
+    return lastSaveOkRef.current;
   }, [drainSaveQueue]);
 
-  // Clear pending debounce timer on unmount & flush pending autosave on unload (<= 60 KiB keepalive)
+  // Clear pending debounce timer on unmount & flush pending autosave on unload/unmount (<= 60 KiB keepalive)
   useEffect(() => {
-    const onBeforeUnload = () => {
+    const flushKeepalive = () => {
       const pending = pendingPlanRef.current ?? queuedSaveRef.current;
-      if (pending) {
-        updateShowKeepalive(pending.plan.show_id, pending.plan);
+      if (pending && !deletedShowIdsRef.current.has(pending.plan.show_id)) {
+        const ok = updateShowKeepalive(pending.plan.show_id, pending.plan);
+        if (!ok) {
+          console.warn("Plano de show excede 60 KiB para envio rápido ao fechar a janela.");
+        }
       }
     };
-    window.addEventListener("beforeunload", onBeforeUnload);
+    window.addEventListener("beforeunload", flushKeepalive);
     return () => {
-      window.removeEventListener("beforeunload", onBeforeUnload);
+      window.removeEventListener("beforeunload", flushKeepalive);
       if (saveTimerRef.current !== null) {
         window.clearTimeout(saveTimerRef.current);
         saveTimerRef.current = null;
       }
+      flushKeepalive();
     };
   }, []);
 
@@ -360,16 +400,18 @@ export function useShowMode(
     ): ShowPlan | null => {
       const current = getActiveShowLive();
       if (!current) return null;
-      const beforePlan = clonePlan(current);
+      const prevSoloMap = { ...soloMapRef.current };
+      const prevMasterVolume = masterVolumeRef.current;
       const updated = updater(current);
       if (opts?.soloMap) soloMapRef.current = { ...opts.soloMap };
       if (opts?.masterVolume !== undefined) masterVolumeRef.current = opts.masterVolume;
 
       if (!opts?.skipHistory && opts?.historyLabel) {
+        const beforePlan = clonePlan(current);
         const beforeSnap: ShowHistorySnapshot = {
           plan: beforePlan,
-          soloMap: { ...soloMapRef.current },
-          masterVolume: masterVolumeRef.current,
+          soloMap: prevSoloMap,
+          masterVolume: prevMasterVolume,
         };
         const afterSnap: ShowHistorySnapshot = {
           plan: clonePlan(updated),
@@ -518,18 +560,34 @@ export function useShowMode(
   const deleteActiveShow = useCallback(async () => {
     const cur = getActiveShowLive();
     if (!cur) return;
-    if (saveTimerRef.current !== null) {
+    const showId = cur.show_id;
+    deletedShowIdsRef.current.add(showId);
+    if (saveTimerRef.current !== null && pendingPlanRef.current?.plan.show_id === showId) {
       window.clearTimeout(saveTimerRef.current);
       saveTimerRef.current = null;
     }
-    pendingPlanRef.current = null;
-    queuedSaveRef.current = null;
-    saveGenRef.current += 1;
+    if (pendingPlanRef.current?.plan.show_id === showId) {
+      pendingPlanRef.current = null;
+    }
+    if (queuedSaveRef.current?.plan.show_id === showId) {
+      queuedSaveRef.current = null;
+    }
+    saveGenByShowRef.current.set(showId, (saveGenByShowRef.current.get(showId) ?? 0) + 1);
+    if (inFlightShowIdRef.current === showId) {
+      inFlightAbortRef.current?.abort();
+      if (inFlightPromiseRef.current) {
+        try {
+          await inFlightPromiseRef.current;
+        } catch {
+          // ignored
+        }
+      }
+    }
     notifyIdle();
     try {
-      await deleteShow(cur.show_id);
-      history.clearScope(cur.show_id);
-      const remaining = showsRef.current.filter((s) => s.show_id !== cur.show_id);
+      await deleteShow(showId);
+      history.clearScope(showId);
+      const remaining = showsRef.current.filter((s) => s.show_id !== showId);
       setShows(remaining);
       showsRef.current = remaining;
       const nextShow = remaining[0] ?? null;
@@ -543,9 +601,10 @@ export function useShowMode(
       }
       showToast("Plano de show removido.");
     } catch (err) {
+      deletedShowIdsRef.current.delete(showId);
       showToast(err instanceof Error ? err.message : "Erro ao remover plano.", true);
     }
-  }, [getActiveShowLive, history, availableProjectIds, showToast]);
+  }, [getActiveShowLive, history, availableProjectIds, showToast, notifyIdle]);
 
   const addSongItem = useCallback(
     (project: ProjectMap) => {
@@ -634,6 +693,7 @@ export function useShowMode(
         Pick<
           ShowPlan,
           | "target_lufs"
+        | "target_lufs_saved"
           | "auto_advance"
           | "auto_advance_countdown_sec"
           | "keep_guides_on_panic"
@@ -991,7 +1051,7 @@ export function useShowMode(
             return {
               ...plan,
               default_mix: def,
-              items: clearShowOverrideKeys(plan.items, touchedIds, ["volume", "pan", "muted"]),
+              items: clearShowOverrideKeys(plan.items, touchedIds, ["volume", "pan", "muted", "mono"]),
             };
           },
           { historyLabel: label, masterVolume, delayMs: 250 }
@@ -1011,10 +1071,11 @@ export function useShowMode(
                   volume: 1.0,
                   pan: 0,
                   muted: tr.muted ?? false,
+                  mono: false,
                 };
                 const p = computeTrackOverridePatch(
                   ov[tr.id],
-                  { pan: st.pan, volume: st.volume, muted: st.muted },
+                  { pan: st.pan, volume: st.volume, muted: st.muted, mono: Boolean(st.mono) },
                   baseDef
                 );
                 if (p) ov[tr.id] = p;

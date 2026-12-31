@@ -22,7 +22,7 @@ describe("NumericInput helpers", () => {
 
   it("formats display values without trailing zeroes", () => {
     expect(formatNumericDisplay(120, { decimals: 2 })).toBe("120");
-    expect(formatNumericDisplay(87.5, { decimals: 2 })).toBe("87.5");
+    expect(formatNumericDisplay(87.5, { decimals: 2 })).toBe("87,5");
     expect(formatNumericDisplay(4.6, { integer: true })).toBe("5");
   });
 });

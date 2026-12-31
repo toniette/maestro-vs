@@ -3,12 +3,14 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import importlib.util
+import os
 import shutil
 import socket
 import subprocess
 import tempfile
 import threading
 import time
+import uuid
 from collections import OrderedDict
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple
@@ -232,17 +234,29 @@ def _synth_edge_tts_to_wav(text: str, voice: str, rate: str, out_wav: Path, sr: 
         if not mp3_path.exists() or mp3_path.stat().st_size < 100:
             return False, False
 
-        cmd = [
-            "ffmpeg", "-y", "-v", "error",
-            "-i", str(mp3_path),
-            "-ac", "1", "-ar", str(sr),
-            "-c:a", "pcm_f32le",
-            str(out_wav),
-        ]
-        proc = subprocess.run(cmd, capture_output=True, text=True)
-        if proc.returncode == 0 and out_wav.exists() and out_wav.stat().st_size > 200:
-            return True, False
-        return False, False
+        tmp_wav = out_wav.parent / f".{out_wav.name}.{uuid.uuid4().hex[:8]}.tmp"
+        try:
+            cmd = [
+                "ffmpeg", "-y", "-v", "error",
+                "-i", str(mp3_path),
+                "-ac", "1", "-ar", str(sr),
+                "-c:a", "pcm_f32le",
+                "-f", "wav",
+                str(tmp_wav),
+            ]
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+            if proc.returncode == 0 and tmp_wav.exists() and tmp_wav.stat().st_size > 200:
+                with open(tmp_wav, "rb") as f:
+                    os.fsync(f.fileno())
+                os.replace(tmp_wav, out_wav)
+                return True, False
+            return False, False
+        finally:
+            if tmp_wav.exists():
+                try:
+                    tmp_wav.unlink()
+                except OSError:
+                    pass
     except Exception as exc:
         return False, _is_network_error(exc)
     finally:
@@ -259,23 +273,39 @@ def _synth_espeak_to_wav(text: str, out_wav: Path, sr: int, rate: str = "+0%") -
     if not espeak:
         return False
     wpm = rate_to_espeak_wpm(rate)
+    raw_wav_path: Optional[Path] = None
+    tmp_out = out_wav.parent / f".{out_wav.name}.{uuid.uuid4().hex[:8]}.tmp"
     try:
-        with tempfile.NamedTemporaryFile(suffix=".wav", delete=True) as raw_wav:
-            cmd = [espeak, "-v", "pt-br", "-s", str(wpm), "-p", "46", "-w", raw_wav.name, text]
-            proc = subprocess.run(cmd, capture_output=True, text=True)
-            if proc.returncode != 0:
-                return False
-            conv = [
-                "ffmpeg", "-y", "-v", "error",
-                "-i", raw_wav.name,
-                "-ac", "1", "-ar", str(sr),
-                "-c:a", "pcm_f32le",
-                str(out_wav),
-            ]
-            proc2 = subprocess.run(conv, capture_output=True, text=True)
-            return proc2.returncode == 0 and out_wav.exists()
+        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as raw_wav:
+            raw_wav_path = Path(raw_wav.name)
+        cmd = [espeak, "-v", "pt-br", "-s", str(wpm), "-p", "46", "-w", str(raw_wav_path), text]
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+        if proc.returncode != 0:
+            return False
+        conv = [
+            "ffmpeg", "-y", "-v", "error",
+            "-i", str(raw_wav_path),
+            "-ac", "1", "-ar", str(sr),
+            "-c:a", "pcm_f32le",
+            "-f", "wav",
+            str(tmp_out),
+        ]
+        proc2 = subprocess.run(conv, capture_output=True, text=True, timeout=60)
+        if proc2.returncode == 0 and tmp_out.exists() and tmp_out.stat().st_size > 200:
+            with open(tmp_out, "rb") as f:
+                os.fsync(f.fileno())
+            os.replace(tmp_out, out_wav)
+            return True
+        return False
     except Exception:
         return False
+    finally:
+        for p in (raw_wav_path, tmp_out):
+            if p is not None and p.exists():
+                try:
+                    p.unlink()
+                except OSError:
+                    pass
 
 
 def _synth_beep_fallback(sr: int) -> np.ndarray:
@@ -545,7 +575,15 @@ def get_clip_wav_bytes_by_key(
     if mono is None:
         disk_path = cache_dir / f"cue_{safe_key}.wav"
         if disk_path.exists() and disk_path.stat().st_size > 200:
-            audio, sr = load_audio_stereo(disk_path, sr=None)
+            target_sr = int(fallback_sr or 44100)
+            try:
+                import soundfile as sf
+                info_sr = int(sf.info(str(disk_path)).samplerate)
+                if info_sr > 0:
+                    target_sr = info_sr
+            except Exception:
+                pass
+            audio, sr = load_audio_stereo(disk_path, sr=target_sr)
             mono = _polish_cue_voice(to_mono(audio), sr)
             with _CLIP_CACHE_LOCK:
                 _CLIP_KEY_TO_AUDIO[safe_key] = (mono.copy(), int(sr))
@@ -554,9 +592,18 @@ def get_clip_wav_bytes_by_key(
             return None
 
     stereo_or_mono = mono.reshape(1, -1).astype(np.float32)
-    with tempfile.NamedTemporaryFile(suffix=".wav", delete=True) as tmp:
-        save_audio_wav(tmp.name, stereo_or_mono, sr=sr, bit_depth=16, peak_limit=True)
-        return Path(tmp.name).read_bytes()
+    tmp_path: Optional[Path] = None
+    try:
+        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
+            tmp_path = Path(tmp.name)
+        save_audio_wav(tmp_path, stereo_or_mono, sr=sr, bit_depth=16, peak_limit=True)
+        return tmp_path.read_bytes()
+    finally:
+        if tmp_path is not None and tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
 
 
 def _apply_truncation_fade_copy(seg: np.ndarray, sr: int) -> np.ndarray:

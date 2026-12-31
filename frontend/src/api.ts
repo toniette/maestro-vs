@@ -58,28 +58,43 @@ async function fetchWithTimeout(
   timeoutMs = 5000
 ): Promise<Response> {
   const controller = new AbortController();
+  const externalSignal = init?.signal;
+  let onExternalAbort: (() => void) | null = null;
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort(externalSignal.reason);
+    } else {
+      onExternalAbort = () => controller.abort(externalSignal.reason);
+      externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+  }
   const timer = window.setTimeout(() => controller.abort(), timeoutMs);
   try {
-    return await fetch(url, { ...init, signal: init?.signal ?? controller.signal });
+    return await fetch(url, { ...init, signal: controller.signal });
   } finally {
     window.clearTimeout(timer);
+    if (externalSignal && onExternalAbort) {
+      externalSignal.removeEventListener("abort", onExternalAbort);
+    }
   }
 }
 
-export async function fetchHealth(timeoutMs = 5000): Promise<HealthInfo> {
-  return handleJson<HealthInfo>(await fetchWithTimeout(apiUrl("/api/health"), undefined, timeoutMs));
+export async function fetchHealth(timeoutMs = 5000, signal?: AbortSignal): Promise<HealthInfo> {
+  return handleJson<HealthInfo>(await fetchWithTimeout(apiUrl("/api/health"), signal ? { signal } : undefined, timeoutMs));
 }
 
-export async function fetchProjects(timeoutMs = 5000): Promise<ProjectMap[]> {
-  return handleJson<ProjectMap[]>(await fetchWithTimeout(apiUrl("/api/projects"), undefined, timeoutMs));
+export async function fetchProjects(timeoutMs = 5000, signal?: AbortSignal): Promise<ProjectMap[]> {
+  return handleJson<ProjectMap[]>(await fetchWithTimeout(apiUrl("/api/projects"), signal ? { signal } : undefined, timeoutMs));
 }
 
-export async function fetchProject(projectId: string): Promise<ProjectMap> {
-  return handleJson<ProjectMap>(await fetch(apiUrl(`/api/projects/${projectId}`)));
+export async function fetchProject(projectId: string, signal?: AbortSignal): Promise<ProjectMap> {
+  return handleJson<ProjectMap>(
+    await fetch(apiUrl(`/api/projects/${encodeURIComponent(projectId)}`), signal ? { signal } : undefined)
+  );
 }
 
 export async function deleteProject(projectId: string): Promise<void> {
-  await handleJson(await fetch(apiUrl(`/api/projects/${projectId}`), { method: "DELETE" }));
+  await handleJson(await fetch(apiUrl(`/api/projects/${encodeURIComponent(projectId)}`), { method: "DELETE" }));
 }
 
 export async function uploadSongProject(
@@ -153,7 +168,7 @@ export async function setRegenciaSource(
   source: RegenciaSourceMode
 ): Promise<ProjectMap> {
   return handleJson<ProjectMap>(
-    await fetch(apiUrl(`/api/projects/${projectId}/regencia-source`), {
+    await fetch(apiUrl(`/api/projects/${encodeURIComponent(projectId)}/regencia-source`), {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ source }),
@@ -187,23 +202,25 @@ export async function createDemoProject(
   );
 }
 
-export async function fetchJob(jobId: string): Promise<JobProgress> {
-  return handleJson<JobProgress>(await fetch(apiUrl(`/api/jobs/${jobId}`)));
+export async function fetchJob(jobId: string, signal?: AbortSignal): Promise<JobProgress> {
+  return handleJson<JobProgress>(
+    await fetch(apiUrl(`/api/jobs/${encodeURIComponent(jobId)}`), signal ? { signal } : undefined)
+  );
 }
 
-export async function fetchActiveJobs(timeoutMs = 5000): Promise<JobProgress[]> {
-  return handleJson<JobProgress[]>(await fetchWithTimeout(apiUrl("/api/jobs"), undefined, timeoutMs));
+export async function fetchActiveJobs(timeoutMs = 5000, signal?: AbortSignal): Promise<JobProgress[]> {
+  return handleJson<JobProgress[]>(await fetchWithTimeout(apiUrl("/api/jobs"), signal ? { signal } : undefined, timeoutMs));
 }
 
 export async function cancelJob(jobId: string): Promise<JobProgress> {
   return handleJson<JobProgress>(
-    await fetch(apiUrl(`/api/jobs/${jobId}/cancel`), { method: "POST" })
+    await fetch(apiUrl(`/api/jobs/${encodeURIComponent(jobId)}/cancel`), { method: "POST" })
   );
 }
 
 export async function deleteJob(jobId: string): Promise<{ deleted: boolean; job_id: string }> {
   return handleJson(
-    await fetch(apiUrl(`/api/jobs/${jobId}`), { method: "DELETE" })
+    await fetch(apiUrl(`/api/jobs/${encodeURIComponent(jobId)}`), { method: "DELETE" })
   );
 }
 
@@ -236,7 +253,7 @@ export async function reseparateProject(
   separationEngine: SeparationEngine
 ): Promise<{ job_id: string; project_id: string; job?: JobProgress }> {
   return handleJson(
-    await fetch(apiUrl(`/api/projects/${projectId}/reseparate`), {
+    await fetch(apiUrl(`/api/projects/${encodeURIComponent(projectId)}/reseparate`), {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ separation_engine: separationEngine }),
@@ -251,7 +268,7 @@ export async function updateRegions(
   regencia?: RegenciaSettings
 ): Promise<ProjectMap> {
   return handleJson<ProjectMap>(
-    await fetch(apiUrl(`/api/projects/${projectId}/regions`), {
+    await fetch(apiUrl(`/api/projects/${encodeURIComponent(projectId)}/regions`), {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ regions, click, regencia }),
@@ -266,7 +283,7 @@ export async function updateCues(
   deferWav = false
 ): Promise<ProjectMap> {
   return handleJson<ProjectMap>(
-    await fetch(apiUrl(`/api/projects/${projectId}/cues`), {
+    await fetch(apiUrl(`/api/projects/${encodeURIComponent(projectId)}/cues`), {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ cues, regencia, defer_wav: deferWav }),
@@ -301,7 +318,7 @@ export async function fetchVoiceClipManifest(
 }
 
 export function voiceClipUrl(clipKey: string): string {
-  return apiUrl(`/api/voice/clip/${clipKey}`);
+  return apiUrl(`/api/voice/clip/${encodeURIComponent(clipKey)}`);
 }
 
 export async function resetProjectCues(
@@ -309,7 +326,7 @@ export async function resetProjectCues(
   regencia?: RegenciaSettings
 ): Promise<ProjectMap> {
   return handleJson<ProjectMap>(
-    await fetch(apiUrl(`/api/projects/${projectId}/cues/reset`), {
+    await fetch(apiUrl(`/api/projects/${encodeURIComponent(projectId)}/cues/reset`), {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(regencia ? { regencia } : {}),
@@ -322,7 +339,7 @@ export async function updateClick(
   click: ClickSettings
 ): Promise<ProjectMap> {
   return handleJson<ProjectMap>(
-    await fetch(apiUrl(`/api/projects/${projectId}/click`), {
+    await fetch(apiUrl(`/api/projects/${encodeURIComponent(projectId)}/click`), {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(click),
@@ -337,7 +354,7 @@ export async function updateTrim(
 ): Promise<ProjectMap> {
   const payload = click ? { trim, click } : trim;
   return handleJson<ProjectMap>(
-    await fetch(apiUrl(`/api/projects/${projectId}/trim`), {
+    await fetch(apiUrl(`/api/projects/${encodeURIComponent(projectId)}/trim`), {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
@@ -364,7 +381,7 @@ export async function exportMultitrack(
   req: ExportRequest
 ): Promise<ExportResponse> {
   return handleJson<ExportResponse>(
-    await fetch(apiUrl(`/api/projects/${projectId}/export`), {
+    await fetch(apiUrl(`/api/projects/${encodeURIComponent(projectId)}/export`), {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(req),
@@ -384,12 +401,12 @@ export function trackWavUrl(
     params.set("transpose", String(Math.round(transpose)));
     if (transposeDrums) params.set("drums", "1");
   }
-  return apiUrl(`/api/projects/${projectId}/tracks/${trackId}.wav?${params.toString()}`);
+  return apiUrl(`/api/projects/${encodeURIComponent(projectId)}/tracks/${encodeURIComponent(trackId)}.wav?${params.toString()}`);
 }
 
 export async function analyzeProjectLoudness(projectId: string): Promise<ProjectMap> {
   return handleJson<ProjectMap>(
-    await fetch(apiUrl(`/api/projects/${projectId}/analyze-loudness`), { method: "POST" })
+    await fetch(apiUrl(`/api/projects/${encodeURIComponent(projectId)}/analyze-loudness`), { method: "POST" })
   );
 }
 
@@ -398,7 +415,7 @@ export async function updateProjectKey(
   musicalKey: string | null
 ): Promise<ProjectMap> {
   return handleJson<ProjectMap>(
-    await fetch(apiUrl(`/api/projects/${projectId}/key`), {
+    await fetch(apiUrl(`/api/projects/${encodeURIComponent(projectId)}/key`), {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ musical_key: musicalKey }),
@@ -410,7 +427,7 @@ export async function analyzeProjectKey(
   projectId: string,
   force = false
 ): Promise<ProjectMap> {
-  const res = await fetch(apiUrl(`/api/projects/${projectId}/analyze-key`), {
+  const res = await fetch(apiUrl(`/api/projects/${encodeURIComponent(projectId)}/analyze-key`), {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ force }),
@@ -433,7 +450,7 @@ export async function updateClickMultipliers(
   regionMultipliers: Record<string, number>
 ): Promise<ProjectMap> {
   return handleJson<ProjectMap>(
-    await fetch(apiUrl(`/api/projects/${projectId}/click-multipliers`), {
+    await fetch(apiUrl(`/api/projects/${encodeURIComponent(projectId)}/click-multipliers`), {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ region_multipliers: regionMultipliers }),
@@ -446,7 +463,7 @@ export async function transposeProject(
   semitones: number,
   transposeDrums = false
 ): Promise<{ status: number; project?: ProjectMap; job?: JobProgress }> {
-  const res = await fetch(apiUrl(`/api/projects/${projectId}/transpose`), {
+  const res = await fetch(apiUrl(`/api/projects/${encodeURIComponent(projectId)}/transpose`), {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ semitones, transpose_drums: transposeDrums }),
@@ -468,8 +485,8 @@ export async function transposeProject(
   return { status: 200, project: data as ProjectMap };
 }
 
-export async function fetchShows(): Promise<ShowPlan[]> {
-  return handleJson<ShowPlan[]>(await fetch(apiUrl("/api/shows")));
+export async function fetchShows(signal?: AbortSignal): Promise<ShowPlan[]> {
+  return handleJson<ShowPlan[]>(await fetch(apiUrl("/api/shows"), signal ? { signal } : undefined));
 }
 
 export async function createShow(plan: Partial<ShowPlan> & { name: string }): Promise<ShowPlan> {
@@ -482,12 +499,17 @@ export async function createShow(plan: Partial<ShowPlan> & { name: string }): Pr
   );
 }
 
-export async function updateShow(showId: string, plan: ShowPlan): Promise<ShowPlan> {
+export async function updateShow(
+  showId: string,
+  plan: ShowPlan,
+  signal?: AbortSignal
+): Promise<ShowPlan> {
   return handleJson<ShowPlan>(
-    await fetch(apiUrl(`/api/shows/${showId}`), {
+    await fetch(apiUrl(`/api/shows/${encodeURIComponent(showId)}`), {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(plan),
+      signal,
     })
   );
 }
@@ -498,7 +520,7 @@ export function updateShowKeepalive(showId: string, plan: ShowPlan): boolean {
     return false;
   }
   try {
-    void fetch(apiUrl(`/api/shows/${showId}`), {
+    void fetch(apiUrl(`/api/shows/${encodeURIComponent(showId)}`), {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
       body,
@@ -512,12 +534,12 @@ export function updateShowKeepalive(showId: string, plan: ShowPlan): boolean {
 
 export async function duplicateShow(showId: string): Promise<ShowPlan> {
   return handleJson<ShowPlan>(
-    await fetch(apiUrl(`/api/shows/${showId}/duplicate`), { method: "POST" })
+    await fetch(apiUrl(`/api/shows/${encodeURIComponent(showId)}/duplicate`), { method: "POST" })
   );
 }
 
 export async function deleteShow(showId: string): Promise<void> {
-  await handleJson(await fetch(apiUrl(`/api/shows/${showId}`), { method: "DELETE" }));
+  await handleJson(await fetch(apiUrl(`/api/shows/${encodeURIComponent(showId)}`), { method: "DELETE" }));
 }
 
 export async function exportShowBackup(
@@ -532,7 +554,7 @@ export async function exportShowBackup(
   warnings: string[];
 }> {
   return handleJson(
-    await fetch(apiUrl(`/api/shows/${showId}/export-backup`), {
+    await fetch(apiUrl(`/api/shows/${encodeURIComponent(showId)}/export-backup`), {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),

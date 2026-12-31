@@ -56,6 +56,15 @@ def infer_sub_stage(stage: str, detail: str) -> str:
     return "processing"
 
 
+@dataclass
+class _WorkerState:
+    proc: subprocess.Popen[str]
+    sub_stage: str
+    paused: bool = False
+    terminating: bool = False
+    op_lock: threading.Lock = field(default_factory=threading.Lock)
+
+
 class PlaybackGuardController:
     """
     Tracks active playback/Show Mode client leases (TTL watchdog) and dynamically suspends
@@ -77,7 +86,7 @@ class PlaybackGuardController:
         self._resume_fn = resume_fn
         self._on_pause_state_change = on_pause_state_change
         self._leases: Dict[str, Tuple[float, str]] = {}  # client_id -> (expires_at, reason)
-        self._workers: Dict[str, Tuple[subprocess.Popen[str], str, bool]] = {}  # job_id -> (proc, sub_stage, paused)
+        self._workers: Dict[str, _WorkerState] = {}  # job_id -> _WorkerState
         self._stop_evt = threading.Event()
         self._watchdog_thread: Optional[threading.Thread] = None
         if start_watchdog:
@@ -95,10 +104,10 @@ class PlaybackGuardController:
         expired = [cid for cid, (exp, _) in self._leases.items() if now >= exp]
         for cid in expired:
             self._leases.pop(cid, None)
-        if not self._leases:
-            return None
-        # Return first active reason for logging
-        return next(iter(self._leases.values()))[1]
+        for _exp, reason in self._leases.values():
+            if reason in ("playing", "show_mode"):
+                return reason
+        return None
 
     def has_active_show_lease(self) -> bool:
         now = time.monotonic()
@@ -116,141 +125,133 @@ class PlaybackGuardController:
                 self._leases.pop(cid, None)
             return any(reason in ("playing", "show_mode") for _, reason in self._leases.values())
 
-    def update_lease(self, client_id: str, active: bool, reason: str = "idle") -> bool:
-        now = time.monotonic()
-        to_suspend: List[Tuple[str, subprocess.Popen[str]]] = []
-        to_resume: List[Tuple[str, subprocess.Popen[str]]] = []
-        with self._lock:
-            if active:
-                self._leases[client_id] = (now + self._lease_ttl_sec, reason)
-            else:
-                self._leases.pop(client_id, None)
-            active_reason = self._has_active_lease_locked(now)
-            if active_reason is not None:
-                for jid, (proc, sub_stage, paused) in list(self._workers.items()):
-                    if sub_stage == "separating" and not paused and proc.poll() is None:
-                        self._workers[jid] = (proc, sub_stage, True)
-                        to_suspend.append((jid, proc))
-            else:
-                for jid, (proc, sub_stage, paused) in list(self._workers.items()):
-                    if paused:
-                        self._workers[jid] = (proc, sub_stage, False)
-                        to_resume.append((jid, proc))
-
-        for jid, proc in to_suspend:
-            ok = self._suspend_fn(proc)
+    def _suspend_worker(self, jid: str, st: _WorkerState, active_reason: str) -> None:
+        with st.op_lock:
+            with self._lock:
+                cur = self._workers.get(jid)
+                if cur is not st or st.terminating or not st.paused or st.sub_stage != "separating":
+                    return
+                if self._has_active_lease_locked(time.monotonic()) is None:
+                    st.paused = False
+                    return
+                if st.proc.poll() is not None:
+                    st.paused = False
+                    return
+            ok = self._suspend_fn(st.proc)
             if ok:
                 logger.info("job_paused job_id=%s reason=%s", jid, active_reason)
                 if self._on_pause_state_change:
                     self._on_pause_state_change(jid, True)
             else:
                 with self._lock:
-                    cur = self._workers.get(jid)
-                    if cur and cur[0] is proc:
-                        self._workers[jid] = (proc, cur[1], False)
+                    if self._workers.get(jid) is st:
+                        st.paused = False
 
-        for jid, proc in to_resume:
-            self._resume_fn(proc)
-            logger.info("job_resumed job_id=%s reason=%s", jid, "idle")
-            if self._on_pause_state_change:
-                self._on_pause_state_change(jid, False)
+    def _resume_worker(self, jid: str, st: _WorkerState, reason: str, notify: bool = True) -> None:
+        with st.op_lock:
+            self._resume_fn(st.proc)
+        logger.info("job_resumed job_id=%s reason=%s", jid, reason)
+        if notify and self._on_pause_state_change:
+            self._on_pause_state_change(jid, False)
+
+    def update_lease(self, client_id: str, active: bool, reason: str = "idle") -> bool:
+        now = time.monotonic()
+        to_suspend: List[Tuple[str, _WorkerState]] = []
+        to_resume: List[Tuple[str, _WorkerState]] = []
+        with self._lock:
+            if active and reason in ("playing", "show_mode"):
+                self._leases[client_id] = (now + self._lease_ttl_sec, reason)
+            else:
+                self._leases.pop(client_id, None)
+            active_reason = self._has_active_lease_locked(now)
+            if active_reason is not None:
+                for jid, st in list(self._workers.items()):
+                    if not st.terminating and st.sub_stage == "separating" and not st.paused and st.proc.poll() is None:
+                        st.paused = True
+                        to_suspend.append((jid, st))
+            else:
+                for jid, st in list(self._workers.items()):
+                    if st.paused:
+                        st.paused = False
+                        to_resume.append((jid, st))
+
+        for jid, st in to_suspend:
+            self._suspend_worker(jid, st, active_reason or "playing")
+
+        for jid, st in to_resume:
+            self._resume_worker(jid, st, "idle")
 
         return active_reason is not None
 
     def register_worker(self, job_id: str, proc: subprocess.Popen[str], sub_stage: str = "loading_model") -> None:
         now = time.monotonic()
-        should_suspend = False
         active_reason = None
+        should_suspend = False
         with self._lock:
             active_reason = self._has_active_lease_locked(now)
             should_suspend = active_reason is not None and sub_stage == "separating" and proc.poll() is None
-            self._workers[job_id] = (proc, sub_stage, should_suspend)
+            st = _WorkerState(proc=proc, sub_stage=sub_stage, paused=should_suspend, terminating=False)
+            self._workers[job_id] = st
         if should_suspend:
-            ok = self._suspend_fn(proc)
-            if ok:
-                logger.info("job_paused job_id=%s reason=%s", job_id, active_reason)
-                if self._on_pause_state_change:
-                    self._on_pause_state_change(job_id, True)
-            else:
-                with self._lock:
-                    cur = self._workers.get(job_id)
-                    if cur and cur[0] is proc:
-                        self._workers[job_id] = (proc, cur[1], False)
+            self._suspend_worker(job_id, st, active_reason or "playing")
 
     def update_worker_sub_stage(self, job_id: str, sub_stage: str) -> None:
         now = time.monotonic()
-        to_suspend: Optional[subprocess.Popen[str]] = None
-        to_resume: Optional[subprocess.Popen[str]] = None
+        do_suspend = False
+        do_resume = False
         active_reason = None
         with self._lock:
-            entry = self._workers.get(job_id)
-            if not entry:
+            st = self._workers.get(job_id)
+            if not st or st.terminating:
                 return
-            proc, _old_stage, paused = entry
+            st.sub_stage = sub_stage
             active_reason = self._has_active_lease_locked(now)
-            if sub_stage == "separating" and active_reason is not None and not paused and proc.poll() is None:
-                self._workers[job_id] = (proc, sub_stage, True)
-                to_suspend = proc
-            elif sub_stage != "separating" and paused:
-                self._workers[job_id] = (proc, sub_stage, False)
-                to_resume = proc
-            else:
-                self._workers[job_id] = (proc, sub_stage, paused)
+            if sub_stage == "separating" and active_reason is not None and not st.paused and st.proc.poll() is None:
+                st.paused = True
+                do_suspend = True
+            elif sub_stage != "separating" and st.paused:
+                st.paused = False
+                do_resume = True
 
-        if to_suspend is not None:
-            ok = self._suspend_fn(to_suspend)
-            if ok:
-                logger.info("job_paused job_id=%s reason=%s", job_id, active_reason)
-                if self._on_pause_state_change:
-                    self._on_pause_state_change(job_id, True)
-            else:
-                with self._lock:
-                    cur = self._workers.get(job_id)
-                    if cur and cur[0] is to_suspend:
-                        self._workers[job_id] = (to_suspend, cur[1], False)
-        elif to_resume is not None:
-            self._resume_fn(to_resume)
-            logger.info("job_resumed job_id=%s reason=stage_changed", job_id)
-            if self._on_pause_state_change:
-                self._on_pause_state_change(job_id, False)
+        if do_suspend:
+            self._suspend_worker(job_id, st, active_reason or "playing")
+        elif do_resume:
+            self._resume_worker(job_id, st, "stage_changed")
 
     def unregister_worker(self, job_id: str) -> None:
-        proc_to_resume: Optional[subprocess.Popen[str]] = None
+        st_to_resume: Optional[_WorkerState] = None
         with self._lock:
-            entry = self._workers.pop(job_id, None)
-            if entry and entry[2]:
-                proc_to_resume = entry[0]
-        if proc_to_resume is not None:
-            self._resume_fn(proc_to_resume)
-            if self._on_pause_state_change:
-                self._on_pause_state_change(job_id, False)
+            st = self._workers.pop(job_id, None)
+            if st is not None:
+                st.terminating = True
+                if st.paused:
+                    st.paused = False
+                    st_to_resume = st
+        if st_to_resume is not None:
+            self._resume_worker(job_id, st_to_resume, "unregistered")
 
     def resume_before_terminate(self, job_id: str) -> None:
-        proc_to_resume: Optional[subprocess.Popen[str]] = None
+        st_to_resume: Optional[_WorkerState] = None
         with self._lock:
-            entry = self._workers.get(job_id)
-            if entry:
-                proc_to_resume = entry[0]
-                self._workers[job_id] = (entry[0], entry[1], False)
-        if proc_to_resume is not None:
-            self._resume_fn(proc_to_resume)
-            if self._on_pause_state_change:
-                self._on_pause_state_change(job_id, False)
+            st = self._workers.get(job_id)
+            if st is not None:
+                st.terminating = True
+                st.paused = False
+                st_to_resume = st
+        if st_to_resume is not None:
+            self._resume_worker(job_id, st_to_resume, "terminate")
 
     def check_leases_once(self) -> None:
         now = time.monotonic()
-        to_resume: List[Tuple[str, subprocess.Popen[str]]] = []
+        to_resume: List[Tuple[str, _WorkerState]] = []
         with self._lock:
             if self._has_active_lease_locked(now) is None:
-                for jid, (proc, sub_stage, paused) in list(self._workers.items()):
-                    if paused:
-                        self._workers[jid] = (proc, sub_stage, False)
-                        to_resume.append((jid, proc))
-        for jid, proc in to_resume:
-            self._resume_fn(proc)
-            logger.info("job_resumed job_id=%s reason=lease_expired", jid)
-            if self._on_pause_state_change:
-                self._on_pause_state_change(jid, False)
+                for jid, st in list(self._workers.items()):
+                    if st.paused:
+                        st.paused = False
+                        to_resume.append((jid, st))
+        for jid, st in to_resume:
+            self._resume_worker(jid, st, "lease_expired")
 
     def _watchdog_loop(self) -> None:
         while not self._stop_evt.is_set():
@@ -304,6 +305,7 @@ class JobQueueManager:
         self._lock = threading.Lock()
         self._jobs: Dict[str, JobProgress] = {}
         self._cancel_events: Dict[str, threading.Event] = {}
+        self._cleanup_cbs: Dict[str, Callable[[], None]] = {}
         self._project_active_jobs: Dict[str, str] = {}
         self._lanes: Dict[JobLane, Deque[_QueuedTask]] = {
             "heavy": deque(),
@@ -368,6 +370,15 @@ class JobQueueManager:
                     "Esta música está sendo processada no momento. Aguarde ou cancele antes de editar."
                 )
 
+    def _run_cleanup_once(self, job_id: str) -> None:
+        with self._lock:
+            cb = self._cleanup_cbs.pop(job_id, None)
+        if cb is not None:
+            try:
+                cb()
+            except Exception as exc:
+                logger.warning("cleanup_cb failed job_id=%s: %s", job_id, exc)
+
     def enqueue(
         self,
         job_id: str,
@@ -423,6 +434,8 @@ class JobQueueManager:
             )
             self._jobs[job_id] = job
             self._cancel_events[job_id] = cancel_evt
+            if cleanup_cb is not None:
+                self._cleanup_cbs[job_id] = cleanup_cb
             self._project_active_jobs[project_id] = job_id
             self._lanes[lane].append(task)
             self._recompute_positions_locked(lane)
@@ -492,7 +505,7 @@ class JobQueueManager:
                 job.paused_for_audio = False
                 job.finished_at = _now_iso()
                 self._prune_terminal_locked()
-                cleanup_cb = removed.cleanup_cb if removed else None
+                cleanup_cb = self._cleanup_cbs.pop(job_id, None) or (removed.cleanup_cb if removed else None)
                 snapshot = job.model_copy()
             else:
                 job.stage = "Cancelando processamento..."
@@ -545,14 +558,22 @@ class JobQueueManager:
             cancel_evt = self._cancel_events.get(job_id)
             job = self._jobs.get(job_id)
             if not job or not cancel_evt or cancel_evt.is_set() or job.status == "cancelled":
-                return
-            job.status = "running"
-            job.queue_position = None
-            job.started_at = _now_iso()
-            job.progress = 2.0
-            job.stage = "Iniciando..."
-            job.sub_stage = "starting"
-            job.cancellable = True
+                if self._project_active_jobs.get(project_id) == job_id:
+                    self._project_active_jobs.pop(project_id, None)
+                early_exit = True
+            else:
+                job.status = "running"
+                job.queue_position = None
+                if not job.started_at:
+                    job.started_at = _now_iso()
+                job.progress = 2.0
+                job.stage = "Iniciando..."
+                job.sub_stage = "starting"
+                job.cancellable = True
+                early_exit = False
+        if early_exit:
+            self._run_cleanup_once(job_id)
+            return
 
         queue_wait_sec = round(time.monotonic() - task.enqueued_mono, 2)
         t_start = time.monotonic()
@@ -634,11 +655,7 @@ class JobQueueManager:
             with self._lock:
                 if self._project_active_jobs.get(project_id) == job_id:
                     self._project_active_jobs.pop(project_id, None)
-            if task.cleanup_cb is not None:
-                try:
-                    task.cleanup_cb()
-                except Exception as exc:
-                    logger.warning("cleanup_cb failed job_id=%s: %s", job_id, exc)
+            self._run_cleanup_once(job_id)
 
     def _worker_loop(self, lane: JobLane) -> None:
         cond = self._conds[lane]
@@ -651,6 +668,13 @@ class JobQueueManager:
                     return
                 task = dq.popleft()
                 self._recompute_positions_locked(lane)
+                # Mark task in-flight BEFORE releasing lock so queued-cancel cannot race
+                job = self._jobs.get(task.job_id)
+                evt = self._cancel_events.get(task.job_id)
+                if job and evt and not evt.is_set() and job.status == "queued":
+                    job.status = "running"
+                    job.queue_position = None
+                    job.started_at = _now_iso()
             self._execute_task(task)
 
     def stop(self) -> None:
@@ -683,3 +707,23 @@ def startup_cleanup(projects_base_dir: Path) -> None:
             if entry.name.startswith("vs_") and not (entry / "project.json").exists():
                 shutil.rmtree(entry, ignore_errors=True)
                 logger.info("startup_cleanup removed orphan project dir: %s", entry)
+                continue
+            for tmp_file in entry.glob(".*.tmp"):
+                try:
+                    tmp_file.unlink()
+                    logger.info("startup_cleanup removed orphan temp file: %s", tmp_file)
+                except OSError:
+                    pass
+            exports_dir = entry / "exports"
+            if exports_dir.exists():
+                for tmp_exp in exports_dir.glob(".*.tmp"):
+                    try:
+                        tmp_exp.unlink()
+                    except OSError:
+                        pass
+                for exp_entry in exports_dir.iterdir():
+                    if exp_entry.is_dir():
+                        zip_sibling = exports_dir / f"{exp_entry.name}.zip"
+                        if zip_sibling.exists():
+                            shutil.rmtree(exp_entry, ignore_errors=True)
+                            logger.info("startup_cleanup removed stale export staging dir: %s", exp_entry)

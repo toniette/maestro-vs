@@ -4,7 +4,7 @@ import math
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Sequence, Tuple
 
-COUNT_WORDS_PT: Tuple[str, ...] = ("Um", "Dois", "Três", "Quatro", "Cinco", "Seis")
+COUNT_WORDS_PT: Tuple[str, ...] = ("Um", "Dois", "Três", "Quatro", "Cinco", "Seis", "Sete")
 
 COUNT_IN_PATTERN_IDS: Tuple[str, ...] = (
     "bar_1",
@@ -30,7 +30,7 @@ class CountInStep:
 
 
 def _bar_1_steps(n_beats: int) -> Tuple[CountInStep, ...]:
-    n = max(1, min(6, int(n_beats)))
+    n = max(1, min(7, int(n_beats)))
     return tuple(CountInStep(float(i), COUNT_WORDS_PT[i]) for i in range(n))
 
 
@@ -58,6 +58,15 @@ _PATTERN_MATRIX: Dict[str, Dict[int, Tuple[CountInStep, ...]]] = {
             CountInStep(3.0, "Quatro"),
             CountInStep(4.0, "Cinco"),
             CountInStep(5.0, "Seis"),
+        ),
+        7: (
+            CountInStep(0.0, "Um"),
+            CountInStep(1.0, "Dois"),
+            CountInStep(2.0, "Três"),
+            CountInStep(3.0, "Quatro"),
+            CountInStep(4.0, "Cinco"),
+            CountInStep(5.0, "Seis"),
+            CountInStep(6.0, "Sete"),
         ),
     },
     "bars_2_half": {
@@ -95,6 +104,17 @@ _PATTERN_MATRIX: Dict[str, Dict[int, Tuple[CountInStep, ...]]] = {
             CountInStep(10.0, "Cinco"),
             CountInStep(11.0, "Seis"),
         ),
+        7: (
+            CountInStep(0.0, "Um"),
+            CountInStep(4.0, "Cinco"),
+            CountInStep(7.0, "Um"),
+            CountInStep(8.0, "Dois"),
+            CountInStep(9.0, "Três"),
+            CountInStep(10.0, "Quatro"),
+            CountInStep(11.0, "Cinco"),
+            CountInStep(12.0, "Seis"),
+            CountInStep(13.0, "Sete"),
+        ),
     },
     "half_bar_last": {
         2: (CountInStep(0.0, "Um"), CountInStep(1.0, "Dois")),
@@ -102,6 +122,7 @@ _PATTERN_MATRIX: Dict[str, Dict[int, Tuple[CountInStep, ...]]] = {
         4: (CountInStep(0.0, "Três"), CountInStep(1.0, "Quatro")),
         5: (CountInStep(0.0, "Três"), CountInStep(1.0, "Quatro"), CountInStep(2.0, "Cinco")),
         6: (CountInStep(0.0, "Quatro"), CountInStep(1.0, "Cinco"), CountInStep(2.0, "Seis")),
+        7: (CountInStep(0.0, "Cinco"), CountInStep(1.0, "Seis"), CountInStep(2.0, "Sete")),
     },
     "spaced_2": {
         2: (CountInStep(0.0, "Um"), CountInStep(1.0, "Dois")),
@@ -109,6 +130,7 @@ _PATTERN_MATRIX: Dict[str, Dict[int, Tuple[CountInStep, ...]]] = {
         4: (CountInStep(0.0, "Um"), CountInStep(2.0, "Dois")),
         5: (CountInStep(0.0, "Um"), CountInStep(3.0, "Dois")),
         6: (CountInStep(0.0, "Um"), CountInStep(3.0, "Dois")),
+        7: (CountInStep(0.0, "Um"), CountInStep(4.0, "Dois")),
     },
 }
 
@@ -170,7 +192,7 @@ def get_count_in_span_beats(
             return 2.0
         if n in (3, 4):
             return 2.0
-        if n in (5, 6):
+        if n in (5, 6, 7):
             return 3.0
         return float(max(1, n // 2))
     if pid == "spaced_2":

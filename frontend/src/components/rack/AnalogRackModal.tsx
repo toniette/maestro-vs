@@ -1,5 +1,6 @@
 import React, { useEffect } from "react";
-import { RotateCcw, SlidersHorizontal, X } from "lucide-react";
+import { RotateCcw, X } from "lucide-react";
+import { withShortcut } from "../../utils/shortcuts";
 
 export type RackViewMode = "simple" | "advanced";
 
@@ -12,12 +13,14 @@ interface AnalogRackModalProps {
   globalEnabled: boolean;
   onToggleGlobalEnabled: () => void;
   compareOriginal: boolean;
+  canCompareOriginal?: boolean;
   onToggleCompareOriginal: () => void;
   onResetOrder: () => void;
   isDefaultOrder: boolean;
   customized?: boolean;
   readOnly?: boolean;
   readOnlyMessage?: string;
+  extraHeaderActions?: React.ReactNode;
   ioStrip?: React.ReactNode;
   onClose: () => void;
   children: React.ReactNode;
@@ -32,12 +35,14 @@ export const AnalogRackModal: React.FC<AnalogRackModalProps> = ({
   globalEnabled,
   onToggleGlobalEnabled,
   compareOriginal,
+  canCompareOriginal = true,
   onToggleCompareOriginal,
   onResetOrder,
   isDefaultOrder,
   customized = false,
   readOnly = false,
   readOnlyMessage = "Edição bloqueada no momento.",
+  extraHeaderActions,
   ioStrip,
   onClose,
   children,
@@ -46,9 +51,15 @@ export const AnalogRackModal: React.FC<AnalogRackModalProps> = ({
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape" && !e.shiftKey) {
         const target = e.target as HTMLElement | null;
-        if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA")) {
+        if (
+          target &&
+          (target.tagName === "INPUT" ||
+            target.tagName === "TEXTAREA" ||
+            target.tagName === "SELECT")
+        ) {
           return;
         }
+        if (e.defaultPrevented) return;
         e.preventDefault();
         onClose();
       }
@@ -76,77 +87,84 @@ export const AnalogRackModal: React.FC<AnalogRackModalProps> = ({
         <span className="rack-screw br" aria-hidden="true" />
 
         <div className="rack-header">
-          <div className="rack-title-group">
-            <SlidersHorizontal size={16} color="#dfa046" />
-            <div>
-              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                <span className="rack-title">{title}</span>
-                {customized && (
-                  <span className="rack-custom-pill" title="Possui ajustes finos do modo Avançado">
-                    <span className="rack-led amber" /> Personalizado
-                  </span>
-                )}
-              </div>
-              {subtitle && <div className="rack-subtitle">{subtitle}</div>}
-            </div>
+          <div className="rack-header-left">
+            {extraHeaderActions}
+            {customized && (
+              <span className="rack-custom-pill" title="Possui ajustes finos do modo Avançado">
+                <span className="rack-led amber" /> Personalizado
+              </span>
+            )}
           </div>
 
-          <div className="rack-header-actions">
-            <div className="segmented-mini" role="group" aria-label="Modo de exibição">
+          <div className="rack-header-right">
+            <div className="rack-header-actions">
+              <div className="segmented-mini" role="group" aria-label="Modo de exibição">
+                <button
+                  type="button"
+                  className={viewMode === "simple" ? "active" : ""}
+                  aria-pressed={viewMode === "simple"}
+                  onClick={() => onChangeViewMode("simple")}
+                >
+                  Básico
+                </button>
+                <button
+                  type="button"
+                  className={viewMode === "advanced" ? "active" : ""}
+                  aria-pressed={viewMode === "advanced"}
+                  onClick={() => onChangeViewMode("advanced")}
+                >
+                  Avançado
+                </button>
+              </div>
+
               <button
                 type="button"
-                className={viewMode === "simple" ? "active" : ""}
-                onClick={() => onChangeViewMode("simple")}
+                className="btn btn-secondary btn-sm"
+                disabled={readOnly || isDefaultOrder}
+                onClick={onResetOrder}
+                title="Restaurar ordem padrão dos módulos"
               >
-                Básico
+                <RotateCcw size={12} /> Ordem padrão
               </button>
+
               <button
                 type="button"
-                className={viewMode === "advanced" ? "active" : ""}
-                onClick={() => onChangeViewMode("advanced")}
+                className={`btn btn-sm ${compareOriginal ? "btn-primary" : "btn-secondary"}`}
+                disabled={!canCompareOriginal}
+                aria-pressed={compareOriginal}
+                onClick={onToggleCompareOriginal}
+                title={
+                  canCompareOriginal
+                    ? "Ouvir temporariamente o áudio original"
+                    : "Motor de áudio indisponível para comparação"
+                }
               >
-                Avançado
+                Comparar original
+              </button>
+
+              <button
+                type="button"
+                className={`rack-power-btn rack-global-power-btn ${globalEnabled ? "on" : ""}`}
+                disabled={readOnly}
+                aria-pressed={globalEnabled}
+                onClick={onToggleGlobalEnabled}
+              >
+                <span className={`rack-led ${globalEnabled ? "on" : ""}`} />
+                {globalEnabled ? "Ligado" : "Desligado"}
               </button>
             </div>
 
-            <button
-              type="button"
-              className="btn btn-secondary btn-sm"
-              disabled={readOnly || isDefaultOrder}
-              onClick={onResetOrder}
-              title="Restaurar ordem padrão dos módulos"
-            >
-              <RotateCcw size={12} /> Ordem padrão
-            </button>
-
-            <button
-              type="button"
-              className={`btn btn-sm ${compareOriginal ? "btn-primary" : "btn-secondary"}`}
-              onClick={onToggleCompareOriginal}
-              title="Ouvir temporariamente o áudio original"
-            >
-              Comparar original
-            </button>
-
-            <button
-              type="button"
-              className={`rack-power-btn ${globalEnabled ? "on" : ""}`}
-              style={{ height: 28, padding: "0 10px", fontSize: 10.5 }}
-              disabled={readOnly}
-              onClick={onToggleGlobalEnabled}
-            >
-              <span className={`rack-led ${globalEnabled ? "on" : ""}`} />
-              {globalEnabled ? "Ligado" : "Desligado"}
-            </button>
-
-            <button
-              type="button"
-              className="btn btn-secondary btn-icon"
-              onClick={onClose}
-              aria-label="Fechar"
-            >
-              <X size={14} />
-            </button>
+            <div className="rack-close-slot">
+              <button
+                type="button"
+                className="rack-close-btn"
+                onClick={onClose}
+                aria-label="Fechar"
+                title={withShortcut("Fechar janela", "escape")}
+              >
+                <X size={14} strokeWidth={2.5} />
+              </button>
+            </div>
           </div>
         </div>
 
@@ -162,7 +180,7 @@ export const AnalogRackModal: React.FC<AnalogRackModalProps> = ({
 
         <div className="rack-footer">
           <span>
-            Arraste ↑↓ nos botões · Shift: ajuste fino · Duplo clique: digitar · Alt+Clique: padrão
+            Arraste ↑↓ ou roda do mouse · Shift: ajuste fino · Duplo clique: digitar · Alt+Clique: padrão · Esc: fechar
           </span>
           <span>Arraste ⋮⋮ ou use ← → para reordenar a cadeia de som</span>
         </div>

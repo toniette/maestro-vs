@@ -270,7 +270,11 @@ export function useUndoStack<T>(
     storeRef.current = new UndoStackStore<T>(maxDepth, () => setVersion((v) => v + 1));
   }
   const store = storeRef.current;
-  store.setScope(scopeKey);
+
+  useEffect(() => {
+    store.setScope(scopeKey);
+    setVersion((v) => v + 1);
+  }, [store, scopeKey]);
 
   useEffect(() => {
     return () => {

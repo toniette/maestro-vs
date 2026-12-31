@@ -4,6 +4,7 @@ import type { ProcessingTelemetry, TempoRegion } from "../types";
 import { getQuantizationLabel } from "../uiLabels";
 import { changeRegionMeterPreservingBeats } from "../utils/timelineGrid";
 import { formatEffectiveClickPulseLabel, type ClickMultiplier } from "../utils/clickPulse";
+import { withShortcut } from "../utils/shortcuts";
 import { KeyTransposeControl } from "./KeyTransposeControl";
 import { NumericInput } from "./NumericInput";
 
@@ -38,7 +39,7 @@ interface RegionInspectorProps {
 const COLORS = ["#d97706", "#0284c7", "#059669", "#dc2626", "#0d9488", "#ca8a04", "#ea580c"];
 
 function formatBpm(bpm: number): string {
-  return Number.isInteger(bpm) ? bpm.toFixed(0) : bpm.toFixed(1).replace(/\.0$/, "");
+  return Number.isInteger(bpm) ? bpm.toFixed(0) : bpm.toFixed(1).replace(/\.0$/, "").replace(".", ",");
 }
 
 export const RegionInspector: React.FC<RegionInspectorProps> = ({
@@ -130,7 +131,6 @@ export const RegionInspector: React.FC<RegionInspectorProps> = ({
 
   return (
     <fieldset disabled={readOnly} className="readonly-fieldset">
-      <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
       <div className="inspector-section">
         <div className="section-heading">
           <span>Regiões de Andamento ({regions.length})</span>
@@ -141,15 +141,28 @@ export const RegionInspector: React.FC<RegionInspectorProps> = ({
           {regions.map((reg) => (
             <div
               key={reg.id}
+              role="button"
+              tabIndex={readOnly ? -1 : 0}
+              aria-disabled={readOnly || undefined}
               className={`list-row ${selected?.id === reg.id ? "selected" : ""}`}
-              onClick={() => onSelectRegion(reg.id)}
+              onClick={() => {
+                if (readOnly) return;
+                onSelectRegion(reg.id);
+              }}
+              onKeyDown={(e) => {
+                if (readOnly) return;
+                if (e.key === "Enter" || e.key === " ") {
+                  e.preventDefault();
+                  onSelectRegion(reg.id);
+                }
+              }}
             >
               <div className="list-row-left">
                 <span className="dot" style={{ background: reg.color }} />
                 <div style={{ minWidth: 0 }}>
                   <div className="list-row-title">{reg.name}</div>
                   <div className="list-row-sub">
-                    c.{reg.start_bar}–{reg.end_bar - 1} · {reg.time_signature_num}/{reg.time_signature_den} · orig {reg.original_bpm.toFixed(1)}
+                    c.{reg.start_bar}–{reg.end_bar - 1} · {reg.time_signature_num}/{reg.time_signature_den} · orig {reg.original_bpm.toFixed(1).replace(".", ",")}
                   </div>
                 </div>
               </div>
@@ -158,7 +171,7 @@ export const RegionInspector: React.FC<RegionInspectorProps> = ({
                   fontFamily: "var(--font-mono)",
                   fontWeight: 700,
                   fontSize: 12.5,
-                  color: "#34d399",
+                  color: "var(--ok-text)",
                 }}
               >
                 {formatBpm(reg.target_bpm)} BPM
@@ -202,6 +215,7 @@ export const RegionInspector: React.FC<RegionInspectorProps> = ({
               <label>Fórmula de Compasso</label>
               <select
                 className="select input-mono"
+                title="Fórmula de compasso desta região"
                 value={`${selected.time_signature_num}/${selected.time_signature_den}`}
                 onChange={(e) => {
                   const [num, den] = e.target.value.split("/").map(Number);
@@ -249,7 +263,7 @@ export const RegionInspector: React.FC<RegionInspectorProps> = ({
                       disabled={readOnly || isSavingClickMultiplier}
                       title={opt.title}
                       onClick={(e) => {
-                        e.currentTarget.blur();
+                        if (e.detail > 0) e.currentTarget.blur();
                         if (!active) onChangeClickMultiplier(selected.id, opt.value);
                       }}
                     >
@@ -263,21 +277,31 @@ export const RegionInspector: React.FC<RegionInspectorProps> = ({
 
           <div style={{ display: "flex", gap: 8 }}>
             <button
+              type="button"
               className="btn btn-secondary btn-sm"
               style={{ flex: 1 }}
               disabled={!canSplit}
               onClick={handleSplitAtPlayhead}
-              title={`Dividir região no compasso ${currentBar}`}
+              title={
+                canSplit
+                  ? `Dividir região no compasso ${currentBar}`
+                  : "A região precisa ter pelo menos 2 compassos para ser dividida"
+              }
             >
               <Scissors size={13} />
               Dividir (c.{Math.max(selected.start_bar + 1, Math.min(selected.end_bar - 1, currentBar))})
             </button>
             <button
+              type="button"
               className="btn btn-secondary btn-sm"
               style={{ flex: 1 }}
               disabled={!canMerge}
               onClick={handleMergeWithNext}
-              title="Unir esta região com a próxima"
+              title={
+                canMerge
+                  ? "Unir esta região com a próxima"
+                  : "Não há próxima região para mesclar"
+              }
             >
               <GitMerge size={13} />
               Mesclar Próx.
@@ -316,14 +340,15 @@ export const RegionInspector: React.FC<RegionInspectorProps> = ({
         </p>
         <button
           id="btn-apply-quantization"
-          className={`btn ${dirty ? "btn-primary" : "btn-emerald"}`}
+          type="button"
+          className={`btn ${dirty ? "btn-primary" : "btn-secondary"}`}
           disabled={isSaving}
           onClick={onApplyQuantization}
+          title={withShortcut("Aplicar alterações pendentes", "save_all")}
         >
           <RefreshCw size={14} className={isSaving ? "spin" : ""} />
           {isSaving ? "Aplicando Andamento..." : dirty ? "Aplicar e Alinhar Faixas" : "Realinhar Faixas Agora"}
         </button>
-      </div>
       </div>
     </fieldset>
   );

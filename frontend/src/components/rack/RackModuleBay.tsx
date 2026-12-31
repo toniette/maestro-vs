@@ -7,10 +7,23 @@ export type RackModuleKind =
   | "gate"
   | "comp"
   | "tape"
-  | "master-eq"
-  | "buscomp"
   | "multiband"
   | "limiter";
+
+export interface RackBayControls {
+  isDragging?: boolean;
+  canMovePrev?: boolean;
+  canMoveNext?: boolean;
+  onMovePrev?: () => void;
+  onMoveNext?: () => void;
+  onDragHandlePointerDown?: (e: React.PointerEvent<HTMLButtonElement>) => void;
+}
+
+export interface RackGestureHandlers {
+  onGestureStart?: () => void;
+  onGestureEnd?: () => void;
+  onGestureCancel?: () => void;
+}
 
 interface RackModuleBayProps {
   slotIndex: number;
@@ -96,6 +109,7 @@ export const RackModuleBay: React.FC<RackModuleBayProps> = ({
               <button
                 type="button"
                 className="rack-drag-handle"
+                tabIndex={-1}
                 disabled={disabled}
                 aria-label={`Arrastar ${title} para reordenar`}
                 title="Arrastar para mudar a ordem"
@@ -109,12 +123,6 @@ export const RackModuleBay: React.FC<RackModuleBayProps> = ({
             {moduleKind === "comp" && (
               <span
                 className={`la2a-power-jewel ${enabled ? "on" : ""}`}
-                aria-hidden="true"
-              />
-            )}
-            {moduleKind === "buscomp" && (
-              <span
-                className={`gbus-jewel ${enabled ? "on" : ""}`}
                 aria-hidden="true"
               />
             )}
@@ -178,6 +186,7 @@ export const RackModuleBay: React.FC<RackModuleBayProps> = ({
                 type="button"
                 className={`rack-power-btn ${enabled ? "on" : ""}`}
                 disabled={disabled}
+                aria-pressed={enabled}
                 onClick={onToggleEnabled}
                 aria-label={`${enabled ? "Desligar" : "Ligar"} ${title}`}
                 title={enabled ? "Desligar esta seção" : "Ligar esta seção"}

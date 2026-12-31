@@ -740,7 +740,7 @@ def detect_time_signature(
     contrast: Dict[int, float] = {}
     score: Dict[int, float] = {}
 
-    for m in (2, 3, 4, 5, 6):
+    for m in (2, 3, 4, 5, 6, 7):
         if n_beats <= m + 4:
             ac[m] = 0.0
             k_ac[m] = 0.0
@@ -780,6 +780,10 @@ def detect_time_signature(
     ):
         return 6, 8
 
+    # 7/8 asymmetric meter
+    if score[7] > max(score[4], score[3], score[2], score[5], score[6]) * 1.14 and ac[7] > 0.22:
+        return 7, 8
+
     # 5/4 asymmetric meter
     if score[5] > max(score[4], score[3], score[2]) * 1.14 and ac[5] > 0.20:
         return 5, 4
@@ -814,7 +818,9 @@ def analyze_tempo_regions(
     quantized tempo map.
     """
     hop_length = 256
-    full_num_samples = int(full_audio.shape[1])
+    full_num_samples = int(full_audio.shape[1]) if full_audio.ndim == 2 else int(len(full_audio))
+    if full_num_samples <= 0:
+        raise ValueError("Áudio vazio recebido para análise de andamento.")
     full_duration_orig = full_num_samples / float(sr)
 
     if analysis_window_samples is not None:
@@ -1581,22 +1587,26 @@ def quantize_stems(
             if warped_cache is not None:
                 warped_cache[key] = warped
 
-        if trimmed_leading_bars > 0 and active_bar_q_start_samples < warped.shape[1]:
-            active_body = warped[:, active_bar_q_start_samples:]
-            aligned = prepend_silence(active_body, eff_lead_in_samples)
-            sub_bar_len = max(0, active_bar_q_start_samples - cut_q_rel_samples)
-            max_pickup = max(0, eff_lead_in_samples - int(0.15 * sr))
-            pickup_len = min(sub_bar_len, max_pickup, active_bar_q_start_samples)
-            if pickup_len > 0:
-                pickup = warped[:, active_bar_q_start_samples - pickup_len : active_bar_q_start_samples].copy()
-                fade = min(head_fade_samples, pickup.shape[1] // 2)
-                if fade > 2:
-                    pickup = apply_fade_in(pickup, fade)
-                aligned[:, eff_lead_in_samples - pickup_len : eff_lead_in_samples] = pickup
-            elif head_fade_samples > 2 and aligned.shape[1] > eff_lead_in_samples + head_fade_samples:
-                aligned[:, eff_lead_in_samples:] = apply_fade_in(aligned[:, eff_lead_in_samples:], head_fade_samples)
+        if trimmed_leading_bars > 0:
+            if active_bar_q_start_samples >= warped.shape[1]:
+                aligned = np.zeros((2, eff_total_samples), dtype=np.float32)
+            else:
+                active_body = warped[:, active_bar_q_start_samples:]
+                aligned = prepend_silence(active_body, eff_lead_in_samples)
+                sub_bar_len = max(0, active_bar_q_start_samples - cut_q_rel_samples)
+                max_pickup = max(0, eff_lead_in_samples - int(0.15 * sr))
+                pickup_len = min(sub_bar_len, max_pickup, active_bar_q_start_samples)
+                if pickup_len > 0:
+                    pickup = warped[:, active_bar_q_start_samples - pickup_len : active_bar_q_start_samples].copy()
+                    fade = min(head_fade_samples, pickup.shape[1] // 2)
+                    if fade > 2:
+                        pickup = apply_fade_in(pickup, fade)
+                    aligned[:, eff_lead_in_samples - pickup_len : eff_lead_in_samples] = pickup
+                elif head_fade_samples > 2 and aligned.shape[1] > eff_lead_in_samples + head_fade_samples:
+                    aligned[:, eff_lead_in_samples:] = apply_fade_in(aligned[:, eff_lead_in_samples:], head_fade_samples)
         else:
             aligned = prepend_silence(warped, eff_lead_in_samples)
+            pickup_len = 0
             if use_origin and eff_lead_in_samples > 0:
                 available_pickup = max(0, origin_sample - min(origin_sample, eff_trim_start))
                 pickup_len = min(available_pickup, eff_lead_in_samples)
@@ -1606,7 +1616,7 @@ def quantize_stems(
                     if fade > 2:
                         pickup = apply_fade_in(pickup, fade)
                     aligned[:, eff_lead_in_samples - pickup_len : eff_lead_in_samples] = pickup
-            elif is_head_trimmed and head_fade_samples > 2:
+            if is_head_trimmed and pickup_len == 0 and head_fade_samples > 2:
                 body_part = aligned[:, eff_lead_in_samples:]
                 if body_part.shape[1] > head_fade_samples:
                     aligned[:, eff_lead_in_samples:] = apply_fade_in(body_part, head_fade_samples)

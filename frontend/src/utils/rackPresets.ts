@@ -10,12 +10,25 @@ import type {
   MasterTapeParams,
   TrackDspSettings,
 } from "../types";
-import { EQ_BAND_META, isMasterSectionCustomized, isTrackSectionCustomized } from "./dspParams";
+import {
+  EQ_BAND_META,
+  canonicalEqSlope,
+  isBusCompScHpfEnabled,
+  isEqHpfActive,
+  isEqLpfActive,
+  isEqSatActive,
+  isEqSatEnabled,
+  isMasterSectionCustomized,
+  isTapeMonoBassEnabled,
+  isTrackSectionCustomized,
+} from "./dspParams";
 
-export function canonicalizeSlopeForUi(slope: EqFilterSlope): "6db" | "12db" | "18db" | "24db" {
+export function canonicalizeSlopeForUi(slope: EqFilterSlope): "6db" | "12db" | "18db" | "24db" | "36db" | "48db" {
   if (slope === "6db") return "6db";
   if (slope === "18db") return "18db";
   if (slope === "24db" || slope === "lr24") return "24db";
+  if (slope === "36db") return "36db";
+  if (slope === "48db") return "48db";
   return "12db";
 }
 
@@ -45,10 +58,10 @@ export const TRACK_EQ_PRESETS: readonly EqPreset[] = [
     lpf_hz: 20000,
     lpf_slope: "18db",
     bands: [
-      { hz: 100, gain_db: 0, q: 0.7, filter_type: "bell" },
-      { hz: 400, gain_db: 0, q: 0.8, filter_type: "bell" },
-      { hz: 1800, gain_db: 0, q: 0.8, filter_type: "bell" },
-      { hz: 6500, gain_db: 0, q: 0.7, filter_type: "bell" },
+      { hz: 100, gain_db: 0, q: 1.0, filter_type: "bell" },
+      { hz: 400, gain_db: 0, q: 1.0, filter_type: "bell" },
+      { hz: 1800, gain_db: 0, q: 1.0, filter_type: "bell" },
+      { hz: 6500, gain_db: 0, q: 1.0, filter_type: "bell" },
     ],
   },
   {
@@ -118,10 +131,10 @@ export const MASTER_EQ_PRESETS: readonly EqPreset[] = [
     lpf_hz: 20000,
     lpf_slope: "18db",
     bands: [
-      { hz: 100, gain_db: 0, q: 0.7, filter_type: "bell" },
-      { hz: 400, gain_db: 0, q: 0.8, filter_type: "bell" },
-      { hz: 1800, gain_db: 0, q: 0.8, filter_type: "bell" },
-      { hz: 6500, gain_db: 0, q: 0.7, filter_type: "bell" },
+      { hz: 100, gain_db: 0, q: 1.0, filter_type: "bell" },
+      { hz: 400, gain_db: 0, q: 1.0, filter_type: "bell" },
+      { hz: 1800, gain_db: 0, q: 1.0, filter_type: "bell" },
+      { hz: 6500, gain_db: 0, q: 1.0, filter_type: "bell" },
     ],
   },
   {
@@ -366,9 +379,11 @@ export interface MultibandPreset {
   id: string;
   label: string;
   mb_f_low_hz: number;
+  mb_f_mid_hz: number;
   mb_f_high_hz: number;
   low_th: number;
   mid_th: number;
+  high_mid_th: number;
   high_th: number;
   ratio: number;
 }
@@ -377,40 +392,48 @@ export const MULTIBAND_PRESETS: readonly MultibandPreset[] = [
   {
     id: "gentle_glue",
     label: "Gentle Glue",
-    mb_f_low_hz: 200,
-    mb_f_high_hz: 2500,
+    mb_f_low_hz: 160,
+    mb_f_mid_hz: 800,
+    mb_f_high_hz: 3500,
     low_th: -8,
     mid_th: -8,
+    high_mid_th: -8,
     high_th: -8,
     ratio: 2.5,
   },
   {
     id: "tight_bass",
     label: "Tight Bass",
-    mb_f_low_hz: 160,
-    mb_f_high_hz: 2800,
+    mb_f_low_hz: 140,
+    mb_f_mid_hz: 700,
+    mb_f_high_hz: 3500,
     low_th: -14,
     mid_th: -7,
+    high_mid_th: -6,
     high_th: -6,
     ratio: 4.5,
   },
   {
     id: "vocal_focus",
     label: "Vocal Focus",
-    mb_f_low_hz: 220,
-    mb_f_high_hz: 3200,
+    mb_f_low_hz: 180,
+    mb_f_mid_hz: 900,
+    mb_f_high_hz: 4000,
     low_th: -9,
-    mid_th: -13,
+    mid_th: -11,
+    high_mid_th: -13,
     high_th: -8,
     ratio: 3.5,
   },
   {
     id: "broadcast",
     label: "Broadcast",
-    mb_f_low_hz: 180,
-    mb_f_high_hz: 2600,
+    mb_f_low_hz: 160,
+    mb_f_mid_hz: 800,
+    mb_f_high_hz: 3200,
     low_th: -14,
     mid_th: -14,
+    high_mid_th: -13,
     high_th: -12,
     ratio: 6.0,
   },
@@ -423,20 +446,27 @@ export interface LimiterPreset {
 }
 
 export const LIMITER_PRESETS: readonly LimiterPreset[] = [
-  { id: "safe", label: "Safe -1.5", ceiling_dbtp: -1.5 },
-  { id: "stage", label: "Stage -1.0", ceiling_dbtp: -1.0 },
-  { id: "hot", label: "Hot -0.5", ceiling_dbtp: -0.5 },
-  { id: "loud", label: "Loud -0.3", ceiling_dbtp: -0.3 },
+  { id: "safe", label: "Safe -1,5", ceiling_dbtp: -1.5 },
+  { id: "stage", label: "Stage -1,0", ceiling_dbtp: -1.0 },
+  { id: "hot", label: "Hot -0,5", ceiling_dbtp: -0.5 },
+  { id: "loud", label: "Loud -0,3", ceiling_dbtp: -0.3 },
 ];
 
 const near = (a: number, b: number, eps = 0.25) => Math.abs(a - b) <= eps;
 
 export function matchEqPreset(eq: EqParams | MasterEqParams, list: readonly EqPreset[]): string | null {
+  if (!near(isEqSatActive(eq) ? (eq.sat_drive ?? 0) : 0, 0, 0.01)) return null;
+  const effHpf = isEqHpfActive(eq) ? eq.hpf_hz : 20;
+  const effLpf = isEqLpfActive(eq) ? eq.lpf_hz : 20000;
   for (const p of list) {
-    if (
-      !near(eq.hpf_hz, p.hpf_hz, 1.5) ||
-      !near(eq.lpf_hz, p.lpf_hz, 20)
-    ) {
+    if (p.id !== "flat" && !eq.enabled) continue;
+    if (!near(effHpf, p.hpf_hz, 1.5) || !near(effLpf, p.lpf_hz, 20)) {
+      continue;
+    }
+    if (effHpf > 20.5 && canonicalEqSlope(eq.hpf_slope) !== canonicalEqSlope(p.hpf_slope)) {
+      continue;
+    }
+    if (effLpf < 19900 && canonicalEqSlope(eq.lpf_slope) !== canonicalEqSlope(p.lpf_slope)) {
       continue;
     }
     const ok = p.bands.every((pb, i) => {
@@ -493,13 +523,16 @@ export function matchCompPreset(comp: CompParams): string | null {
 export function matchTapePreset(cfg: MasterChainSettings): string | null {
   const t = cfg.tape;
   if (!t || !t.enabled) return null;
+  const mbOn = isTapeMonoBassEnabled(t);
+  const effMonoBass = mbOn ? t.mono_bass_hz : 20;
   for (const p of TAPE_PRESETS) {
     const pp = p.params;
+    if (pp.mono_bass_hz > 20.5 && !mbOn) continue;
     if (
       near(t.drive, pp.drive, 0.04) &&
       near(t.tone, pp.tone, 0.05) &&
       near(t.width, pp.width, 0.04) &&
-      near(t.mono_bass_hz, pp.mono_bass_hz, 5)
+      near(effMonoBass, pp.mono_bass_hz, 5)
     ) {
       return p.id;
     }
@@ -510,15 +543,18 @@ export function matchTapePreset(cfg: MasterChainSettings): string | null {
 export function matchBusCompPreset(cfg: MasterChainSettings): string | null {
   const b = cfg.bus_comp;
   if (!b || !b.enabled) return null;
+  const scOn = isBusCompScHpfEnabled(b);
+  const effScHpf = scOn ? b.sc_hpf_hz : 20;
   for (const p of BUS_COMP_PRESETS) {
     const pp = p.params;
+    if (pp.sc_hpf_hz > 20.5 && !scOn) continue;
     if (
       near(b.threshold_db, pp.threshold_db, 0.3) &&
       near(b.ratio, pp.ratio, 0.2) &&
       near(b.attack_ms, pp.attack_ms, 0.5) &&
       near(b.release_ms, pp.release_ms, 8) &&
       near(b.makeup_db, pp.makeup_db, 0.2) &&
-      near(b.sc_hpf_hz, pp.sc_hpf_hz, 5) &&
+      near(effScHpf, pp.sc_hpf_hz, 5) &&
       near(b.mix, pp.mix, 0.03)
     ) {
       return p.id;
@@ -529,14 +565,20 @@ export function matchBusCompPreset(cfg: MasterChainSettings): string | null {
 
 export function matchMultibandPreset(cfg: MasterChainSettings): string | null {
   if (!cfg.mb_enabled) return null;
+  const hmid = cfg.band_high_mid ?? cfg.band_mid;
   for (const p of MULTIBAND_PRESETS) {
     if (
       near(cfg.mb_f_low_hz, p.mb_f_low_hz, 4) &&
+      near(cfg.mb_f_mid_hz ?? 800, p.mb_f_mid_hz, 10) &&
       near(cfg.mb_f_high_hz, p.mb_f_high_hz, 20) &&
       near(cfg.band_low.threshold_db, p.low_th, 0.3) &&
       near(cfg.band_mid.threshold_db, p.mid_th, 0.3) &&
+      near(hmid.threshold_db, p.high_mid_th, 0.3) &&
       near(cfg.band_high.threshold_db, p.high_th, 0.3) &&
-      near(cfg.band_mid.ratio, p.ratio, 0.2)
+      near(cfg.band_low.ratio, p.ratio, 0.2) &&
+      near(cfg.band_mid.ratio, p.ratio, 0.2) &&
+      near(hmid.ratio, p.ratio, 0.2) &&
+      near(cfg.band_high.ratio, p.ratio, 0.2)
     ) {
       return p.id;
     }
@@ -558,10 +600,13 @@ export function applyTrackEqPreset(cfg: TrackDspSettings, preset: EqPreset): Tra
     enabled: isFlat ? cfg.enabled : true,
     eq: {
       enabled: !isFlat,
+      hpf_enabled: preset.hpf_hz > 20.5,
       hpf_hz: preset.hpf_hz,
-      hpf_slope: "18db",
+      hpf_slope: canonicalEqSlope(preset.hpf_slope),
+      lpf_enabled: preset.lpf_hz < 19900,
       lpf_hz: preset.lpf_hz,
-      lpf_slope: "18db",
+      lpf_slope: canonicalEqSlope(preset.lpf_slope),
+      sat_enabled: isFlat ? false : isEqSatEnabled(cfg.eq),
       sat_drive: isFlat ? 0 : (cfg.eq.sat_drive ?? 0),
       sat_mode: cfg.eq.sat_mode ?? "transistor",
       auto_makeup: cfg.eq.auto_makeup ?? true,
@@ -590,10 +635,13 @@ export function applyMasterEqPreset(
     limiter_enabled: isFlat ? cfg.limiter_enabled : true,
     eq: {
       enabled: !isFlat,
+      hpf_enabled: preset.hpf_hz > 20.5,
       hpf_hz: preset.hpf_hz,
-      hpf_slope: "18db",
+      hpf_slope: canonicalEqSlope(preset.hpf_slope),
+      lpf_enabled: preset.lpf_hz < 19900,
       lpf_hz: preset.lpf_hz,
-      lpf_slope: "18db",
+      lpf_slope: canonicalEqSlope(preset.lpf_slope),
+      sat_enabled: isFlat ? false : isEqSatEnabled(cfg.eq),
       sat_drive: isFlat ? 0 : (cfg.eq.sat_drive ?? 0),
       sat_mode: cfg.eq.sat_mode ?? "tube",
       auto_makeup: cfg.eq.auto_makeup ?? true,
@@ -646,9 +694,11 @@ export function applyMultibandPreset(
     mb_enabled: true,
     mb_auto_makeup: cfg.mb_auto_makeup ?? true,
     mb_f_low_hz: preset.mb_f_low_hz,
+    mb_f_mid_hz: preset.mb_f_mid_hz,
     mb_f_high_hz: preset.mb_f_high_hz,
     band_low: { ...cfg.band_low, threshold_db: preset.low_th, ratio: preset.ratio },
     band_mid: { ...cfg.band_mid, threshold_db: preset.mid_th, ratio: preset.ratio },
+    band_high_mid: { ...(cfg.band_high_mid ?? cfg.band_mid), threshold_db: preset.high_mid_th, ratio: preset.ratio },
     band_high: { ...cfg.band_high, threshold_db: preset.high_th, ratio: preset.ratio },
   };
   next.customized = (["tape", "eq", "buscomp", "multiband", "limiter"] as const).some((s) =>
@@ -665,7 +715,12 @@ export function applyTapePreset(
     ...cfg,
     enabled: true,
     limiter_enabled: true,
-    tape: { enabled: true, auto_makeup: cfg.tape?.auto_makeup ?? true, ...preset.params },
+    tape: {
+      enabled: true,
+      auto_makeup: cfg.tape?.auto_makeup ?? true,
+      mono_bass_enabled: preset.params.mono_bass_hz > 20.5,
+      ...preset.params,
+    },
   };
   next.customized = (["tape", "eq", "buscomp", "multiband", "limiter"] as const).some((s) =>
     isMasterSectionCustomized(next, s)
@@ -681,7 +736,12 @@ export function applyBusCompPreset(
     ...cfg,
     enabled: true,
     limiter_enabled: true,
-    bus_comp: { enabled: true, auto_makeup: cfg.bus_comp?.auto_makeup ?? true, ...preset.params },
+    bus_comp: {
+      enabled: true,
+      auto_makeup: cfg.bus_comp?.auto_makeup ?? true,
+      sc_hpf_enabled: preset.params.sc_hpf_hz > 20.5,
+      ...preset.params,
+    },
   };
   next.customized = (["tape", "eq", "buscomp", "multiband", "limiter"] as const).some((s) =>
     isMasterSectionCustomized(next, s)

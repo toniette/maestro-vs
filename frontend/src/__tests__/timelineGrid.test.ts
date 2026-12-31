@@ -69,11 +69,11 @@ describe("timelineGrid", () => {
     expect(barBeatToQuantTime(9, 4, MULTI_REGIONS)).toBeCloseTo(19.2, 4);
   });
 
-  it("computes cue speak time using the active region BPM and clamps at 0", () => {
+  it("computes cue speak time across region BPM boundaries accurately", () => {
     const c1 = computeCueTimes(5, 1, 2, MULTI_REGIONS);
     expect(c1.time_quant).toBe(10.0);
-    // Region r2 is 90 BPM -> 1 beat = 0.6667s -> 2 beats = 1.3333s
-    expect(c1.speak_time_quant).toBeCloseTo(8.6667, 3);
+    // Bar 5:1 sits at the r1(120 BPM) -> r2(90 BPM) boundary; stepping back 2 beats uses r1's 0.5s/beat => 9.0s
+    expect(c1.speak_time_quant).toBeCloseTo(9.0, 3);
 
     // Unclamped signed projection allows detecting out-of-window negative speak times
     const c0 = computeCueTimes(1, 1, 10, MULTI_REGIONS);
@@ -168,5 +168,101 @@ describe("timelineGrid", () => {
     // In MULTI_REGIONS, r1 starts at t=2.0s (4/4 @ 120 BPM, 0.5s/beat)
     expect(barBeatToQuantTime(-1, 4, MULTI_REGIONS)).toBeCloseTo(1.5, 4);
     expect(barBeatToQuantTime(-1, 1, MULTI_REGIONS)).toBeCloseTo(0.0, 4);
+  });
+
+  it("steps computeCueTimes backward accurately across tempo region boundaries", () => {
+    const regs = [
+      {
+        id: "a",
+        name: "A",
+        section_type: "verso",
+        start_bar: 1,
+        end_bar: 3,
+        time_signature_num: 4,
+        time_signature_den: 4,
+        original_bpm: 100,
+        target_bpm: 100,
+        start_time_orig: 0,
+        end_time_orig: 4.8,
+        start_time_quant: 0,
+        end_time_quant: 4.8,
+        color: "#fff",
+      },
+      {
+        id: "b",
+        name: "B",
+        section_type: "refrao",
+        start_bar: 3,
+        end_bar: 5,
+        time_signature_num: 4,
+        time_signature_den: 4,
+        original_bpm: 150,
+        target_bpm: 150,
+        start_time_orig: 4.8,
+        end_time_orig: 8.0,
+        start_time_quant: 4.8,
+        end_time_quant: 8.0,
+        color: "#0f0",
+      },
+    ];
+    // Bar 3 beat 1 is at 4.8s. Stepping back 2 beats into region A (0.6s/beat) => 4.8 - 1.2 = 3.6s
+    const cue = computeCueTimes(3, 1, 2, regs);
+    expect(cue.time_quant).toBeCloseTo(4.8, 4);
+    expect(cue.speak_time_quant).toBeCloseTo(3.6, 4);
+  });
+
+  it("falls back to nearest region instead of song end on rounding gaps", () => {
+    const gapped = [
+      {
+        id: "a",
+        name: "A",
+        section_type: "verso",
+        start_bar: 1,
+        end_bar: 2,
+        time_signature_num: 4,
+        time_signature_den: 4,
+        original_bpm: 120,
+        target_bpm: 120,
+        start_time_orig: 0,
+        end_time_orig: 2.0,
+        start_time_quant: 0,
+        end_time_quant: 2.0,
+        color: "#fff",
+      },
+      {
+        id: "b",
+        name: "B",
+        section_type: "refrao",
+        start_bar: 2,
+        end_bar: 4,
+        time_signature_num: 4,
+        time_signature_den: 4,
+        original_bpm: 120,
+        target_bpm: 120,
+        start_time_orig: 2.05,
+        end_time_orig: 6.05,
+        start_time_quant: 2.05,
+        end_time_quant: 6.05,
+        color: "#0f0",
+      },
+      {
+        id: "c",
+        name: "C",
+        section_type: "ponte",
+        start_bar: 4,
+        end_bar: 8,
+        time_signature_num: 4,
+        time_signature_den: 4,
+        original_bpm: 120,
+        target_bpm: 120,
+        start_time_orig: 6.05,
+        end_time_orig: 14.05,
+        start_time_quant: 6.05,
+        end_time_quant: 14.05,
+        color: "#00f",
+      },
+    ];
+    const snapped = quantTimeToSnappedBarBeat(2.01, gapped, 14.05, 0);
+    expect(snapped.event_bar).toBeLessThanOrEqual(2);
   });
 });

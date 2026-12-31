@@ -15,8 +15,14 @@ from typing import Dict, List, Literal, Optional
 
 from .archive_utils import STREAM_CHUNK_BYTES, inspect_show_backup_archive, validate_zip_member_safety
 from .models import ProjectMap, migrate_project_map
-from .pipeline import ensure_regencia_wav_materialized, get_project_dir, load_project_map, save_project_map
-from .show_plans import ShowPlan, ShowSongItem, load_show_plan, migrate_show_plan, save_show_plan
+from .pipeline import (
+    ensure_regencia_wav_materialized,
+    get_project_dir,
+    load_project_map,
+    save_project_map,
+    validate_project_id,
+)
+from .show_plans import ShowPlan, ShowSongItem, load_show_plan, migrate_show_plan, save_show_plan, validate_show_id
 
 logger = logging.getLogger(__name__)
 
@@ -153,6 +159,8 @@ def export_show_backup(
             }
             zf.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))
 
+        with open(tmp_zip, "rb") as f:
+            os.fsync(f.fileno())
         os.replace(tmp_zip, out_path)
     except BaseException:
         if tmp_zip.exists():
@@ -185,7 +193,9 @@ def import_show_backup(
     - Default conflict_policy='create_new' remaps IDs so existing library projects are never overwritten.
     """
     zip_path = Path(zip_path)
-    inspect_show_backup_archive(zip_path)
+    projects_dir = Path(projects_dir)
+    shows_dir = Path(shows_dir)
+    inspect_show_backup_archive(zip_path, dest_dir=projects_dir)
 
     warnings: List[str] = []
     imported_project_ids: List[str] = []
@@ -198,6 +208,8 @@ def import_show_backup(
                 raise ValueError("Pacote do show inválido: manifest.json ou show.json ausente.")
 
             manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
+            if not isinstance(manifest, dict):
+                raise ValueError("Pacote do show inválido: manifest.json corrompido.")
             if int(manifest.get("format_version") or 0) > BACKUP_FORMAT_VERSION:
                 raise ValueError("Este pacote foi criado em uma versão mais recente do MaestroVS.")
             if int(manifest.get("project_schema_version") or 0) > MAX_PROJECT_SCHEMA_VERSION:
@@ -205,7 +217,13 @@ def import_show_backup(
             if int(manifest.get("show_schema_version") or 0) > MAX_SHOW_SCHEMA_VERSION:
                 raise ValueError("Versão de plano de show incompatível neste pacote do show.")
 
-            expected_hashes: Dict[str, str] = manifest.get("files") or {}
+            raw_files = manifest.get("files")
+            if not isinstance(raw_files, dict):
+                raise ValueError("Pacote do show inválido: lista de integridade ausente.")
+            expected_hashes: Dict[str, str] = {
+                str(k).replace("\\", "/"): str(v) for k, v in raw_files.items()
+            }
+            extracted_relpaths: set[str] = set()
             total_extracted = 0
             max_total = 16 * 1024 * 1024 * 1024
             for info in zf.infolist():
@@ -215,6 +233,10 @@ def import_show_backup(
                 norm = info.filename.replace("\\", "/")
                 if "__MACOSX/" in norm or Path(norm).name.startswith("._"):
                     continue
+                if norm != "manifest.json" and norm not in expected_hashes:
+                    raise ValueError(
+                        f"Arquivo não listado no manifesto de integridade: '{norm}'."
+                    )
                 dest = (tmp / norm).resolve()
                 if not dest.is_relative_to(tmp.resolve()):
                     raise ValueError(f"Caminho inseguro detectado no pacote: {info.filename}")
@@ -230,23 +252,40 @@ def import_show_backup(
                             raise ValueError("Tamanho real do pacote excede o limite seguro de 16 GB.")
                         h.update(chunk)
                         dst.write(chunk)
-                if norm in expected_hashes:
+                if norm != "manifest.json":
+                    extracted_relpaths.add(norm)
                     actual = h.hexdigest()
                     if actual != expected_hashes[norm]:
                         raise ValueError(
                             f"Falha na verificação de integridade do arquivo '{norm}'."
                         )
 
-        # Verify all manifest-listed files exist and match
-        for rel, digest in expected_hashes.items():
-            f = tmp / rel
-            if not f.exists():
-                raise ValueError(f"Arquivo esperado ausente no pacote: {rel}")
+        # Enforce exact manifest hash set coverage
+        if extracted_relpaths != set(expected_hashes.keys()):
+            missing = sorted(set(expected_hashes.keys()) - extracted_relpaths)
+            extra = sorted(extracted_relpaths - set(expected_hashes.keys()))
+            if missing:
+                raise ValueError(f"Arquivo esperado ausente no pacote: {missing[0]}")
+            raise ValueError(f"Arquivo não listado no manifesto de integridade: '{extra[0]}'.")
 
-        # Restore projects
+        # Validate show.json FIRST before writing any project files
+        raw_show = json.loads((tmp / "show.json").read_text(encoding="utf-8"))
+        if not isinstance(raw_show, dict):
+            raise ValueError("Pacote do show inválido: show.json corrompido.")
+        raw_show_check = dict(raw_show)
+        old_show_id_raw = str(raw_show_check.get("show_id") or "")
+        try:
+            old_show_id = validate_show_id(old_show_id_raw)
+        except ValueError:
+            old_show_id = ""
+            raw_show_check["show_id"] = f"show_{uuid.uuid4().hex[:10]}"
+        ShowPlan.model_validate(migrate_show_plan(raw_show_check))
+
+        # Pre-validate all project manifests & compute ID remaps before staging
+        projects_dir.mkdir(parents=True, exist_ok=True)
+        staged_specs: List[tuple[Path, str, ProjectMap]] = []
         pid_remap: Dict[str, str] = {}
         proj_root = tmp / "projects"
-        projects_dir.mkdir(parents=True, exist_ok=True)
         if proj_root.exists():
             for psub in sorted(proj_root.iterdir()):
                 if not psub.is_dir():
@@ -255,51 +294,79 @@ def import_show_backup(
                 if not pj.exists():
                     continue
                 raw_proj = json.loads(pj.read_text(encoding="utf-8"))
-                old_pid = str(raw_proj.get("project_id") or psub.name)
-                target_dir = projects_dir / old_pid
-
-                if target_dir.exists():
-                    if conflict_policy == "skip_existing":
-                        pid_remap[old_pid] = old_pid
-                        warnings.append(f"Música existente mantida: {raw_proj.get('title', old_pid)}")
-                        continue
-                    new_pid = f"vs_{uuid.uuid4().hex[:10]}"
+                if not isinstance(raw_proj, dict):
+                    raise ValueError(f"Projeto inválido no pacote: {psub.name}")
+                old_pid_raw = str(raw_proj.get("project_id") or psub.name)
+                try:
+                    old_pid = validate_project_id(old_pid_raw, base_dir=projects_dir)
+                except ValueError:
+                    old_pid = ""
+                if old_pid:
+                    target_dir = projects_dir / old_pid
+                    if target_dir.exists():
+                        if conflict_policy == "skip_existing":
+                            pid_remap[old_pid_raw] = old_pid
+                            warnings.append(f"Música existente mantida: {raw_proj.get('title', old_pid)}")
+                            continue
+                        new_pid = f"vs_{uuid.uuid4().hex[:10]}"
+                    else:
+                        new_pid = old_pid
                 else:
-                    new_pid = old_pid
+                    new_pid = f"vs_{uuid.uuid4().hex[:10]}"
 
-                pid_remap[old_pid] = new_pid
+                pid_remap[old_pid_raw] = new_pid
                 raw_proj["project_id"] = new_pid
                 raw_proj["cached_transpositions"] = []
                 raw_proj["transpose_semitones"] = 0
                 migrated = migrate_project_map(raw_proj)
                 proj_obj = ProjectMap.model_validate(migrated)
+                staged_specs.append((psub, new_pid, proj_obj))
 
-                dest_dir = get_project_dir(new_pid, base_dir=projects_dir)
-                dest_dir.mkdir(parents=True, exist_ok=True)
-                for sub_name in ("tracks", "raw_stems"):
-                    src_sub = psub / sub_name
-                    if src_sub.exists():
-                        shutil.copytree(src_sub, dest_dir / sub_name, dirs_exist_ok=True)
-                for src_file in psub.glob("source.*"):
-                    if src_file.is_file():
-                        shutil.copy2(src_file, dest_dir / src_file.name)
-
-                save_project_map(proj_obj, base_dir=projects_dir)
-                imported_project_ids.append(new_pid)
-
-        # Restore show plan with remapped IDs
-        raw_show = json.loads((tmp / "show.json").read_text(encoding="utf-8"))
-        old_show_id = str(raw_show.get("show_id") or "")
+        # Build final show object before committing any files to destination
         if conflict_policy == "create_new" or not old_show_id or (shows_dir / f"{old_show_id}.json").exists():
             raw_show["show_id"] = f"show_{uuid.uuid4().hex[:10]}"
+        else:
+            raw_show["show_id"] = old_show_id
         for it in raw_show.get("items") or []:
             if isinstance(it, dict) and it.get("type") == "song":
                 old_p = it.get("project_id")
                 if old_p in pid_remap:
                     it["project_id"] = pid_remap[old_p]
-
         show_obj = ShowPlan.model_validate(migrate_show_plan(raw_show))
-        save_show_plan(show_obj, shows_dir)
+
+        # Stage each project on destination filesystem, then atomically replace with rollback on failure
+        committed_dirs: List[Path] = []
+        stage_dirs: List[Path] = []
+        try:
+            for psub, new_pid, proj_obj in staged_specs:
+                dest_dir = get_project_dir(new_pid, base_dir=projects_dir)
+                stage_dir = projects_dir / f".stage_restore_{new_pid}_{uuid.uuid4().hex[:8]}"
+                stage_dirs.append(stage_dir)
+                stage_dir.mkdir(parents=True, exist_ok=True)
+                for sub_name in ("tracks", "raw_stems"):
+                    src_sub = psub / sub_name
+                    if src_sub.exists():
+                        shutil.copytree(src_sub, stage_dir / sub_name, dirs_exist_ok=True)
+                for src_file in psub.glob("source.*"):
+                    if src_file.is_file():
+                        shutil.copy2(src_file, stage_dir / src_file.name)
+                proj_tmp = stage_dir / "project.json"
+                with open(proj_tmp, "w", encoding="utf-8") as f:
+                    f.write(proj_obj.model_dump_json(indent=2))
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(stage_dir, dest_dir)
+                stage_dirs.remove(stage_dir)
+                committed_dirs.append(dest_dir)
+                imported_project_ids.append(new_pid)
+
+            save_show_plan(show_obj, shows_dir)
+        except BaseException:
+            for sd in stage_dirs:
+                shutil.rmtree(sd, ignore_errors=True)
+            for cd in committed_dirs:
+                shutil.rmtree(cd, ignore_errors=True)
+            raise
 
     return BackupImportResult(
         show=show_obj,
