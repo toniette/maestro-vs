@@ -119,29 +119,52 @@ def compute_linked_gain(
     return gain, round(gain_db, 4)
 
 
-def measure_alignment_lag(
+def measure_alignment_lag_with_confidence(
     ref_stereo: np.ndarray,
     test_stereo: np.ndarray,
     max_lag_samples: int = 2048,
-) -> int:
+    sr: int = 44100,
+) -> Tuple[int, float]:
     """
-    Estimate integer sample lag between test_stereo and ref_stereo using FFT cross-correlation.
+    Estimate integer sample lag and normalized cross-correlation confidence between
+    test_stereo and ref_stereo using FFT cross-correlation over the highest-RMS active window.
     Positive lag means test_stereo is delayed relative to ref_stereo (shift left by lag to align).
+    Returns (lag_samples, norm_corr_peak in [0, 1]).
     """
     ref_m = to_mono(ref_stereo)
     test_m = to_mono(test_stereo)
     n = min(len(ref_m), len(test_m))
     if n < 1024:
-        return 0
-    # Use a representative active segment (up to 30s) around the middle of the track
-    seg_len = min(n, 44100 * 30)
-    s0 = max(0, (n - seg_len) // 2)
+        return 0, 0.0
+
+    # Scan overlapping windows (up to 25 s) and select the highest-RMS active segment in ref_m
+    seg_len = min(n, max(1024, int(sr) * 25))
+    if seg_len >= n:
+        s0 = 0
+    else:
+        hop = max(1, seg_len // 2)
+        starts = list(range(0, n - seg_len + 1, hop))
+        last_start = n - seg_len
+        if starts[-1] != last_start:
+            starts.append(last_start)
+        best_s0 = starts[0]
+        best_energy = -1.0
+        for st in starts:
+            seg = ref_m[st : st + seg_len].astype(np.float64)
+            energy = float(np.mean(seg * seg))
+            if energy > best_energy:
+                best_energy = energy
+                best_s0 = st
+        s0 = best_s0
+
     r = ref_m[s0 : s0 + seg_len].astype(np.float64)
     t = test_m[s0 : s0 + seg_len].astype(np.float64)
     r -= np.mean(r)
     t -= np.mean(t)
-    if np.linalg.norm(r) < 1e-6 or np.linalg.norm(t) < 1e-6:
-        return 0
+    nr = float(np.linalg.norm(r))
+    nt = float(np.linalg.norm(t))
+    if nr < 1e-6 or nt < 1e-6:
+        return 0, 0.0
 
     n_fft = 1 << int(np.ceil(np.log2(2 * seg_len)))
     corr = np.fft.irfft(np.fft.rfft(t, n=n_fft) * np.conj(np.fft.rfft(r, n=n_fft)), n=n_fft)
@@ -151,7 +174,25 @@ def measure_alignment_lag(
     window = np.concatenate([neg, pos])
     peak_idx = int(np.argmax(window))
     lag = peak_idx - max_lag
-    return int(lag)
+    conf = float(np.clip(window[peak_idx] / (nr * nt), 0.0, 1.0))
+    return int(lag), round(conf, 4)
+
+
+def measure_alignment_lag(
+    ref_stereo: np.ndarray,
+    test_stereo: np.ndarray,
+    max_lag_samples: int = 2048,
+) -> int:
+    """
+    Estimate integer sample lag between test_stereo and ref_stereo using FFT cross-correlation.
+    Positive lag means test_stereo is delayed relative to ref_stereo (shift left by lag to align).
+    """
+    lag, _ = measure_alignment_lag_with_confidence(
+        ref_stereo,
+        test_stereo,
+        max_lag_samples=max_lag_samples,
+    )
+    return lag
 
 
 def shift_audio_samples(audio: np.ndarray, lag_samples: int) -> np.ndarray:

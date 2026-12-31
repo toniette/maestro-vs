@@ -108,6 +108,14 @@ class PlaybackGuardController:
                 self._leases.pop(cid, None)
             return any(reason == "playing" for _, reason in self._leases.values())
 
+    def has_active_stage_or_playback_lease(self) -> bool:
+        now = time.monotonic()
+        with self._lock:
+            expired = [cid for cid, (exp, _) in self._leases.items() if now >= exp]
+            for cid in expired:
+                self._leases.pop(cid, None)
+            return any(reason in ("playing", "show_mode") for _, reason in self._leases.values())
+
     def update_lease(self, client_id: str, active: bool, reason: str = "idle") -> bool:
         now = time.monotonic()
         to_suspend: List[Tuple[str, subprocess.Popen[str]]] = []
@@ -553,8 +561,8 @@ class JobQueueManager:
             job_id, project_id, task.kind, task.lane, task.separation_engine, queue_wait_sec, compute_bg_thread_cap(),
         )
 
-        def progress_cb(pct: float, stage: str, detail: str) -> None:
-            sub = infer_sub_stage(stage, detail)
+        def progress_cb(pct: float, stage: str, detail: str, sub_stage: Optional[str] = None) -> None:
+            sub = sub_stage or infer_sub_stage(stage, detail)
             self._update_job(
                 job_id,
                 progress=round(float(pct), 1),
@@ -668,9 +676,10 @@ def startup_cleanup(projects_base_dir: Path) -> None:
                 continue
             staging = entry / "staging"
             if staging.exists():
-                for st in staging.glob("resep_*"):
-                    shutil.rmtree(st, ignore_errors=True)
-                    logger.info("startup_cleanup removed stale staging dir: %s", st)
+                for pattern in ("resep_*", "sep_*"):
+                    for st in staging.glob(pattern):
+                        shutil.rmtree(st, ignore_errors=True)
+                        logger.info("startup_cleanup removed stale staging dir: %s", st)
             if entry.name.startswith("vs_") and not (entry / "project.json").exists():
                 shutil.rmtree(entry, ignore_errors=True)
                 logger.info("startup_cleanup removed orphan project dir: %s", entry)

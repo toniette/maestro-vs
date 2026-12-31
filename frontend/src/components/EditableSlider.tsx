@@ -34,12 +34,40 @@ export function parsePanInput(raw: string): number | null {
  * Parse percentage text (e.g. "92", "92%", "87,5") into clamped [min, max] linear ratio.
  */
 export function parsePercentInput(raw: string, min: number, max: number): number | null {
-  const cleaned = raw.trim().replace(/\s+/g, "").replace(/%/g, "").replace(",", ".");
-  if (!cleaned || cleaned === "-" || cleaned === ".") return null;
-  const num = Number(cleaned);
+  return parseNumericUnitInput(raw, min, max, { percentToRatio: true });
+}
+
+/**
+ * Shared PT-BR numeric parser supporting decimal commas (,), unit stripping
+ * (dBTP, dB, kHz -> x1000, Hz, ms, %, :1), and clamping to [min, max].
+ */
+export function parseNumericUnitInput(
+  raw: string,
+  min: number,
+  max: number,
+  opts?: { percentToRatio?: boolean }
+): number | null {
+  const trimmed = raw.trim().replace(/\s+/g, "").replace(",", ".");
+  if (!trimmed) return null;
+  const low = trimmed.toLowerCase();
+  const isKhz = low.endsWith("khz");
+  const hasPct = low.endsWith("%");
+  const stripped = low
+    .replace(/dbtp$/i, "")
+    .replace(/db$/i, "")
+    .replace(/khz$/i, "")
+    .replace(/hz$/i, "")
+    .replace(/ms$/i, "")
+    .replace(/:1$/i, "")
+    .replace(/%$/i, "");
+  if (!stripped || stripped === "-" || stripped === "+" || stripped === ".") return null;
+  const num = Number(stripped);
   if (!Number.isFinite(num)) return null;
-  const ratio = num / 100;
-  return Math.max(min, Math.min(max, ratio));
+  let scaled = isKhz ? num * 1000 : num;
+  if (opts?.percentToRatio || (hasPct && opts?.percentToRatio !== false && max <= 2)) {
+    scaled = scaled / 100;
+  }
+  return Math.max(min, Math.min(max, scaled));
 }
 
 export const TRACK_VOLUME_MIN_DB = -60;

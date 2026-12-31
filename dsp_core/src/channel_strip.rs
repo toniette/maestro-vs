@@ -1,0 +1,887 @@
+use std::f64::consts::{FRAC_PI_2, PI};
+
+use crate::contract::{
+    strip_idx, STEM_POLISH_CURVES, STEM_TYPE_COUNT, STRIP_PARAM_COUNT, STRIP_PARAM_DEFAULTS,
+    STRIP_PARAM_MAXS, STRIP_PARAM_MINS,
+};
+use crate::filters::{
+    configure_eq_band, configure_hpf_pair, configure_lpf_pair, db_to_lin, eq_sat_sample_2x,
+    fast_tanh, ftz, ftz_f32, lin_to_db, AutoMakeupCoeffs, AutoMakeupStage, Biquad64,
+    EqSatBlockCtx, LinearRamp, SQRT_2_INV,
+};
+
+const DEFAULT_ORDER: [u8; 4] = [0, 1, 2, 3]; // polish, eq, gate, comp
+
+#[inline]
+fn soft_asymm_exciter_2x(
+    x: f64,
+    drive: f64,
+    bias: f64,
+    tanh_bias: f64,
+    inv_norm: f64,
+    prev: &mut f64,
+) -> f64 {
+    let mid = 0.5 * (*prev + x);
+    *prev = x;
+    let y0 = (fast_tanh(mid * drive + bias) - tanh_bias) * inv_norm;
+    let y1 = (fast_tanh(x * drive + bias) - tanh_bias) * inv_norm;
+    0.5 * (y0 + y1)
+}
+
+#[inline]
+fn compute_comp_gain_db(level_db: f64, thresh_db: f64, ratio: f64, knee_db: f64) -> f64 {
+    if ratio <= 1.001 {
+        return 0.0;
+    }
+    let slope = 1.0 - 1.0 / ratio;
+    let half_knee = knee_db.max(0.0) * 0.5;
+    let diff = level_db - thresh_db;
+    if half_knee <= 1e-6 {
+        if diff > 0.0 {
+            -slope * diff
+        } else {
+            0.0
+        }
+    } else if diff <= -half_knee {
+        0.0
+    } else if diff >= half_knee {
+        -slope * diff
+    } else {
+        let t = diff + half_knee;
+        -slope * (t * t) / (4.0 * half_knee)
+    }
+}
+
+struct StripFrameCtx {
+    curve_exc_drive: f64,
+    curve_exc_bias: f64,
+    curve_exc_tanh_bias: f64,
+    curve_exc_inv_norm: f64,
+    curve_exc_wet: f64,
+    pol_dc_r: f64,
+    pol_amt: f64,
+    pol_auto_makeup: bool,
+    eq_auto_makeup: bool,
+    comp_auto_makeup: bool,
+    am_coeffs: AutoMakeupCoeffs,
+    gate_open_sq: f64,
+    gate_close_sq: f64,
+    gate_floor_lin: f64,
+    gate_att_coeff: f64,
+    gate_rel_coeff: f64,
+    gate_hold_samples: usize,
+    gate_rms_coeff: f64,
+    comp_th: f64,
+    comp_ratio: f64,
+    comp_knee: f64,
+    comp_knee_lo_db: f64,
+    comp_att_coeff: f64,
+    comp_rel_coeff: f64,
+    comp_makeup_lin: f64,
+    comp_clamp: bool,
+    clamp_lin: f64,
+    eq_sat: EqSatBlockCtx,
+}
+
+#[derive(Clone)]
+struct StripChainState {
+    order: [u8; 4],
+
+    // Polimento filters
+    pol_hpf_l: Biquad64,
+    pol_hpf_r: Biquad64,
+    pol_low_l: Biquad64,
+    pol_low_r: Biquad64,
+    pol_shelf_l: Biquad64,
+    pol_shelf_r: Biquad64,
+    pol_exc_hpf_l: Biquad64,
+    pol_exc_hpf_r: Biquad64,
+    pol_exc_prev_l: f64,
+    pol_exc_prev_r: f64,
+    pol_dc_x_l: f64,
+    pol_dc_x_r: f64,
+    pol_dc_y_l: f64,
+    pol_dc_y_r: f64,
+    pol_auto_makeup: AutoMakeupStage,
+
+    // Pre-EQ Tube/Transistor saturation state
+    eq_sat_prev_l: f64,
+    eq_sat_prev_r: f64,
+    eq_dc_x_l: f64,
+    eq_dc_x_r: f64,
+    eq_dc_y_l: f64,
+    eq_dc_y_r: f64,
+
+    // EQ filters: 2-stage HPF + 2-stage LPF + 4 parametric bands
+    eq_hpf_l: [Biquad64; 2],
+    eq_hpf_r: [Biquad64; 2],
+    eq_lpf_l: [Biquad64; 2],
+    eq_lpf_r: [Biquad64; 2],
+    eq_b_l: [Biquad64; 4],
+    eq_b_r: [Biquad64; 4],
+    eq_auto_makeup: AutoMakeupStage,
+
+    // Gate state (stereo-linked RMS with 2.0 dB hysteresis)
+    gate_rms_sq: f64,
+    gate_open_state: bool,
+    gate_hold_counter: usize,
+    gate_gain: f64,
+
+    // Compressor state (zero-lookahead feed-forward stereo-linked)
+    comp_env_db: f64,
+    comp_gr_db: f64,
+    cached_comp_gr_db: f64,
+    cached_comp_gain_lin: f64,
+    comp_auto_makeup: AutoMakeupStage,
+}
+
+impl StripChainState {
+    fn new(order: [u8; 4]) -> Self {
+        Self {
+            order,
+            pol_hpf_l: Biquad64::identity(),
+            pol_hpf_r: Biquad64::identity(),
+            pol_low_l: Biquad64::identity(),
+            pol_low_r: Biquad64::identity(),
+            pol_shelf_l: Biquad64::identity(),
+            pol_shelf_r: Biquad64::identity(),
+            pol_exc_hpf_l: Biquad64::identity(),
+            pol_exc_hpf_r: Biquad64::identity(),
+            pol_exc_prev_l: 0.0,
+            pol_exc_prev_r: 0.0,
+            pol_dc_x_l: 0.0,
+            pol_dc_x_r: 0.0,
+            pol_dc_y_l: 0.0,
+            pol_dc_y_r: 0.0,
+            pol_auto_makeup: AutoMakeupStage::new(),
+            eq_sat_prev_l: 0.0,
+            eq_sat_prev_r: 0.0,
+            eq_dc_x_l: 0.0,
+            eq_dc_x_r: 0.0,
+            eq_dc_y_l: 0.0,
+            eq_dc_y_r: 0.0,
+            eq_hpf_l: [Biquad64::identity(); 2],
+            eq_hpf_r: [Biquad64::identity(); 2],
+            eq_lpf_l: [Biquad64::identity(); 2],
+            eq_lpf_r: [Biquad64::identity(); 2],
+            eq_b_l: [Biquad64::identity(); 4],
+            eq_b_r: [Biquad64::identity(); 4],
+            eq_auto_makeup: AutoMakeupStage::new(),
+            gate_rms_sq: 0.0,
+            gate_open_state: true,
+            gate_hold_counter: 0,
+            gate_gain: 1.0,
+            comp_env_db: -96.0,
+            comp_gr_db: 0.0,
+            cached_comp_gr_db: f64::NAN,
+            cached_comp_gain_lin: 1.0,
+            comp_auto_makeup: AutoMakeupStage::new(),
+        }
+    }
+
+    fn reset_signal_state(&mut self) {
+        self.pol_hpf_l.reset();
+        self.pol_hpf_r.reset();
+        self.pol_low_l.reset();
+        self.pol_low_r.reset();
+        self.pol_shelf_l.reset();
+        self.pol_shelf_r.reset();
+        self.pol_exc_hpf_l.reset();
+        self.pol_exc_hpf_r.reset();
+        self.pol_exc_prev_l = 0.0;
+        self.pol_exc_prev_r = 0.0;
+        self.pol_dc_x_l = 0.0;
+        self.pol_dc_x_r = 0.0;
+        self.pol_dc_y_l = 0.0;
+        self.pol_dc_y_r = 0.0;
+        self.pol_auto_makeup.reset();
+        self.eq_sat_prev_l = 0.0;
+        self.eq_sat_prev_r = 0.0;
+        self.eq_dc_x_l = 0.0;
+        self.eq_dc_x_r = 0.0;
+        self.eq_dc_y_l = 0.0;
+        self.eq_dc_y_r = 0.0;
+        for s in 0..2 {
+            self.eq_hpf_l[s].reset();
+            self.eq_hpf_r[s].reset();
+            self.eq_lpf_l[s].reset();
+            self.eq_lpf_r[s].reset();
+        }
+        for b in 0..4 {
+            self.eq_b_l[b].reset();
+            self.eq_b_r[b].reset();
+        }
+        self.eq_auto_makeup.reset();
+        self.gate_rms_sq = 0.0;
+        self.gate_open_state = true;
+        self.gate_hold_counter = 0;
+        self.gate_gain = 1.0;
+        self.comp_env_db = -96.0;
+        self.comp_gr_db = 0.0;
+        self.cached_comp_gr_db = f64::NAN;
+        self.cached_comp_gain_lin = 1.0;
+        self.comp_auto_makeup.reset();
+    }
+
+    fn sync_coeffs(&mut self, sr: f64, params: &[f64; STRIP_PARAM_COUNT], stem_index: usize) {
+        let curve = STEM_POLISH_CURVES[stem_index];
+        let amount = params[strip_idx::POLISH_AMOUNT].clamp(0.0, 1.0);
+        if amount > 1e-4 {
+            let hpf_hz = 20.0 + (curve.hpf_hz - 20.0) * amount.sqrt();
+            self.pol_hpf_l.set_hpf(sr, hpf_hz, SQRT_2_INV);
+            self.pol_hpf_r.set_hpf(sr, hpf_hz, SQRT_2_INV);
+            let low_db_max = match stem_index {
+                0 | 1 | 6 => 2.5, // drums, bass, music
+                _ => 1.5,
+            };
+            self.pol_low_l.set_low_shelf(sr, 110.0, low_db_max * amount);
+            self.pol_low_r.set_low_shelf(sr, 110.0, low_db_max * amount);
+            let pres_db = curve.presence_db_max * amount;
+            self.pol_shelf_l.set_high_shelf(sr, curve.presence_hz, pres_db);
+            self.pol_shelf_r.set_high_shelf(sr, curve.presence_hz, pres_db);
+            let exc_hpf_hz = if stem_index == 1 { 800.0 } else { 1200.0 };
+            self.pol_exc_hpf_l.set_hpf(sr, exc_hpf_hz, SQRT_2_INV);
+            self.pol_exc_hpf_r.set_hpf(sr, exc_hpf_hz, SQRT_2_INV);
+        } else {
+            self.pol_hpf_l.set_identity();
+            self.pol_hpf_r.set_identity();
+            self.pol_low_l.set_identity();
+            self.pol_low_r.set_identity();
+            self.pol_shelf_l.set_identity();
+            self.pol_shelf_r.set_identity();
+            self.pol_exc_hpf_l.set_identity();
+            self.pol_exc_hpf_r.set_identity();
+        }
+
+        let eq_hpf = params[strip_idx::EQ_HPF_HZ];
+        let hpf_slope = params[strip_idx::EQ_HPF_SLOPE].round().clamp(0.0, 5.0) as u8;
+        let (h0, h1) = self.eq_hpf_l.split_at_mut(1);
+        configure_hpf_pair(&mut h0[0], &mut h1[0], sr, eq_hpf, hpf_slope);
+        let (hr0, hr1) = self.eq_hpf_r.split_at_mut(1);
+        configure_hpf_pair(&mut hr0[0], &mut hr1[0], sr, eq_hpf, hpf_slope);
+
+        let eq_lpf = params[strip_idx::EQ_LPF_HZ];
+        let lpf_slope = params[strip_idx::EQ_LPF_SLOPE].round().clamp(0.0, 5.0) as u8;
+        let (l0, l1) = self.eq_lpf_l.split_at_mut(1);
+        configure_lpf_pair(&mut l0[0], &mut l1[0], sr, eq_lpf, lpf_slope);
+        let (lr0, lr1) = self.eq_lpf_r.split_at_mut(1);
+        configure_lpf_pair(&mut lr0[0], &mut lr1[0], sr, eq_lpf, lpf_slope);
+
+        let band_bases = [
+            (strip_idx::EQ_B1_HZ, strip_idx::EQ_B1_TYPE),
+            (strip_idx::EQ_B2_HZ, strip_idx::EQ_B2_TYPE),
+            (strip_idx::EQ_B3_HZ, strip_idx::EQ_B3_TYPE),
+            (strip_idx::EQ_B4_HZ, strip_idx::EQ_B4_TYPE),
+        ];
+        for (b, &(base, type_idx)) in band_bases.iter().enumerate() {
+            let hz = params[base];
+            let db = params[base + 1];
+            let q = params[base + 2];
+            let btype = params[type_idx].round().clamp(0.0, 3.0) as u8;
+            configure_eq_band(&mut self.eq_b_l[b], sr, hz, db, q, btype);
+            configure_eq_band(&mut self.eq_b_r[b], sr, hz, db, q, btype);
+        }
+    }
+
+    fn flush_denormals(&mut self) {
+        self.pol_hpf_l.flush_denormals();
+        self.pol_hpf_r.flush_denormals();
+        self.pol_low_l.flush_denormals();
+        self.pol_low_r.flush_denormals();
+        self.pol_shelf_l.flush_denormals();
+        self.pol_shelf_r.flush_denormals();
+        self.pol_exc_hpf_l.flush_denormals();
+        self.pol_exc_hpf_r.flush_denormals();
+        self.pol_dc_x_l = ftz(self.pol_dc_x_l);
+        self.pol_dc_x_r = ftz(self.pol_dc_x_r);
+        self.pol_dc_y_l = ftz(self.pol_dc_y_l);
+        self.pol_dc_y_r = ftz(self.pol_dc_y_r);
+        self.eq_dc_x_l = ftz(self.eq_dc_x_l);
+        self.eq_dc_x_r = ftz(self.eq_dc_x_r);
+        self.eq_dc_y_l = ftz(self.eq_dc_y_l);
+        self.eq_dc_y_r = ftz(self.eq_dc_y_r);
+        for s in 0..2 {
+            self.eq_hpf_l[s].flush_denormals();
+            self.eq_hpf_r[s].flush_denormals();
+            self.eq_lpf_l[s].flush_denormals();
+            self.eq_lpf_r[s].flush_denormals();
+        }
+        for b in 0..4 {
+            self.eq_b_l[b].flush_denormals();
+            self.eq_b_r[b].flush_denormals();
+        }
+    }
+
+    #[inline(always)]
+    fn stage_polish(&mut self, l: f64, r: f64, pol_mix: f64, ctx: &StripFrameCtx) -> (f64, f64) {
+        if pol_mix <= 1e-6 || ctx.pol_amt <= 1e-4 {
+            return (l, r);
+        }
+        let mut pl = self.pol_hpf_l.process(l);
+        let mut pr = self.pol_hpf_r.process(r);
+        pl = self.pol_low_l.process(pl);
+        pr = self.pol_low_r.process(pr);
+        pl = self.pol_shelf_l.process(pl);
+        pr = self.pol_shelf_r.process(pr);
+        if ctx.curve_exc_wet > 1e-6 {
+            let hi_l = self.pol_exc_hpf_l.process(pl);
+            let hi_r = self.pol_exc_hpf_r.process(pr);
+            let raw_el = soft_asymm_exciter_2x(
+                hi_l,
+                ctx.curve_exc_drive,
+                ctx.curve_exc_bias,
+                ctx.curve_exc_tanh_bias,
+                ctx.curve_exc_inv_norm,
+                &mut self.pol_exc_prev_l,
+            );
+            let raw_er = soft_asymm_exciter_2x(
+                hi_r,
+                ctx.curve_exc_drive,
+                ctx.curve_exc_bias,
+                ctx.curve_exc_tanh_bias,
+                ctx.curve_exc_inv_norm,
+                &mut self.pol_exc_prev_r,
+            );
+            let exc_l = raw_el - self.pol_dc_x_l + ctx.pol_dc_r * self.pol_dc_y_l;
+            self.pol_dc_x_l = raw_el;
+            self.pol_dc_y_l = exc_l;
+            let exc_r = raw_er - self.pol_dc_x_r + ctx.pol_dc_r * self.pol_dc_y_r;
+            self.pol_dc_x_r = raw_er;
+            self.pol_dc_y_r = exc_r;
+            pl += exc_l * ctx.curve_exc_wet;
+            pr += exc_r * ctx.curve_exc_wet;
+        }
+        let (al, ar) = self.pol_auto_makeup.process(
+            l, r, pl, pr, ctx.pol_auto_makeup, ctx.am_coeffs,
+        );
+        (
+            l * (1.0 - pol_mix) + al * pol_mix,
+            r * (1.0 - pol_mix) + ar * pol_mix,
+        )
+    }
+
+    #[inline(always)]
+    fn stage_eq(&mut self, l: f64, r: f64, eq_mix: f64, ctx: &StripFrameCtx) -> (f64, f64) {
+        if eq_mix <= 1e-6 {
+            return (l, r);
+        }
+        let (sat_l, sat_r) = if ctx.eq_sat.active {
+            (
+                eq_sat_sample_2x(
+                    l, &ctx.eq_sat,
+                    &mut self.eq_sat_prev_l, &mut self.eq_dc_x_l, &mut self.eq_dc_y_l,
+                ),
+                eq_sat_sample_2x(
+                    r, &ctx.eq_sat,
+                    &mut self.eq_sat_prev_r, &mut self.eq_dc_x_r, &mut self.eq_dc_y_r,
+                ),
+            )
+        } else {
+            (l, r)
+        };
+        let mut el = self.eq_hpf_l[0].process(sat_l);
+        el = self.eq_hpf_l[1].process(el);
+        let mut er = self.eq_hpf_r[0].process(sat_r);
+        er = self.eq_hpf_r[1].process(er);
+        el = self.eq_lpf_l[0].process(el);
+        el = self.eq_lpf_l[1].process(el);
+        er = self.eq_lpf_r[0].process(er);
+        er = self.eq_lpf_r[1].process(er);
+        for b in 0..4 {
+            el = self.eq_b_l[b].process(el);
+            er = self.eq_b_r[b].process(er);
+        }
+        let (al, ar) = self.eq_auto_makeup.process(
+            l, r, el, er, ctx.eq_auto_makeup, ctx.am_coeffs,
+        );
+        (
+            l * (1.0 - eq_mix) + al * eq_mix,
+            r * (1.0 - eq_mix) + ar * eq_mix,
+        )
+    }
+
+    #[inline(always)]
+    fn stage_gate(
+        &mut self,
+        mut l: f64,
+        mut r: f64,
+        gate_mix: f64,
+        ctx: &StripFrameCtx,
+        worst_gate_gain: &mut f64,
+    ) -> (f64, f64) {
+        let pwr = 0.5 * (l * l + r * r);
+        self.gate_rms_sq = ftz(
+            ctx.gate_rms_coeff * self.gate_rms_sq + (1.0 - ctx.gate_rms_coeff) * pwr,
+        );
+        if gate_mix > 1e-6 {
+            if self.gate_open_state {
+                if self.gate_rms_sq < ctx.gate_close_sq {
+                    if self.gate_hold_counter >= ctx.gate_hold_samples {
+                        self.gate_open_state = false;
+                    } else {
+                        self.gate_hold_counter += 1;
+                    }
+                } else {
+                    self.gate_hold_counter = 0;
+                }
+            } else if self.gate_rms_sq >= ctx.gate_open_sq {
+                self.gate_open_state = true;
+                self.gate_hold_counter = 0;
+            }
+            let target_g = if self.gate_open_state {
+                1.0
+            } else {
+                ctx.gate_floor_lin
+            };
+            let coeff = if target_g > self.gate_gain {
+                ctx.gate_att_coeff
+            } else {
+                ctx.gate_rel_coeff
+            };
+            self.gate_gain = ftz(coeff * self.gate_gain + (1.0 - coeff) * target_g);
+            let g_eff = 1.0 * (1.0 - gate_mix) + self.gate_gain * gate_mix;
+            l *= g_eff;
+            r *= g_eff;
+            if g_eff < *worst_gate_gain {
+                *worst_gate_gain = g_eff;
+            }
+        } else {
+            self.gate_open_state = true;
+            self.gate_hold_counter = 0;
+            self.gate_gain = 1.0;
+        }
+        (l, r)
+    }
+
+    #[inline(always)]
+    fn stage_comp(
+        &mut self,
+        l: f64,
+        r: f64,
+        comp_mix: f64,
+        ctx: &StripFrameCtx,
+        worst_comp_gr: &mut f64,
+    ) -> (f64, f64) {
+        if comp_mix <= 1e-6 {
+            self.comp_gr_db = 0.0;
+            return (l, r);
+        }
+        let peak = l.abs().max(r.abs());
+        let peak_db = if peak > 1e-12 { lin_to_db(peak) } else { -96.0 };
+        let coeff = if peak_db > self.comp_env_db {
+            ctx.comp_att_coeff
+        } else {
+            ctx.comp_rel_coeff
+        };
+        self.comp_env_db = ftz(coeff * self.comp_env_db + (1.0 - coeff) * peak_db);
+        let gr_db = if self.comp_env_db <= ctx.comp_knee_lo_db {
+            0.0
+        } else {
+            compute_comp_gain_db(
+                self.comp_env_db,
+                ctx.comp_th,
+                ctx.comp_ratio,
+                ctx.comp_knee,
+            )
+        };
+        self.comp_gr_db = gr_db;
+        let gr_only_lin = if gr_db == 0.0 {
+            1.0
+        } else if (gr_db - self.cached_comp_gr_db).abs() < 1e-3 {
+            self.cached_comp_gain_lin
+        } else {
+            let g = db_to_lin(gr_db);
+            self.cached_comp_gr_db = gr_db;
+            self.cached_comp_gain_lin = g;
+            g
+        };
+        let (mut cl, mut cr) = self.comp_auto_makeup.process(
+            l, r, l * gr_only_lin, r * gr_only_lin,
+            ctx.comp_auto_makeup, ctx.am_coeffs,
+        );
+        cl *= ctx.comp_makeup_lin;
+        cr *= ctx.comp_makeup_lin;
+        if ctx.comp_clamp {
+            let post_peak = cl.abs().max(cr.abs());
+            if post_peak > ctx.clamp_lin {
+                let s = ctx.clamp_lin / post_peak;
+                cl *= s;
+                cr *= s;
+            }
+        }
+        if gr_db < *worst_comp_gr {
+            *worst_comp_gr = gr_db;
+        }
+        (
+            l * (1.0 - comp_mix) + cl * comp_mix,
+            r * (1.0 - comp_mix) + cr * comp_mix,
+        )
+    }
+
+    #[inline(always)]
+    fn process_sample(
+        &mut self,
+        dry_l: f64,
+        dry_r: f64,
+        en_mix: f64,
+        pol_mix: f64,
+        eq_mix: f64,
+        gate_mix: f64,
+        comp_mix: f64,
+        ctx: &StripFrameCtx,
+        worst_gate_gain: &mut f64,
+        worst_comp_gr: &mut f64,
+    ) -> (f64, f64) {
+        let (mut l, mut r) = (dry_l, dry_r);
+
+        if self.order == DEFAULT_ORDER {
+            (l, r) = self.stage_polish(l, r, pol_mix, ctx);
+            (l, r) = self.stage_eq(l, r, eq_mix, ctx);
+            (l, r) = self.stage_gate(l, r, gate_mix, ctx, worst_gate_gain);
+            (l, r) = self.stage_comp(l, r, comp_mix, ctx, worst_comp_gr);
+        } else {
+            for slot in 0..4 {
+                match self.order[slot] {
+                    0 => {
+                        (l, r) = self.stage_polish(l, r, pol_mix, ctx);
+                    }
+                    1 => {
+                        (l, r) = self.stage_eq(l, r, eq_mix, ctx);
+                    }
+                    2 => {
+                        (l, r) = self.stage_gate(l, r, gate_mix, ctx, worst_gate_gain);
+                    }
+                    3 => {
+                        (l, r) = self.stage_comp(l, r, comp_mix, ctx, worst_comp_gr);
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let y_l = dry_l * (1.0 - en_mix) + l * en_mix;
+        let y_r = dry_r * (1.0 - en_mix) + r * en_mix;
+        (y_l, y_r)
+    }
+}
+
+pub struct ChannelStripCore {
+    sr: f64,
+    params: [f64; STRIP_PARAM_COUNT],
+
+    enabled_ramp: LinearRamp,
+    polish_ramp: LinearRamp,
+    eq_ramp: LinearRamp,
+    gate_ramp: LinearRamp,
+    comp_ramp: LinearRamp,
+    gate_rms_coeff: f64,
+
+    active_chain: Box<StripChainState>,
+    shadow_chain: Box<StripChainState>,
+    has_processed: bool,
+    xfading: bool,
+    xfade_pos: usize,
+    xfade_len: usize,
+    pending_order: Option<[u8; 4]>,
+
+    // Meters: [gate_open, gate_gr_db, comp_gr_db, reverb_send_linear]
+    meter_gate_open: f32,
+    meter_gate_gr_db: f32,
+    meter_comp_gr_db: f32,
+    meter_reverb_send: f32,
+}
+
+impl ChannelStripCore {
+    pub fn new(sample_rate: u32) -> Self {
+        let sr = (sample_rate.max(8000)) as f64;
+        let xfade_len = (sr * 0.012).round().max(16.0) as usize;
+        let mut s = Self {
+            sr,
+            params: STRIP_PARAM_DEFAULTS,
+            enabled_ramp: LinearRamp::new(0.0),
+            polish_ramp: LinearRamp::new(0.0),
+            eq_ramp: LinearRamp::new(0.0),
+            gate_ramp: LinearRamp::new(0.0),
+            comp_ramp: LinearRamp::new(0.0),
+            gate_rms_coeff: (-1.0 / (sr * 0.005)).exp(),
+            active_chain: Box::new(StripChainState::new(DEFAULT_ORDER)),
+            shadow_chain: Box::new(StripChainState::new(DEFAULT_ORDER)),
+            has_processed: false,
+            xfading: false,
+            xfade_pos: 0,
+            xfade_len,
+            pending_order: None,
+            meter_gate_open: 1.0,
+            meter_gate_gr_db: 0.0,
+            meter_comp_gr_db: 0.0,
+            meter_reverb_send: 0.0,
+        };
+        s.update_coefficients();
+        s
+    }
+
+    pub fn reset(&mut self) {
+        self.active_chain.reset_signal_state();
+        self.shadow_chain.reset_signal_state();
+        self.has_processed = false;
+        self.xfading = false;
+        self.xfade_pos = 0;
+        self.pending_order = None;
+        self.meter_gate_open = 1.0;
+        self.meter_gate_gr_db = 0.0;
+        self.meter_comp_gr_db = 0.0;
+    }
+
+    fn stem_index(&self) -> usize {
+        (self.params[strip_idx::STEM_TYPE].round() as isize).clamp(0, (STEM_TYPE_COUNT - 1) as isize)
+            as usize
+    }
+
+    fn update_coefficients(&mut self) {
+        let idx = self.stem_index();
+        self.active_chain.sync_coeffs(self.sr, &self.params, idx);
+        if self.xfading {
+            self.shadow_chain.sync_coeffs(self.sr, &self.params, idx);
+        }
+
+        let amount = self.params[strip_idx::POLISH_AMOUNT].clamp(0.0, 1.0);
+        let enabled = self.params[strip_idx::ENABLED] > 0.5;
+        let pol_on = enabled && self.params[strip_idx::POLISH_ENABLED] > 0.5 && amount > 1e-4;
+        let eq_on = enabled && self.params[strip_idx::EQ_ENABLED] > 0.5;
+        let gate_on = enabled && self.params[strip_idx::GATE_ENABLED] > 0.5;
+        let comp_on = enabled && self.params[strip_idx::COMP_ENABLED] > 0.5;
+
+        let any_on = pol_on || eq_on || gate_on || comp_on;
+        self.enabled_ramp.set_target(if any_on { 1.0 } else { 0.0 }, self.sr, 10.0);
+        self.polish_ramp.set_target(if pol_on { 1.0 } else { 0.0 }, self.sr, 10.0);
+        self.eq_ramp.set_target(if eq_on { 1.0 } else { 0.0 }, self.sr, 10.0);
+        self.gate_ramp.set_target(if gate_on { 1.0 } else { 0.0 }, self.sr, 10.0);
+        self.comp_ramp.set_target(if comp_on { 1.0 } else { 0.0 }, self.sr, 10.0);
+
+        let room_send = self.params[strip_idx::POLISH_REVERB_SEND_OVERRIDE].clamp(0.0, 0.5);
+        self.meter_reverb_send = if enabled && self.params[strip_idx::POLISH_ENABLED] > 0.5 {
+            ftz_f32(room_send as f32)
+        } else {
+            0.0
+        };
+    }
+
+    fn parse_order(incoming: &[f64]) -> Option<[u8; 4]> {
+        let slots = [
+            incoming[strip_idx::ORDER_SLOT_0],
+            incoming[strip_idx::ORDER_SLOT_1],
+            incoming[strip_idx::ORDER_SLOT_2],
+            incoming[strip_idx::ORDER_SLOT_3],
+        ];
+        let mut order = [0_u8; 4];
+        let mut mask = 0_u8;
+        for (i, &val) in slots.iter().enumerate() {
+            let rounded = val.round();
+            if (val - rounded).abs() > 1e-3 || rounded < 0.0 || rounded > 3.0 {
+                return None;
+            }
+            let id = rounded as u8;
+            let bit = 1_u8 << id;
+            if (mask & bit) != 0 {
+                return None;
+            }
+            mask |= bit;
+            order[i] = id;
+        }
+        if mask == 0b1111 { Some(order) } else { None }
+    }
+
+    fn start_shadow_xfade(&mut self, target_order: [u8; 4]) {
+        let idx = self.stem_index();
+        self.shadow_chain.reset_signal_state();
+        self.shadow_chain.order = target_order;
+        self.shadow_chain.sync_coeffs(self.sr, &self.params, idx);
+        self.xfade_pos = 0;
+        self.xfading = true;
+    }
+
+    pub fn set_params(&mut self, incoming: &[f64]) -> i32 {
+        if incoming.len() != STRIP_PARAM_COUNT {
+            return -1;
+        }
+        for i in 0..STRIP_PARAM_COUNT {
+            if !incoming[i].is_finite() {
+                return -2;
+            }
+        }
+        let incoming_order = match Self::parse_order(incoming) {
+            Some(o) => o,
+            None => return -4,
+        };
+        for i in 0..STRIP_PARAM_COUNT {
+            self.params[i] = incoming[i].clamp(STRIP_PARAM_MINS[i], STRIP_PARAM_MAXS[i]);
+        }
+
+        let current_target = if self.xfading {
+            self.pending_order.unwrap_or(self.shadow_chain.order)
+        } else {
+            self.active_chain.order
+        };
+
+        if incoming_order != current_target {
+            if !self.has_processed || self.enabled_ramp.is_settled_at(0.0) {
+                self.active_chain.order = incoming_order;
+                self.xfading = false;
+                self.xfade_pos = 0;
+                self.pending_order = None;
+            } else if !self.xfading {
+                self.start_shadow_xfade(incoming_order);
+                self.pending_order = None;
+            } else {
+                self.pending_order = Some(incoming_order);
+            }
+        }
+
+        self.update_coefficients();
+        0
+    }
+
+    pub fn get_meters(&self, out: &mut [f32]) -> i32 {
+        if out.len() < 4 {
+            return -1;
+        }
+        out[0] = self.meter_gate_open;
+        out[1] = self.meter_gate_gr_db;
+        out[2] = self.meter_comp_gr_db;
+        out[3] = self.meter_reverb_send;
+        0
+    }
+
+    pub fn process(&mut self, in_l: &[f32], in_r: &[f32], out_l: &mut [f32], out_r: &mut [f32]) {
+        let frames = in_l.len().min(in_r.len()).min(out_l.len()).min(out_r.len());
+        if frames == 0 {
+            return;
+        }
+        self.has_processed = true;
+
+        if self.enabled_ramp.is_settled_at(0.0) && !self.xfading {
+            for i in 0..frames {
+                out_l[i] = ftz_f32(in_l[i]);
+                out_r[i] = ftz_f32(in_r[i]);
+            }
+            self.meter_gate_open = 1.0;
+            self.meter_gate_gr_db = 0.0;
+            self.meter_comp_gr_db = 0.0;
+            return;
+        }
+
+        let curve = STEM_POLISH_CURVES[self.stem_index()];
+        let pol_amt = self.params[strip_idx::POLISH_AMOUNT].clamp(0.0, 1.0);
+        let exc_drive = 1.0 + (curve.exciter_drive_max.clamp(1.0, 6.0) - 1.0) * pol_amt;
+        let exc_bias = 0.16 * pol_amt;
+        let exc_tanh_bias = fast_tanh(exc_bias);
+        let exc_inv_norm = 1.0 / (fast_tanh(exc_drive + exc_bias) - exc_tanh_bias).max(1e-6);
+        let pol_dc_r = (1.0 - (2.0 * PI * 10.0 / self.sr)).clamp(0.95, 0.9999);
+        let gate_open_th = self.params[strip_idx::GATE_THRESHOLD_DB];
+        let comp_th = self.params[strip_idx::COMP_THRESHOLD_DB];
+        let comp_knee = self.params[strip_idx::COMP_KNEE_DB];
+
+        let ctx = StripFrameCtx {
+            curve_exc_drive: exc_drive,
+            curve_exc_bias: exc_bias,
+            curve_exc_tanh_bias: exc_tanh_bias,
+            curve_exc_inv_norm: exc_inv_norm,
+            curve_exc_wet: curve.exciter_wet_max * pol_amt,
+            pol_dc_r,
+            pol_amt,
+            pol_auto_makeup: self.params[strip_idx::POLISH_AUTO_MAKEUP] > 0.5,
+            eq_auto_makeup: self.params[strip_idx::EQ_AUTO_MAKEUP] > 0.5,
+            comp_auto_makeup: self.params[strip_idx::COMP_AUTO_MAKEUP] > 0.5,
+            am_coeffs: AutoMakeupCoeffs::new(self.sr),
+            gate_open_sq: db_to_lin(gate_open_th).powi(2),
+            gate_close_sq: db_to_lin(gate_open_th - 2.0).powi(2),
+            gate_floor_lin: db_to_lin(self.params[strip_idx::GATE_RANGE_DB].min(0.0)),
+            gate_att_coeff: (-1.0 / (self.sr * self.params[strip_idx::GATE_ATTACK_MS] * 0.001).max(1.0)).exp(),
+            gate_rel_coeff: (-1.0 / (self.sr * self.params[strip_idx::GATE_RELEASE_MS] * 0.001).max(1.0)).exp(),
+            gate_hold_samples: (self.sr * self.params[strip_idx::GATE_HOLD_MS] * 0.001).round() as usize,
+            gate_rms_coeff: self.gate_rms_coeff,
+            comp_th,
+            comp_ratio: self.params[strip_idx::COMP_RATIO],
+            comp_knee,
+            comp_knee_lo_db: comp_th - comp_knee.max(0.0) * 0.5,
+            comp_att_coeff: (-1.0 / (self.sr * self.params[strip_idx::COMP_ATTACK_MS] * 0.001).max(1.0)).exp(),
+            comp_rel_coeff: (-1.0 / (self.sr * self.params[strip_idx::COMP_RELEASE_MS] * 0.001).max(1.0)).exp(),
+            comp_makeup_lin: db_to_lin(self.params[strip_idx::COMP_MAKEUP_DB]),
+            comp_clamp: self.params[strip_idx::COMP_PEAK_CLAMP] > 0.5,
+            clamp_lin: db_to_lin(-0.3),
+            eq_sat: EqSatBlockCtx::new(
+                self.sr,
+                self.params[strip_idx::EQ_SAT_DRIVE],
+                self.params[strip_idx::EQ_SAT_MODE] > 0.5,
+            ),
+        };
+
+        let mut worst_gate_gain = 1.0_f64;
+        let mut worst_comp_gr = 0.0_f64;
+
+        let mut offset = 0_usize;
+        while offset < frames {
+            let end = (offset + 256).min(frames);
+            for i in offset..end {
+                let dry_l = ftz(in_l[i] as f64);
+                let dry_r = ftz(in_r[i] as f64);
+                let en_mix = self.enabled_ramp.next();
+                let pol_mix = self.polish_ramp.next();
+                let eq_mix = self.eq_ramp.next();
+                let gate_mix = self.gate_ramp.next();
+                let comp_mix = self.comp_ramp.next();
+
+                if !self.xfading {
+                    let (y_l, y_r) = self.active_chain.process_sample(
+                        dry_l, dry_r, en_mix, pol_mix, eq_mix, gate_mix, comp_mix,
+                        &ctx, &mut worst_gate_gain, &mut worst_comp_gr,
+                    );
+                    out_l[i] = ftz_f32(y_l as f32);
+                    out_r[i] = ftz_f32(y_r as f32);
+                } else {
+                    let mut g_dummy = 1.0_f64;
+                    let mut c_dummy = 0.0_f64;
+                    let (old_l, old_r) = self.active_chain.process_sample(
+                        dry_l, dry_r, en_mix, pol_mix, eq_mix, gate_mix, comp_mix,
+                        &ctx, &mut g_dummy, &mut c_dummy,
+                    );
+                    let (new_l, new_r) = self.shadow_chain.process_sample(
+                        dry_l, dry_r, en_mix, pol_mix, eq_mix, gate_mix, comp_mix,
+                        &ctx, &mut worst_gate_gain, &mut worst_comp_gr,
+                    );
+                    let t = (self.xfade_pos as f64 / self.xfade_len as f64).clamp(0.0, 1.0);
+                    let theta = t * FRAC_PI_2;
+                    let w_old = theta.cos();
+                    let w_new = theta.sin();
+                    out_l[i] = ftz_f32((old_l * w_old + new_l * w_new) as f32);
+                    out_r[i] = ftz_f32((old_r * w_old + new_r * w_new) as f32);
+
+                    self.xfade_pos += 1;
+                    if self.xfade_pos >= self.xfade_len {
+                        std::mem::swap(&mut self.active_chain, &mut self.shadow_chain);
+                        self.xfading = false;
+                        self.xfade_pos = 0;
+                        if let Some(next_order) = self.pending_order.take() {
+                            if next_order != self.active_chain.order {
+                                self.start_shadow_xfade(next_order);
+                            }
+                        }
+                    }
+                }
+            }
+            self.active_chain.flush_denormals();
+            if self.xfading {
+                self.shadow_chain.flush_denormals();
+            }
+            offset = end;
+        }
+
+        self.meter_gate_open = if self.active_chain.gate_open_state { 1.0 } else { 0.0 };
+        self.meter_gate_gr_db = if worst_gate_gain < 0.999999 {
+            lin_to_db(worst_gate_gain).min(0.0) as f32
+        } else {
+            0.0
+        };
+        self.meter_comp_gr_db = worst_comp_gr as f32;
+    }
+}

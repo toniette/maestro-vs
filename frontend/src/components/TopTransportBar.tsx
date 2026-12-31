@@ -54,6 +54,8 @@ interface TopTransportBarProps {
   onToggleStageLock?: () => void;
   onToggleLoop: () => void;
   masterVolume: number;
+  masterRackEnabled?: boolean;
+  onOpenMasterRack?: () => void;
   engine?: MultitrackAudioEngine | null;
   onMasterVolumeChange: (val: number) => void;
   onMasterGestureStart?: () => void;
@@ -98,6 +100,8 @@ export const TopTransportBar: React.FC<TopTransportBarProps> = ({
   onToggleStageLock,
   onToggleLoop,
   masterVolume,
+  masterRackEnabled = false,
+  onOpenMasterRack,
   engine = null,
   onMasterVolumeChange,
   onMasterGestureStart,
@@ -389,7 +393,6 @@ export const TopTransportBar: React.FC<TopTransportBarProps> = ({
                 step={0.01}
                 value={masterVolume}
                 defaultValue={0.9}
-                disableInlineEdit={isShow && isPlaying}
                 ariaLabel="Volume Geral"
                 title={`Volume Geral: ${Math.round(masterVolume * 100)}%`}
                 formatDisplay={(v) => `${Math.round(v * 100)}%`}
@@ -401,6 +404,27 @@ export const TopTransportBar: React.FC<TopTransportBarProps> = ({
               />
               <MasterLevelMeter engine={engine} />
             </div>
+            {onOpenMasterRack && (
+              <button
+                id="btn-master-rack-header"
+                type="button"
+                className={`btn btn-secondary btn-sm master-rack-btn ${masterRackEnabled ? "is-active" : ""}`}
+                onClick={(e) => {
+                  e.currentTarget.blur();
+                  onOpenMasterRack();
+                }}
+                title={
+                  masterRackEnabled
+                    ? "Master do Show (Ativo) — clique para abrir o rack de Master / Mix Bus"
+                    : "Abrir rack de Master / Mix Bus (Tape, EQ, Bus Comp, Multibanda, Limiter)"
+                }
+                aria-label="Abrir Master"
+              >
+                <span className={`rack-led mini ${masterRackEnabled ? "on" : ""}`} aria-hidden="true" />
+                <SlidersHorizontal size={13} />
+                <span className="btn-label-md">Master</span>
+              </button>
+            )}
             {!isShow && (
               <>
                 <button

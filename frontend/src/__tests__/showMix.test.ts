@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { ShowItem, StemTrackInfo } from "../types";
 import {
   computeTrackOverridePatch,
+  computeVsMuteToggle,
   findNextPlayableSongIndex,
   findPrevPlayableSongIndex,
   resolveShowTrackMix,
@@ -107,5 +108,139 @@ describe("showMix", () => {
     });
     expect(findPrevPlayableSongIndex(items, 4, available)).toBe(0);
     expect(findPrevPlayableSongIndex(items, 0, available)).toBe(-1);
+  });
+
+  it("atomically mutes all non-guide VS tracks and restores previous per-track mute snapshot", () => {
+    const stageTracks: StemTrackInfo[] = [
+      ...TRACKS,
+      {
+        id: "regencia",
+        name: "Regência",
+        filename: "regencia.wav",
+        category: "guide",
+        color: "#06b6d4",
+        default_volume: 0.9,
+        default_pan: -1.0,
+        muted: false,
+        solo: false,
+        duration_sec: 120,
+        peaks: [],
+      },
+      {
+        id: "bass",
+        name: "Baixo",
+        filename: "bass.wav",
+        category: "stem",
+        color: "#a855f7",
+        default_volume: 0.85,
+        default_pan: 0.0,
+        muted: false,
+        solo: false,
+        duration_sec: 120,
+        peaks: [],
+      },
+      {
+        id: "guitar",
+        name: "Guitarra",
+        filename: "guitar.wav",
+        category: "stem",
+        color: "#22c55e",
+        default_volume: 0.85,
+        default_pan: 0.0,
+        muted: false,
+        solo: false,
+        duration_sec: 120,
+        peaks: [],
+      },
+      {
+        id: "piano",
+        name: "Teclado",
+        filename: "piano.wav",
+        category: "stem",
+        color: "#eab308",
+        default_volume: 0.85,
+        default_pan: 0.0,
+        muted: false,
+        solo: false,
+        duration_sec: 120,
+        peaks: [],
+      },
+      {
+        id: "other",
+        name: "Outros",
+        filename: "other.wav",
+        category: "stem",
+        color: "#94a3b8",
+        default_volume: 0.85,
+        default_pan: 0.0,
+        muted: false,
+        solo: false,
+        duration_sec: 120,
+        peaks: [],
+      },
+    ];
+
+    const initialMix = {
+      click: { volume: 0.9, pan: -1, muted: false, solo: false },
+      regencia: { volume: 0.9, pan: -1, muted: false, solo: false },
+      vocals: { volume: 0.8, pan: 0, muted: true, solo: false },
+      drums: { volume: 0.85, pan: 0, muted: true, solo: false },
+      bass: { volume: 0.85, pan: 0, muted: true, solo: false },
+      guitar: { volume: 0.85, pan: 0, muted: false, solo: false },
+      piano: { volume: 0.85, pan: 0, muted: false, solo: false },
+      other: { volume: 0.85, pan: 0, muted: false, solo: false },
+    };
+
+    // 1) Mute VS: all non-guide tracks muted, guides untouched, snapshot captured
+    const muted = computeVsMuteToggle(stageTracks, initialMix, null);
+    expect(muted.muting).toBe(true);
+    expect(muted.nextMix.click.muted).toBe(false);
+    expect(muted.nextMix.regencia.muted).toBe(false);
+    expect(muted.nextMix.vocals.muted).toBe(true);
+    expect(muted.nextMix.drums.muted).toBe(true);
+    expect(muted.nextMix.bass.muted).toBe(true);
+    expect(muted.nextMix.guitar.muted).toBe(true);
+    expect(muted.nextMix.piano.muted).toBe(true);
+    expect(muted.nextMix.other.muted).toBe(true);
+    expect(muted.mutesByTrackId).toEqual({
+      drums: true,
+      vocals: true,
+      bass: true,
+      guitar: true,
+      piano: true,
+      other: true,
+    });
+    expect(muted.nextSnapshot).toEqual({
+      drums: true,
+      vocals: true,
+      bass: true,
+      guitar: false,
+      piano: false,
+      other: false,
+    });
+
+    // 2) Unmute VS with snapshot: keeps vocals/drums/bass muted, reopens guitar/piano/other
+    const restored = computeVsMuteToggle(stageTracks, muted.nextMix, muted.nextSnapshot);
+    expect(restored.muting).toBe(false);
+    expect(restored.nextSnapshot).toBeNull();
+    expect(restored.nextMix.vocals.muted).toBe(true);
+    expect(restored.nextMix.drums.muted).toBe(true);
+    expect(restored.nextMix.bass.muted).toBe(true);
+    expect(restored.nextMix.guitar.muted).toBe(false);
+    expect(restored.nextMix.piano.muted).toBe(false);
+    expect(restored.nextMix.other.muted).toBe(false);
+    expect(restored.nextMix.click.muted).toBe(false);
+    expect(restored.nextMix.regencia.muted).toBe(false);
+
+    // 3) All VS muted with no snapshot: opens all VS tracks cleanly
+    const openedAll = computeVsMuteToggle(stageTracks, muted.nextMix, null);
+    expect(openedAll.muting).toBe(false);
+    expect(openedAll.nextSnapshot).toBeNull();
+    expect(openedAll.nextMix.vocals.muted).toBe(false);
+    expect(openedAll.nextMix.drums.muted).toBe(false);
+    expect(openedAll.nextMix.bass.muted).toBe(false);
+    expect(openedAll.nextMix.guitar.muted).toBe(false);
+    expect(openedAll.nextMix.piano.muted).toBe(false);
+    expect(openedAll.nextMix.other.muted).toBe(false);
   });
 });

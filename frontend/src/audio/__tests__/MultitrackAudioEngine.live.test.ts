@@ -241,23 +241,28 @@ describe("MultitrackAudioEngine live safety & memory hygiene", () => {
     );
 
     expect(lastCtx).not.toBeNull();
-    // Separate masterSafetyLimiter and guideSafetyLimiter both connected to destination
-    expect(lastCtx!.compressors.length).toBe(2);
-    expect(lastCtx!.compressors[0]).not.toBe(lastCtx!.compressors[1]);
-    expect(lastCtx!.compressors[0].connections[0].target).toBe(lastCtx!.destination);
-    expect(lastCtx!.compressors[1].connections[0].target).toBe(lastCtx!.destination);
+    // Phase 2 removes Chromium DynamicsCompressorNode safety limiters (6 ms lookahead)
+    // and routes both buses into StageOutputRouter -> ctx.destination
+    expect(lastCtx!.compressors.length).toBe(0);
 
-    // Changing masterVolume, globalTrackTrimDb, and songLoudnessTrimDb must NOT affect guide track gainNode
-    const internalTracks = (engine as unknown as { tracks: Map<string, { gainNode: MockGainNode }> }).tracks;
-    const clickGain = internalTracks.get("click")!.gainNode;
-    const drumsGain = internalTracks.get("drums")!.gainNode;
+    // Changing masterVolume, globalTrackTrimDb, and songLoudnessTrimDb must NOT affect either
+    // guide track gainNode or musical track gainNode (gain staging moved to musicBusGain / musicGlobalTrimGain)
+    const internal = engine as unknown as {
+      tracks: Map<string, { gainNode: MockGainNode }>;
+      musicBusGain: MockGainNode;
+      musicGlobalTrimGain: MockGainNode;
+    };
+    const clickGain = internal.tracks.get("click")!.gainNode;
+    const drumsGain = internal.tracks.get("drums")!.gainNode;
 
     engine.setMasterVolume(0.1);
     engine.setGlobalTrackTrimDb(-12);
     engine.setSongLoudnessTrimDb(-6);
 
     expect(clickGain.gain.value).toBeCloseTo(1.0, 4);
-    expect(drumsGain.gain.value).toBeLessThan(clickGain.gain.value * 0.2);
+    expect(drumsGain.gain.value).toBeCloseTo(1.0, 4);
+    expect(internal.musicBusGain.gain.value).toBeCloseTo(Math.pow(10, -6 / 20), 4);
+    expect(internal.musicGlobalTrimGain.gain.value).toBeCloseTo(Math.pow(10, -12 / 20), 4);
 
     engine.dispose();
     expect(lastCtx!.closed).toBe(true);
@@ -509,6 +514,106 @@ describe("MultitrackAudioEngine live safety & memory hygiene", () => {
     expect(engine.getOutputDeviceId()).toBe("");
     expect(fallbacks.length).toBe(1);
     expect(fallbacks[0]).toContain("saída padrão");
+    engine.dispose();
+  });
+
+  it("does not re-fire past sparse Regência clips or stutter active clips when editing schedule during playback", async () => {
+    const engine = new MultitrackAudioEngine();
+    const clipBuf = new MockAudioBuffer(1, Math.round(44100 * 0.6), 44100) as unknown as AudioBuffer;
+    const makeClip = (id: string, startSec: number) => ({
+      phrase_key: "+10%|refrão",
+      text: "Refrão",
+      rate: "+10%",
+      start_sec: startSec,
+      max_duration_sec: 0.6,
+      gain: 0.95,
+      cue_id: id,
+      cue_kind: "spoken" as const,
+    });
+
+    engine.setRegenciaClipBuffer("+10%|refrão", clipBuf);
+    engine.setRegenciaSchedule(
+      [
+        makeClip("c_05", 0.5),
+        makeClip("c_20", 2.0),
+        makeClip("c_50", 5.0),
+        makeClip("c_120", 12.0),
+        makeClip("c_200", 20.0),
+      ],
+      1.0,
+      true
+    );
+
+    decodeQueue.push(new MockAudioBuffer(2, 44100 * 30, 44100)); // drums (30s)
+    await engine.loadProjectTracks(
+      "vs_reg_burst",
+      [makeTrack("drums"), makeTrack("regencia")],
+      {},
+      "v1",
+      undefined,
+      "v1"
+    );
+
+    lastCtx!.currentTime = 10.0;
+    await engine.play(0);
+
+    // Jump to song t = 10.0s (ctx = 20.025) and tick lookahead
+    lastCtx!.currentTime = 20.025;
+    vi.advanceTimersByTime(30);
+    const sourcesBeforeEdit = lastCtx!.sources.length;
+    const checkStartTimesAfter = (fromIdx: number, minCtxTime: number) => {
+      for (const s of lastCtx!.sources.slice(fromIdx)) {
+        expect(s.startedAt).not.toBeNull();
+        expect(s.startedAt!).toBeGreaterThanOrEqual(minCtxTime - 1e-6);
+      }
+    };
+
+    // Edit schedule during playback: move 20.0s clip to 22.0s and insert a past clip at 3.0s
+    engine.setRegenciaSchedule(
+      [
+        makeClip("c_05", 0.5),
+        makeClip("c_20", 2.0),
+        makeClip("c_30_past", 3.0),
+        makeClip("c_50", 5.0),
+        makeClip("c_120", 12.0),
+        makeClip("c_200", 22.0),
+      ],
+      1.0,
+      true
+    );
+    vi.advanceTimersByTime(100); // 4 loop ticks
+    // Zero new sources must be spawned for past clips or far-future clips
+    expect(lastCtx!.sources.length).toBe(sourcesBeforeEdit);
+    checkStartTimesAfter(sourcesBeforeEdit, lastCtx!.currentTime);
+
+    // Advance to song t = 11.95s (ctx = 21.975) so the 12.0s clip enters lookahead
+    lastCtx!.currentTime = 21.975;
+    vi.advanceTimersByTime(30);
+    expect(lastCtx!.sources.length).toBe(sourcesBeforeEdit + 1);
+    const activeClipSrc = lastCtx!.sources[sourcesBeforeEdit];
+    expect(activeClipSrc.buffer).toBe(clipBuf as unknown as MockAudioBuffer);
+    expect(activeClipSrc.startedAt!).toBeCloseTo(22.025, 3);
+    expect(activeClipSrc.startedAt!).toBeGreaterThanOrEqual(lastCtx!.currentTime - 1e-6);
+
+    // While the 12.0s clip is mid-flight (song t = 12.1s), edit the unrelated 22.0s clip to 24.0s
+    lastCtx!.currentTime = 22.125;
+    engine.setRegenciaSchedule(
+      [
+        makeClip("c_05", 0.5),
+        makeClip("c_20", 2.0),
+        makeClip("c_30_past", 3.0),
+        makeClip("c_50", 5.0),
+        makeClip("c_120", 12.0),
+        makeClip("c_200", 24.0),
+      ],
+      1.0,
+      true
+    );
+    vi.advanceTimersByTime(50);
+    // Active 12.0s clip MUST stay alive (not stopped, not duplicated)
+    expect(activeClipSrc.stoppedAt).toBeNull();
+    expect(lastCtx!.sources.length).toBe(sourcesBeforeEdit + 1);
+
     engine.dispose();
   });
 });

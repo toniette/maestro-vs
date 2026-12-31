@@ -1,12 +1,14 @@
 /**
- * Exact 5-arg TS mirror of engine/maestro_engine/loudness.py:compute_show_trim_db.
+ * Exact TS mirror of engine/maestro_engine/loudness.py:compute_show_trim_db.
  */
 export function computeShowTrimDb(
   loudnessLufs: number | null | undefined,
   truePeakDb: number | null | undefined,
   targetLufs: number | null | undefined,
   manualTrimDb = 0.0,
-  ceilingDbtp = -1.0
+  ceilingDbtp = -1.0,
+  limiterActive = false,
+  maxBoostDb = 6.0
 ): number {
   const manual = Number.isFinite(manualTrimDb) ? manualTrimDb : 0.0;
   let rawDb: number;
@@ -24,7 +26,9 @@ export function computeShowTrimDb(
   }
 
   let clamped = Math.max(-18.0, Math.min(12.0, rawDb));
-  if (truePeakDb !== null && truePeakDb !== undefined && Number.isFinite(truePeakDb)) {
+  if (limiterActive) {
+    clamped = Math.min(clamped, Math.max(0.0, Number.isFinite(maxBoostDb) ? maxBoostDb : 6.0));
+  } else if (truePeakDb !== null && truePeakDb !== undefined && Number.isFinite(truePeakDb)) {
     const maxSafe = ceilingDbtp - truePeakDb;
     clamped = Math.min(clamped, maxSafe);
   }

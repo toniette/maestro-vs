@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from "react";
 import { Radio, RefreshCw, Speaker, Trash2, X } from "lucide-react";
+import { EditableSlider, parsePercentInput } from "./EditableSlider";
 import type { AudioOutputDevice } from "../audio/MultitrackAudioEngine";
 import {
   MIDI_ACTIONS,
@@ -161,14 +162,18 @@ export const StageSettingsModal: React.FC<StageSettingsModalProps> = ({
               <label htmlFor="range-guide-volume">
                 Volume Click/Regência ({guidePct}%)
               </label>
-              <input
-                id="range-guide-volume"
-                type="range"
+              <EditableSlider
                 min={0}
                 max={1.5}
                 step={0.01}
                 value={guideVolume}
-                onChange={(e) => onChangeGuideVolume(parseFloat(e.target.value))}
+                defaultValue={0.501}
+                ariaLabel="Volume Click/Regência"
+                title={`Volume Click/Regência: ${guidePct}%`}
+                formatDisplay={(v) => `${Math.round(v * 100)}%`}
+                formatEditInitial={(v) => String(Math.round(v * 100))}
+                parseInput={(raw) => parsePercentInput(raw, 0, 1.5)}
+                onChange={onChangeGuideVolume}
               />
             </div>
           </div>

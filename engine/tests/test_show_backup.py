@@ -151,3 +151,45 @@ def test_show_backup_route_path_traversal_400():
     assert client.get("/api/shows/bad$id/backups/foo.maestroshow.zip").status_code == 400
     assert client.get("/api/shows/show_ok/backups/..%2Fsecret.maestroshow.zip").status_code in (400, 404)
     assert client.get("/api/shows/show_ok/backups/not_backup.txt").status_code == 400
+
+
+def test_show_backup_roundtrips_track_dsp_master_chain_and_stage_output_mode(tmp_path: Path):
+    from maestro_engine.dsp_models import EqParams, MasterChainSettings, PolimentoParams, TrackDspSettings
+
+    src_shows = tmp_path / "src_shows"
+    src_projs = tmp_path / "src_projs"
+    dst_shows = tmp_path / "dst_shows"
+    dst_projs = tmp_path / "dst_projs"
+
+    proj = _make_song(src_projs, "vs_dsp_rt", "DSP Roundtrip", ["click", "drums"])
+    proj.track_dsp = {
+        "drums": TrackDspSettings(
+            enabled=True,
+            customized=True,
+            polish=PolimentoParams(enabled=True, amount=0.55),
+            eq=EqParams(enabled=True, hpf_hz=45.0, high_db=1.5),
+        )
+    }
+    save_project_map(proj, base_dir=src_projs)
+
+    plan = ShowPlan(
+        show_id="show_dsp_rt",
+        name="Show DSP",
+        target_lufs=-13.5,
+        stage_output_mode="split_lr_guides_right",
+        master_chain=MasterChainSettings(enabled=True, mb_enabled=True, limiter_ceiling_dbtp=-1.0),
+        items=[ShowSongItem(project_id="vs_dsp_rt", cached_title="DSP Roundtrip")],
+    )
+    save_show_plan(plan, src_shows)
+
+    out_zip = tmp_path / "dsp_rt.maestroshow.zip"
+    export_show_backup("show_dsp_rt", "full", out_zip, src_shows, src_projs)
+    imp = import_show_backup(out_zip, dst_shows, dst_projs, conflict_policy="create_new")
+
+    assert imp.show.stage_output_mode == "split_lr_guides_right"
+    assert imp.show.master_chain is not None and imp.show.master_chain.enabled is True
+    assert imp.show.master_chain.mb_enabled is True
+    dst_pid = imp.imported_project_ids[0]
+    dst_proj = json.loads((dst_projs / dst_pid / "project.json").read_text(encoding="utf-8"))
+    assert dst_proj["track_dsp"]["drums"]["polish"]["amount"] == pytest.approx(0.55)
+    assert dst_proj["track_dsp"]["drums"]["customized"] is True

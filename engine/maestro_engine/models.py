@@ -12,7 +12,8 @@ from .count_in_patterns import (
     format_count_in_display_label,
     is_valid_count_in_pattern,
 )
-from .stems_catalog import ALL_TRACK_IDS
+from .dsp_models import MasterChainSettings, TrackDspSettings
+from .stems_catalog import ALL_TRACK_IDS, MUSICAL_TRACK_IDS
 
 logger = logging.getLogger(__name__)
 
@@ -33,6 +34,9 @@ class ProcessingTelemetry(BaseModel):
     residual_policy: str = "direct"
     harmonic_bed_snr_db: Optional[float] = None
     alignment_lag_samples: int = 0
+    stage_alignment_lags_samples: Dict[str, int] = Field(default_factory=dict)
+    stage_lag_confidences: Dict[str, float] = Field(default_factory=dict)
+    stage_pre_residual_snr_db: Dict[str, float] = Field(default_factory=dict)
     linked_gain_scale: float = 1.0
     linked_gain_db: float = 0.0
     quantization_mode: str = "rubberband_r3"  # bypass_identity | rubberband_r3 | librosa_fallback
@@ -299,6 +303,22 @@ class ProjectMap(BaseModel):
     transpose_semitones: int = Field(default=0, ge=-6, le=6)
     transpose_drums: bool = False
     cached_transpositions: List["TranspositionCacheEntry"] = Field(default_factory=list)
+    # Phase 2 additive optional fields (schema_version=5)
+    track_dsp: Dict[str, TrackDspSettings] = Field(default_factory=dict)
+    processed_loudness_lufs: Optional[float] = None
+    processed_true_peak_db: Optional[float] = None
+    processed_loudness_dirty: bool = False
+    processed_loudness_hash: Optional[str] = None
+
+    @field_validator("track_dsp")
+    @classmethod
+    def _validate_track_dsp_keys(cls, v: Dict[str, TrackDspSettings]) -> Dict[str, TrackDspSettings]:
+        bad = [k for k in v.keys() if k not in MUSICAL_TRACK_IDS]
+        if bad:
+            raise ValueError(
+                f"Chaves de tratamento inválidas: {bad}. Permitido apenas em {list(MUSICAL_TRACK_IDS)}."
+            )
+        return v
 
 
 class TranspositionCacheEntry(BaseModel):
@@ -365,6 +385,7 @@ def migrate_project_map(raw: Dict[str, Any]) -> Dict[str, Any]:
         data.setdefault("has_original_regencia", False)
         data.setdefault("active_regencia_source", "generated")
         data.setdefault("original_regencia_peaks", [])
+        version = 4
     raw_key_mig = data.get("musical_key")
     if isinstance(raw_key_mig, str) and raw_key_mig.strip():
         data.setdefault("musical_key_source", "manual")
@@ -375,7 +396,6 @@ def migrate_project_map(raw: Dict[str, Any]) -> Dict[str, Any]:
         for r_mig in raw_regions_mig:
             if isinstance(r_mig, dict):
                 r_mig.setdefault("click_multiplier", 1.0)
-        version = 4
 
     if version < 5:
         data["schema_version"] = 5
@@ -450,6 +470,15 @@ def migrate_project_map(raw: Dict[str, Any]) -> Dict[str, Any]:
     data.setdefault("has_original_regencia", False)
     data.setdefault("active_regencia_source", "generated")
     data.setdefault("original_regencia_peaks", [])
+    raw_tdsp = data.get("track_dsp")
+    if isinstance(raw_tdsp, dict):
+        data["track_dsp"] = {k: v for k, v in raw_tdsp.items() if k in MUSICAL_TRACK_IDS}
+    else:
+        data["track_dsp"] = {}
+    data.setdefault("processed_loudness_lufs", None)
+    data.setdefault("processed_true_peak_db", None)
+    data.setdefault("processed_loudness_dirty", False)
+    data.setdefault("processed_loudness_hash", None)
     raw_key_mig = data.get("musical_key")
     if isinstance(raw_key_mig, str) and raw_key_mig.strip():
         data.setdefault("musical_key_source", "manual")
@@ -532,6 +561,9 @@ class ExportRequest(BaseModel):
     exclude_vocals_from_vs_mix: bool = False
     track_gains: Dict[str, float] = Field(default_factory=dict)
     vs_trim_db: float = 0.0
+    global_trim_db: float = Field(default=0.0, allow_inf_nan=False)
+    apply_track_dsp: bool = True
+    show_master_chain: Optional[MasterChainSettings] = None
     transpose_semitones: int = Field(default=0, ge=-6, le=6)
     transpose_drums: bool = False
     as_zip: bool = True

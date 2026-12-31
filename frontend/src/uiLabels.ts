@@ -179,7 +179,7 @@ export function getFriendlyErrorMessage(raw: unknown): string {
     return "Item não encontrado.";
   }
   if (low.includes("espaço") || low.includes("disk")) {
-    return "Espaço insuficiente em disco para concluir esta operação.";
+    return "Espaço insuficiente em disco para concluir esta operação. Libere espaço no armazenamento e tente novamente.";
   }
   if (low.includes("memória") || low.includes("ram") || low.includes("oom")) {
     return "Memória insuficiente para concluir a separação. Feche outros programas ou tente uma opção mais leve.";

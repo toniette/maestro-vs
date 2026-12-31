@@ -1,11 +1,15 @@
 # Python / Audio Engine
 engine/.venv/
 engine/projects/
+engine/shows/
 engine/.tts_cache/
 engine/__pycache__/
 **/__pycache__/
 *.pyc
 .pytest_cache/
+
+# Rust DSP
+dsp_core/target/
 
 # Node / Electron / Frontend
 node_modules/

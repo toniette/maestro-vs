@@ -109,3 +109,60 @@ export function findPrevPlayableSongIndex(
   }
   return -1;
 }
+
+const GUIDE_TRACK_IDS = new Set(["click", "regencia", "regencia_original"]);
+
+/**
+ * Compute an atomic VS mute toggle across all non-guide tracks.
+ * When muting, captures the previous per-track mute map so unmuting restores
+ * channels that were intentionally kept muted (e.g. Voz, Bateria, Baixo).
+ */
+export function computeVsMuteToggle(
+  tracks: StemTrackInfo[],
+  currentMix: Record<string, TrackMixState>,
+  prevSnapshot: Record<string, boolean> | null
+): {
+  nextMix: Record<string, TrackMixState>;
+  mutesByTrackId: Record<string, boolean>;
+  nextSnapshot: Record<string, boolean> | null;
+  muting: boolean;
+} {
+  const vsTracks = tracks.filter((t) => !GUIDE_TRACK_IDS.has(t.id));
+  if (vsTracks.length === 0) {
+    return { nextMix: currentMix, mutesByTrackId: {}, nextSnapshot: null, muting: false };
+  }
+  const allMuted = vsTracks.every((t) => Boolean(currentMix[t.id]?.muted));
+  const nextMix: Record<string, TrackMixState> = { ...currentMix };
+  const mutesByTrackId: Record<string, boolean> = {};
+
+  if (!allMuted) {
+    const snapshot: Record<string, boolean> = {};
+    for (const tr of vsTracks) {
+      const cur = currentMix[tr.id] ?? {
+        volume: tr.default_volume,
+        pan: tr.default_pan,
+        muted: tr.muted ?? false,
+        solo: false,
+      };
+      snapshot[tr.id] = Boolean(cur.muted);
+      nextMix[tr.id] = { ...cur, muted: true };
+      mutesByTrackId[tr.id] = true;
+    }
+    return { nextMix, mutesByTrackId, nextSnapshot: snapshot, muting: true };
+  }
+
+  const canRestoreSnapshot =
+    prevSnapshot !== null && vsTracks.some((tr) => prevSnapshot[tr.id] === false);
+  for (const tr of vsTracks) {
+    const cur = currentMix[tr.id] ?? {
+      volume: tr.default_volume,
+      pan: tr.default_pan,
+      muted: tr.muted ?? false,
+      solo: false,
+    };
+    const nextMuted = canRestoreSnapshot ? Boolean(prevSnapshot![tr.id]) : false;
+    nextMix[tr.id] = { ...cur, muted: nextMuted };
+    mutesByTrackId[tr.id] = nextMuted;
+  }
+  return { nextMix, mutesByTrackId, nextSnapshot: null, muting: false };
+}

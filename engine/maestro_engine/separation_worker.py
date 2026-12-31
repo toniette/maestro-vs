@@ -63,13 +63,17 @@ class _JsonLogHandler(logging.Handler):
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Isolated MaestroVS audio-separator worker subprocess")
-    parser.add_argument("--input", required=True, help="Canonical input WAV path")
-    parser.add_argument("--output-dir", required=True, help="Directory where separated WAV stems are written")
+    parser.add_argument("--input", required=False, default="", help="Canonical input WAV path")
+    parser.add_argument("--output-dir", required=False, default="", help="Directory where separated WAV stems are written")
     parser.add_argument("--model", required=True, help="audio-separator model checkpoint filename")
     parser.add_argument("--models-dir", required=True, help="Persistent model cache directory")
     parser.add_argument("--threads", type=int, default=min(8, os.cpu_count() or 4))
     parser.add_argument("--sample-rate", type=int, default=44100)
+    parser.add_argument("--prefetch-only", action="store_true", help="Download/verify model files and exit without separating")
     args = parser.parse_args()
+
+    if not args.prefetch_only and (not args.input or not args.output_dir):
+        parser.error("--input and --output-dir are required unless --prefetch-only is set")
 
     threads = max(1, int(args.threads))
     os.environ["OMP_NUM_THREADS"] = str(threads)
@@ -82,7 +86,7 @@ def main() -> int:
 
     models_dir = Path(args.models_dir)
     models_dir.mkdir(parents=True, exist_ok=True)
-    out_dir = Path(args.output_dir)
+    out_dir = Path(args.output_dir) if args.output_dir else models_dir
     out_dir.mkdir(parents=True, exist_ok=True)
 
     try:
@@ -113,7 +117,9 @@ def main() -> int:
     sep_logger.addHandler(handler)
 
     try:
-        model_cached = (models_dir / args.model).exists()
+        from maestro_engine.separation_backends import is_model_cached
+
+        model_cached = is_model_cached(args.model, models_dir)
         _emit({
             "event": "stage",
             "sub_stage": "loading_model" if model_cached else "downloading_model",
@@ -121,7 +127,7 @@ def main() -> int:
             "detail": (
                 f"Carregando {args.model} ({device.upper()})..."
                 if model_cached
-                else f"Baixando checkpoint único {args.model} para {models_dir}..."
+                else f"Baixando recursos para {args.model} em {models_dir}..."
             ),
         })
 
@@ -136,6 +142,17 @@ def main() -> int:
             use_soundfile=True,
         )
         sep.load_model(model_filename=args.model)
+
+        if args.prefetch_only:
+            if not is_model_cached(args.model, models_dir):
+                _emit({
+                    "event": "error",
+                    "code": "download_error",
+                    "message": f"Arquivos obrigatórios de {args.model} ausentes ou incompletos após download.",
+                })
+                return 1
+            _emit({"event": "done", "device": device, "files": []})
+            return 0
 
         _emit({
             "event": "stage",

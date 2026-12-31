@@ -1,4 +1,5 @@
 import React from "react";
+import { SlidersHorizontal } from "lucide-react";
 import type { MultitrackAudioEngine } from "../audio/MultitrackAudioEngine";
 import type { AppMode, RegenciaSourceMode, StemTrackInfo, TrackMixState } from "../types";
 import { formatPanLabel, getShortTrackName } from "../uiLabels";
@@ -23,6 +24,8 @@ interface TrackHeaderProps {
   mix: TrackMixState;
   engine?: MultitrackAudioEngine | null;
   hasOverride?: boolean;
+  hasTreatmentActive?: boolean;
+  onOpenTreatment?: (trackId: string) => void;
   hasOriginalRegencia?: boolean;
   activeRegenciaSource?: RegenciaSourceMode;
   onChangeRegenciaSource?: (source: RegenciaSourceMode) => void;
@@ -38,6 +41,8 @@ export const TrackHeader: React.FC<TrackHeaderProps> = ({
   mix,
   engine = null,
   hasOverride = false,
+  hasTreatmentActive = false,
+  onOpenTreatment,
   hasOriginalRegencia = false,
   activeRegenciaSource = "generated",
   onChangeRegenciaSource,
@@ -47,7 +52,7 @@ export const TrackHeader: React.FC<TrackHeaderProps> = ({
 }) => {
   const isShow = mode === "show";
   const hideSolo = isShow && isPlaying;
-  const disableInlineEdit = isShow && isPlaying;
+  const disableInlineEdit = false;
   const displayName = getShortTrackName(track.id, track.name);
   const volumeDb = linearToTrackDb(mix.volume);
 
@@ -62,6 +67,11 @@ export const TrackHeader: React.FC<TrackHeaderProps> = ({
               {displayName}
             </span>
             {hasOverride && <span className="override-dot" title="Ajuste próprio desta música" />}
+            {isShow && track.category !== "guide" && hasTreatmentActive && (
+              <span className="track-tag active" title="Tratamento ativo nesta faixa">
+                Tratado
+              </span>
+            )}
             {track.id === "regencia" && hasOriginalRegencia && onChangeRegenciaSource ? (
               <div className="regencia-source-toggle" role="group" aria-label="Origem da Regência">
                 <button
@@ -87,6 +97,20 @@ export const TrackHeader: React.FC<TrackHeaderProps> = ({
           </div>
 
           <div className="ms-group">
+            {!isShow && track.category !== "guide" && onOpenTreatment && (
+              <button
+                type="button"
+                className={`ms-btn ${hasTreatmentActive ? "solo-on" : ""}`}
+                onClick={(e) => {
+                  e.currentTarget.blur();
+                  onOpenTreatment(track.id);
+                }}
+                title={`Tratamento da faixa (${displayName})`}
+                aria-label={`Tratamento da faixa (${displayName})`}
+              >
+                <SlidersHorizontal size={11} />
+              </button>
+            )}
             <button
               type="button"
               className={`ms-btn ${isShow ? "stage-mute" : ""} ${mix.muted ? "mute-on" : ""}`}

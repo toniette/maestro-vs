@@ -6,6 +6,7 @@ import type {
   ClickSubdivision,
   ExportRequest,
   ExportResponse,
+  MasterChainSettings,
   ProjectMap,
   TrackMixState,
   TrimSettings,
@@ -27,6 +28,7 @@ interface ExportInspectorProps {
   lastExport: ExportResponse | null;
   globalTrackTrimDb?: number;
   showVsTrimDb?: number;
+  showMasterChain?: MasterChainSettings | null;
   onChangeGlobalTrackTrimDb?: (db: number) => void;
   onChangeClickSettings: (s: ClickSettings) => void;
   onChangeTrimSettings: (t: TrimSettings) => void;
@@ -50,6 +52,7 @@ export const ExportInspector: React.FC<ExportInspectorProps> = ({
   lastExport,
   globalTrackTrimDb = -6,
   showVsTrimDb = 0,
+  showMasterChain = null,
   onChangeGlobalTrackTrimDb,
   onChangeClickSettings,
   onChangeTrimSettings,
@@ -65,6 +68,10 @@ export const ExportInspector: React.FC<ExportInspectorProps> = ({
   const [includeVsMix, setIncludeVsMix] = useState<boolean>(true);
   const [excludeVocalsFromMix, setExcludeVocalsFromMix] = useState<boolean>(true);
   const [applyShowTrimOnExport, setApplyShowTrimOnExport] = useState<boolean>(false);
+  const [applyTrackDspOnExport, setApplyTrackDspOnExport] = useState<boolean>(true);
+  const [applyShowMasterOnExport, setApplyShowMasterOnExport] = useState<boolean>(
+    Boolean(showMasterChain?.enabled)
+  );
   const trackIdsKey = project.tracks.map((t) => t.id).join(",");
   const hasVocalsTrack = project.tracks.some((t) => t.id === "vocals");
   const isSingleMusicTrack = project.import_mode === "single_unseparated";
@@ -96,10 +103,11 @@ export const ExportInspector: React.FC<ExportInspectorProps> = ({
       if (!outputDir) return;
     }
 
+    // Keep track_gains strictly as per-track fader volume (post-treatment)
+    // and pass globalTrackTrimDb separately via global_trim_db
     const gains: Record<string, number> = {};
-    const globalTrimLinear = globalTrackTrimDb === 0 ? 1.0 : Math.pow(10, globalTrackTrimDb / 20);
     for (const [k, st] of Object.entries(mixStates)) {
-      gains[k] = st.muted ? 0.0 : st.volume * globalTrimLinear;
+      gains[k] = st.muted ? 0.0 : st.volume;
     }
 
     onExport({
@@ -114,6 +122,10 @@ export const ExportInspector: React.FC<ExportInspectorProps> = ({
       exclude_vocals_from_vs_mix: excludeVocalsFromMix,
       track_gains: gains,
       vs_trim_db: applyShowTrimOnExport ? showVsTrimDb : 0,
+      global_trim_db: globalTrackTrimDb,
+      apply_track_dsp: applyTrackDspOnExport,
+      show_master_chain:
+        applyShowMasterOnExport && showMasterChain?.enabled ? showMasterChain : null,
       as_zip: !outputDir,
     });
   };
@@ -321,6 +333,24 @@ export const ExportInspector: React.FC<ExportInspectorProps> = ({
                 type="checkbox"
                 checked={excludeVocalsFromMix}
                 onChange={(e) => setExcludeVocalsFromMix(e.target.checked)}
+              />
+            </label>
+          )}
+          <label className="checkbox-row">
+            <span>Aplicar tratamento das faixas na exportação</span>
+            <input
+              type="checkbox"
+              checked={applyTrackDspOnExport}
+              onChange={(e) => setApplyTrackDspOnExport(e.target.checked)}
+            />
+          </label>
+          {showMasterChain?.enabled && (
+            <label className="checkbox-row">
+              <span>Aplicar Master do Show apenas em 10_VS_Mix_Sem_Click.wav</span>
+              <input
+                type="checkbox"
+                checked={applyShowMasterOnExport}
+                onChange={(e) => setApplyShowMasterOnExport(e.target.checked)}
               />
             </label>
           )}

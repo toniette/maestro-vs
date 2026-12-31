@@ -1,7 +1,48 @@
-import type { StemTrackInfo, TrackMixState } from "../types";
+import type { MasterChainSettings, StageOutputMode, StemTrackInfo, TrackDspSettings, TrackMixState } from "../types";
 import { trackWavUrl } from "../api";
+import { DSP_ABI_VERSION } from "../generated/dspContract";
+import {
+  computeTrackReverbSendLinear,
+  masterChainToFloat64Array,
+  MUSICAL_DSP_TRACK_IDS,
+  trackDspToFloat64Array,
+} from "../utils/dspParams";
+import { CHANNEL_STRIP_PROCESSOR_NAME } from "./channelStripWorklet";
+import { loadDspWorklets, type DspWorkletLoadResult } from "./dspWorklets";
+import { INTEGER_DELAY_PROCESSOR_NAME } from "./integerDelayWorklet";
+import { MASTER_BUS_PROCESSOR_NAME } from "./masterBusWorklet";
 import { createMeterWorkletBlobUrl, METER_PROCESSOR_NAME } from "./meterWorklet";
 import type { ScheduledRegenciaClip } from "./regenciaScheduler";
+
+export interface TrackDspMeters {
+  gateOpen: number;
+  gateGrDb: number;
+  compGrDb: number;
+  reverbSend: number;
+}
+
+export interface MasterDspMeters {
+  lowGrDb: number;
+  midGrDb: number;
+  highGrDb: number;
+  limiterGrDb: number;
+  outputTpDbtp: number;
+  busCompGrDb: number;
+}
+
+interface StageRouterNodes {
+  mSplit: ChannelSplitterNode;
+  mLL: GainNode;
+  mRL: GainNode;
+  mLR: GainNode;
+  mRR: GainNode;
+  gSplit: ChannelSplitterNode;
+  gLL: GainNode;
+  gRL: GainNode;
+  gLR: GainNode;
+  gRR: GainNode;
+  merger: ChannelMergerNode;
+}
 
 export interface MeterReading {
   peakL: number;
@@ -105,6 +146,28 @@ export interface PanMatrixGains {
  * - pan = -1 -> folds (L+R)/2 into Left and silences Right (0 dB on dual-mono guides, zero +6 dB clip)
  * - pan = +1 -> folds (L+R)/2 into Right and silences Left
  */
+export function computeStageRouterMatrix(mode: StageOutputMode): {
+  music: PanMatrixGains;
+  guide: PanMatrixGains;
+} {
+  if (mode === "split_lr_guides_left") {
+    return {
+      guide: { ll: 0.5, rl: 0.5, lr: 0, rr: 0 },
+      music: { ll: 0, rl: 0, lr: 0.5, rr: 0.5 },
+    };
+  }
+  if (mode === "split_lr_guides_right") {
+    return {
+      music: { ll: 0.5, rl: 0.5, lr: 0, rr: 0 },
+      guide: { ll: 0, rl: 0, lr: 0.5, rr: 0.5 },
+    };
+  }
+  return {
+    music: { ll: 1, rl: 0, lr: 0, rr: 1 },
+    guide: { ll: 1, rl: 0, lr: 0, rr: 1 },
+  };
+}
+
 export function computePanMatrix(pan: number): PanMatrixGains {
   const p = Math.max(-1, Math.min(1, Number.isFinite(pan) ? pan : 0));
   if (p === 0) {
@@ -146,6 +209,8 @@ interface PanMatrixNodes {
 interface LoadedTrack {
   buffer: AudioBuffer;
   gainNode: GainNode;
+  inputNode?: AudioNode;
+  roomSendGain?: GainNode;
   pan: PanMatrixNodes;
   meterTap?: MeterTap;
   source?: AudioBufferSourceNode;
@@ -225,13 +290,37 @@ function downmixToMonoBuffer(ctx: AudioContext, buf: AudioBuffer): AudioBuffer {
 export class MultitrackAudioEngine {
   private ctx: AudioContext | null = null;
   private musicBusGain: GainNode | null = null;
+  private musicGlobalTrimGain: GainNode | null = null;
   private musicPanicGain: GainNode | null = null;
   private masterGain: GainNode | null = null;
   private previewFadeGain: GainNode | null = null;
-  private masterSafetyLimiter: DynamicsCompressorNode | null = null;
   private guideBusGain: GainNode | null = null;
   private guidePanicGain: GainNode | null = null;
-  private guideSafetyLimiter: DynamicsCompressorNode | null = null;
+  private stageRouter: StageRouterNodes | null = null;
+  private stageOutputMode: StageOutputMode = "stereo";
+
+  // Persistent Phase 2 DSP pool (7 musical strips, 1 master bus, 1 integer guide delay, 1 shared room bus)
+  private dspInitPromise: Promise<void> | null = null;
+  private dspReady = false;
+  private dspWasmBytes: ArrayBuffer | null = null;
+  private dspRoomIr: { left: Float32Array; right: Float32Array } | null = null;
+  private dspLatencySamples = 132;
+  private dspStripPool: Map<string, AudioWorkletNode> = new Map();
+  private dspMasterNode: AudioWorkletNode | null = null;
+  private guideDelayNode: AudioWorkletNode | null = null;
+  private sharedRoomInput: GainNode | null = null;
+  private sharedRoomConvolver: ConvolverNode | null = null;
+  private trackDspMap: Record<string, TrackDspSettings> = {};
+  private masterChain: MasterChainSettings | null = null;
+  private trackDspMeters: Map<string, TrackDspMeters> = new Map();
+  private masterDspMeters: MasterDspMeters = {
+    lowGrDb: 0,
+    midGrDb: 0,
+    highGrDb: 0,
+    limiterGrDb: 0,
+    outputTpDbtp: -96,
+    busCompGrDb: 0,
+  };
   private guideVolume = readStoredGuideVolume();
   private songLoudnessTrimDb = 0;
   private songLoudnessTrimLinear = 1.0;
@@ -264,7 +353,12 @@ export class MultitrackAudioEngine {
   private regenciaSparseEnabled = false;
   private regenciaSourceMode: "generated" | "original" = "generated";
   private regenciaOriginalBuffer: AudioBuffer | null = null;
-  private activeRegenciaClipNodes: Array<{ src: AudioBufferSourceNode; gain: GainNode }> = [];
+  private activeRegenciaClipNodes: Array<{
+    src: AudioBufferSourceNode;
+    gain: GainNode;
+    dedupKey: string;
+    clipSig: string;
+  }> = [];
   private activePreviewNodes: Array<{ src: AudioBufferSourceNode; gain: GainNode }> = [];
 
   private activeProjectId: string | null = null;
@@ -330,7 +424,9 @@ export class MultitrackAudioEngine {
       };
 
       const musicBus = this.ctx.createGain();
-      musicBus.gain.value = 1.0;
+      musicBus.gain.value = this.songLoudnessTrimLinear;
+      const musicGlobalTrim = this.ctx.createGain();
+      musicGlobalTrim.gain.value = this.globalTrackTrimLinear;
       const musicPanic = this.ctx.createGain();
       musicPanic.gain.value = 1.0;
       this.masterGain = this.ctx.createGain();
@@ -338,45 +434,34 @@ export class MultitrackAudioEngine {
 
       const previewGain = this.ctx.createGain();
       previewGain.gain.value = 1.0;
-      musicBus.connect(musicPanic);
+      // musicBus (songLoudnessTrim) -> [MasterBusWorklet spliced on init] -> musicGlobalTrim -> musicPanic -> masterGain -> previewGain
+      musicBus.connect(musicGlobalTrim);
+      musicGlobalTrim.connect(musicPanic);
       musicPanic.connect(this.masterGain);
       this.masterGain.connect(previewGain);
       this.musicBusGain = musicBus;
+      this.musicGlobalTrimGain = musicGlobalTrim;
       this.musicPanicGain = musicPanic;
       this.previewFadeGain = previewGain;
+
+      const sharedRoom = this.ctx.createGain();
+      sharedRoom.gain.value = 1.0;
+      sharedRoom.channelCount = 2;
+      sharedRoom.channelCountMode = "explicit";
+      sharedRoom.channelInterpretation = "speakers";
+      this.sharedRoomInput = sharedRoom;
 
       const guideBus = this.ctx.createGain();
       guideBus.gain.value = this.guideVolume;
       const guidePanic = this.ctx.createGain();
       guidePanic.gain.value = 1.0;
+      // guideBus -> [IntegerDelayWorklet(L_master, zero-lookahead clamp) spliced on init] -> guidePanic
       guideBus.connect(guidePanic);
       this.guideBusGain = guideBus;
       this.guidePanicGain = guidePanic;
 
-      if (typeof this.ctx.createDynamicsCompressor === "function") {
-        const limiter = this.ctx.createDynamicsCompressor();
-        limiter.threshold.value = -0.5;
-        limiter.knee.value = 0;
-        limiter.ratio.value = 20;
-        limiter.attack.value = 0.001;
-        limiter.release.value = 0.05;
-        previewGain.connect(limiter);
-        limiter.connect(this.ctx.destination);
-        this.masterSafetyLimiter = limiter;
-
-        const gLimiter = this.ctx.createDynamicsCompressor();
-        gLimiter.threshold.value = -0.5;
-        gLimiter.knee.value = 0;
-        gLimiter.ratio.value = 20;
-        gLimiter.attack.value = 0.001;
-        gLimiter.release.value = 0.05;
-        guidePanic.connect(gLimiter);
-        gLimiter.connect(this.ctx.destination);
-        this.guideSafetyLimiter = gLimiter;
-      } else {
-        previewGain.connect(this.ctx.destination);
-        guidePanic.connect(this.ctx.destination);
-      }
+      this.stageRouter = this.createStageOutputRouter(this.ctx, previewGain, guidePanic);
+      this.applyStageOutputMode();
 
       this.silentSinkGain = this.ctx.createGain();
       this.silentSinkGain.gain.value = 0;
@@ -384,6 +469,7 @@ export class MultitrackAudioEngine {
 
       this.masterMeterTap = this.createMeterTap(this.ctx, this.masterGain, true);
       void this.initMeterWorklet(this.ctx);
+      this.dspInitPromise = this.initDspPool(this.ctx);
 
       try {
         const storedOut = typeof localStorage !== "undefined" ? localStorage.getItem(AUDIO_OUTPUT_STORAGE_KEY) : null;
@@ -997,7 +1083,7 @@ export class MultitrackAudioEngine {
       regTrack.source = src;
       regTrack.fadeGain = fadeGain;
     } else if (this.regenciaSparseEnabled) {
-      this.scheduleSparseRegenciaFrom(this.ctx, swapAt, offsetAtSwap);
+      this.scheduleSparseRegenciaFrom(this.ctx, swapAt, offsetAtSwap, offsetAtSwap + LOOKAHEAD_SEC);
     } else {
       if (regTrack.isSparsePlaceholder || offsetAtSwap >= regTrack.buffer.duration) return;
       const src = this.ctx.createBufferSource();
@@ -1010,6 +1096,43 @@ export class MultitrackAudioEngine {
       src.start(swapAt, offsetAtSwap);
       regTrack.source = src;
       regTrack.fadeGain = fadeGain;
+    }
+  }
+
+  private getRegenciaClipKeys(
+    clip: ScheduledRegenciaClip,
+    volumeScale = this.regenciaVolumeScale
+  ): { dedupKey: string; clipSig: string } {
+    const dedupKey = `${clip.phrase_key}@${clip.start_sec.toFixed(4)}@${clip.cue_id ?? ""}`;
+    const targetGain = Math.min(1.2, clip.gain * volumeScale);
+    const clipSig = `${dedupKey}@${clip.max_duration_sec.toFixed(4)}@${targetGain.toFixed(4)}`;
+    return { dedupKey, clipSig };
+  }
+
+  private fadeOutSingleRegenciaClip(
+    node: { src: AudioBufferSourceNode; gain: GainNode },
+    atTime: number
+  ): void {
+    try {
+      node.src.onended = () => {
+        try {
+          node.src.disconnect();
+          node.gain.disconnect();
+        } catch {
+          // ignore
+        }
+      };
+      node.gain.gain.cancelScheduledValues(atTime);
+      node.gain.gain.setValueAtTime(node.gain.gain.value, atTime);
+      node.gain.gain.linearRampToValueAtTime(0.0, atTime + 0.005);
+      node.src.stop(atTime + 0.006);
+    } catch {
+      try {
+        node.src.disconnect();
+        node.gain.disconnect();
+      } catch {
+        // ignore
+      }
     }
   }
 
@@ -1068,36 +1191,29 @@ export class MultitrackAudioEngine {
       regTrack.fadeGain = undefined;
     }
 
-    // Fade out previously scheduled sparse clips and reschedule cleanly
-    this.fadeOutActiveRegenciaClips(swapAt);
-    this.scheduleSparseRegenciaFrom(this.ctx, swapAt, offsetAtSwap);
+    // Reconcile active sparse clips: keep unchanged in-flight clips, fade out only removed/changed ones
+    const nextSigs = new Set(
+      schedule.map((clip) => this.getRegenciaClipKeys(clip, this.regenciaVolumeScale).clipSig)
+    );
+    const prev = this.activeRegenciaClipNodes.splice(0, this.activeRegenciaClipNodes.length);
+    this.scheduledClipKeys.clear();
+    for (const node of prev) {
+      if (nextSigs.has(node.clipSig)) {
+        this.activeRegenciaClipNodes.push(node);
+        this.scheduledClipKeys.add(node.dedupKey);
+      } else {
+        this.fadeOutSingleRegenciaClip(node, swapAt);
+      }
+    }
+
+    this.scheduleSparseRegenciaFrom(this.ctx, swapAt, offsetAtSwap, offsetAtSwap + LOOKAHEAD_SEC);
   }
 
   private fadeOutActiveRegenciaClips(atTime: number): void {
     this.scheduledClipKeys.clear();
     const prev = this.activeRegenciaClipNodes.splice(0, this.activeRegenciaClipNodes.length);
     for (const node of prev) {
-      try {
-        node.src.onended = () => {
-          try {
-            node.src.disconnect();
-            node.gain.disconnect();
-          } catch {
-            // ignore
-          }
-        };
-        node.gain.gain.cancelScheduledValues(atTime);
-        node.gain.gain.setValueAtTime(node.gain.gain.value, atTime);
-        node.gain.gain.linearRampToValueAtTime(0.0, atTime + 0.005);
-        node.src.stop(atTime + 0.006);
-      } catch {
-        try {
-          node.src.disconnect();
-          node.gain.disconnect();
-        } catch {
-          // ignore
-        }
-      }
+      this.fadeOutSingleRegenciaClip(node, atTime);
     }
   }
 
@@ -1108,12 +1224,14 @@ export class MultitrackAudioEngine {
     windowEndOffset?: number
   ): void {
     const regTrack = this.ensureRegenciaTrackNode(ctx);
+    const effectiveScheduleAt = Math.max(scheduleAt, ctx.currentTime);
+    const effectiveOffset = offset + (effectiveScheduleAt - scheduleAt);
     const endLimit = windowEndOffset !== undefined ? windowEndOffset : Number.POSITIVE_INFINITY;
     const loopCap = this.loopEnabled && !this.loopExiting && this.loopEndSec > this.loopStartSec
       ? this.loopEndSec - 0.01
       : Number.POSITIVE_INFINITY;
     for (const clip of this.regenciaSchedule) {
-      const dedupKey = `${clip.phrase_key}@${clip.start_sec.toFixed(4)}@${clip.cue_id ?? ""}`;
+      const { dedupKey, clipSig } = this.getRegenciaClipKeys(clip);
       if (this.scheduledClipKeys.has(dedupKey)) continue;
       if (clip.start_sec >= endLimit) continue;
       if (clip.start_sec >= loopCap) continue;
@@ -1122,7 +1240,7 @@ export class MultitrackAudioEngine {
       const clipDur = Math.min(buf.duration, clip.max_duration_sec);
       if (clipDur <= 0.005) continue;
       const clipEnd = Math.min(clip.start_sec + clipDur, loopCap);
-      if (clipEnd <= offset + 0.005) continue;
+      if (clipEnd <= effectiveOffset + 0.005) continue;
 
       this.scheduledClipKeys.add(dedupKey);
       const gain = ctx.createGain();
@@ -1133,7 +1251,7 @@ export class MultitrackAudioEngine {
       src.connect(gain);
       gain.connect(regTrack.gainNode);
 
-      const entry = { src, gain };
+      const entry = { src, gain, dedupKey, clipSig };
       src.onended = () => {
         const idx = this.activeRegenciaClipNodes.indexOf(entry);
         if (idx >= 0) this.activeRegenciaClipNodes.splice(idx, 1);
@@ -1145,9 +1263,15 @@ export class MultitrackAudioEngine {
         }
       };
 
-      const startWhen = clip.start_sec < offset ? scheduleAt : scheduleAt + (clip.start_sec - offset);
-      const playOffset = clip.start_sec < offset ? offset - clip.start_sec : 0;
-      const playDur = Math.max(0.001, clip.start_sec < offset ? clipEnd - offset : clipEnd - clip.start_sec);
+      const startWhen =
+        clip.start_sec < effectiveOffset
+          ? effectiveScheduleAt
+          : effectiveScheduleAt + (clip.start_sec - effectiveOffset);
+      const playOffset = clip.start_sec < effectiveOffset ? effectiveOffset - clip.start_sec : 0;
+      const playDur = Math.max(
+        0.001,
+        clip.start_sec < effectiveOffset ? clipEnd - effectiveOffset : clipEnd - clip.start_sec
+      );
       gain.gain.setValueAtTime(targetGain, startWhen);
       if (truncated && playDur > 0.004) {
         const fadeSec = Math.min(0.010, playDur * 0.4);
@@ -1175,6 +1299,279 @@ export class MultitrackAudioEngine {
     }
   }
 
+  private createStageOutputRouter(
+    ctx: AudioContext,
+    musicSrc: AudioNode,
+    guideSrc: AudioNode
+  ): StageRouterNodes {
+    const mSplit = ctx.createChannelSplitter(2);
+    const mLL = ctx.createGain();
+    const mRL = ctx.createGain();
+    const mLR = ctx.createGain();
+    const mRR = ctx.createGain();
+    const gSplit = ctx.createChannelSplitter(2);
+    const gLL = ctx.createGain();
+    const gRL = ctx.createGain();
+    const gLR = ctx.createGain();
+    const gRR = ctx.createGain();
+    const merger = ctx.createChannelMerger(2);
+
+    musicSrc.connect(mSplit);
+    mSplit.connect(mLL, 0);
+    mSplit.connect(mRL, 1);
+    mSplit.connect(mLR, 0);
+    mSplit.connect(mRR, 1);
+    mLL.connect(merger, 0, 0);
+    mRL.connect(merger, 0, 0);
+    mLR.connect(merger, 0, 1);
+    mRR.connect(merger, 0, 1);
+
+    guideSrc.connect(gSplit);
+    gSplit.connect(gLL, 0);
+    gSplit.connect(gRL, 1);
+    gSplit.connect(gLR, 0);
+    gSplit.connect(gRR, 1);
+    gLL.connect(merger, 0, 0);
+    gRL.connect(merger, 0, 0);
+    gLR.connect(merger, 0, 1);
+    gRR.connect(merger, 0, 1);
+
+    merger.connect(ctx.destination);
+    return { mSplit, mLL, mRL, mLR, mRR, gSplit, gLL, gRL, gLR, gRR, merger };
+  }
+
+  private applyStageOutputMode(): void {
+    const r = this.stageRouter;
+    const ctx = this.ctx;
+    if (!r || !ctx) return;
+    const m = computeStageRouterMatrix(this.stageOutputMode);
+    setParamSmooth(r.mLL.gain, m.music.ll, ctx, 0.008);
+    setParamSmooth(r.mRL.gain, m.music.rl, ctx, 0.008);
+    setParamSmooth(r.mLR.gain, m.music.lr, ctx, 0.008);
+    setParamSmooth(r.mRR.gain, m.music.rr, ctx, 0.008);
+    setParamSmooth(r.gLL.gain, m.guide.ll, ctx, 0.008);
+    setParamSmooth(r.gRL.gain, m.guide.rl, ctx, 0.008);
+    setParamSmooth(r.gLR.gain, m.guide.lr, ctx, 0.008);
+    setParamSmooth(r.gRR.gain, m.guide.rr, ctx, 0.008);
+  }
+
+  private async initDspPool(ctx: AudioContext): Promise<void> {
+    const res: DspWorkletLoadResult = await loadDspWorklets(ctx);
+    if (!res.ready || !res.wasmBytes || this.ctx !== ctx) return;
+    this.dspWasmBytes = res.wasmBytes;
+    this.dspRoomIr = res.roomIr;
+    this.dspLatencySamples = res.latencySamples;
+
+    try {
+      // 1) Persistent 7 musical WASM channel strips (guides never allocate WASM strips)
+      for (const id of MUSICAL_DSP_TRACK_IDS) {
+        const node = new AudioWorkletNode(ctx, CHANNEL_STRIP_PROCESSOR_NAME, {
+          numberOfInputs: 1,
+          numberOfOutputs: 1,
+          outputChannelCount: [2],
+          channelCount: 2,
+          channelCountMode: "explicit",
+        });
+        node.port.onmessage = (ev) => {
+          const msg = ev.data;
+          if (!msg) return;
+          if (msg.type === "meters") {
+            this.trackDspMeters.set(id, {
+              gateOpen: Number(msg.gateOpen ?? 1),
+              gateGrDb: Number(msg.gateGrDb ?? 0),
+              compGrDb: Number(msg.compGrDb ?? 0),
+              reverbSend: Number(msg.reverbSend ?? 0),
+            });
+          } else if (msg.type === "error") {
+            console.error(`[AudioWorklet:${id}]`, msg.message, msg.code ?? "");
+          }
+        };
+        const wasmCopy = res.wasmBytes.slice(0);
+        node.port.postMessage({ type: "init-wasm", wasmBytes: wasmCopy, abiVersion: DSP_ABI_VERSION }, [wasmCopy]);
+        node.port.postMessage({ type: "set-params", params: trackDspToFloat64Array(this.trackDspMap[id], id) });
+        this.dspStripPool.set(id, node);
+      }
+
+      // 2) MasterBusWorklet spliced between musicBusGain and musicGlobalTrimGain
+      const masterNode = new AudioWorkletNode(ctx, MASTER_BUS_PROCESSOR_NAME, {
+        numberOfInputs: 1,
+        numberOfOutputs: 1,
+        outputChannelCount: [2],
+        channelCount: 2,
+        channelCountMode: "explicit",
+      });
+      masterNode.port.onmessage = (ev) => {
+        const msg = ev.data;
+        if (!msg) return;
+        if (msg.type === "ready" && typeof msg.latencySamples === "number") {
+          this.dspLatencySamples = msg.latencySamples;
+        } else if (msg.type === "meters") {
+          this.masterDspMeters = {
+            lowGrDb: Number(msg.lowGrDb ?? 0),
+            midGrDb: Number(msg.midGrDb ?? 0),
+            highGrDb: Number(msg.highGrDb ?? 0),
+            limiterGrDb: Number(msg.limiterGrDb ?? 0),
+            outputTpDbtp: Number(msg.outputTpDbtp ?? -96),
+            busCompGrDb: Number(msg.busCompGrDb ?? 0),
+          };
+        } else if (msg.type === "error") {
+          console.error("[AudioWorklet:master]", msg.message, msg.code ?? "");
+        }
+      };
+      const mWasm = res.wasmBytes.slice(0);
+      masterNode.port.postMessage({ type: "init-wasm", wasmBytes: mWasm, abiVersion: DSP_ABI_VERSION }, [mWasm]);
+      masterNode.port.postMessage({ type: "set-params", params: masterChainToFloat64Array(this.masterChain) });
+      this.dspMasterNode = masterNode;
+
+      if (this.musicBusGain && this.musicGlobalTrimGain) {
+        try { this.musicBusGain.disconnect(this.musicGlobalTrimGain); } catch { /* ignore */ }
+        this.musicBusGain.connect(masterNode);
+        masterNode.connect(this.musicGlobalTrimGain);
+      }
+
+      // 3) IntegerDelayWorklet(L_master, zero-lookahead clamp) on guideBus
+      const delayNode = new AudioWorkletNode(ctx, INTEGER_DELAY_PROCESSOR_NAME, {
+        numberOfInputs: 1,
+        numberOfOutputs: 1,
+        outputChannelCount: [2],
+        channelCount: 2,
+        channelCountMode: "explicit",
+        processorOptions: { delaySamples: res.latencySamples, clamp: true, ceiling: 0.995 },
+      });
+      this.guideDelayNode = delayNode;
+      if (this.guideBusGain && this.guidePanicGain) {
+        try { this.guideBusGain.disconnect(this.guidePanicGain); } catch { /* ignore */ }
+        this.guideBusGain.connect(delayNode);
+        delayNode.connect(this.guidePanicGain);
+      }
+
+      // 4) Shared deterministic stereo room bus (normalize = false)
+      this.rebuildRoomConvolver(ctx);
+
+      // 5) Rewire any already-loaded musical tracks through their pooled strip
+      for (const [id, tr] of this.tracks.entries()) {
+        if (isGuideTrack(id)) continue;
+        const strip = this.dspStripPool.get(id);
+        if (strip) {
+          try { strip.disconnect(); } catch { /* ignore */ }
+          strip.connect(tr.gainNode);
+          tr.inputNode = strip;
+        }
+      }
+
+      this.dspReady = true;
+      this.applyAllMixStates();
+    } catch {
+      this.dspReady = false;
+    }
+  }
+
+  private rebuildRoomConvolver(ctx: AudioContext): void {
+    if (!this.sharedRoomInput || !this.musicBusGain || !this.dspRoomIr) return;
+    if (typeof ctx.createConvolver !== "function") return;
+    if (this.sharedRoomConvolver) {
+      try { this.sharedRoomInput.disconnect(this.sharedRoomConvolver); } catch { /* ignore */ }
+      try { this.sharedRoomConvolver.disconnect(); } catch { /* ignore */ }
+      this.sharedRoomConvolver = null;
+    }
+    const ir = this.dspRoomIr;
+    const irBuf = ctx.createBuffer(2, ir.left.length, ctx.sampleRate || 44100);
+    irBuf.getChannelData(0).set(ir.left);
+    irBuf.getChannelData(1).set(ir.right);
+    const conv = ctx.createConvolver();
+    conv.normalize = false;
+    conv.buffer = irBuf;
+    this.sharedRoomInput.connect(conv);
+    conv.connect(this.musicBusGain);
+    this.sharedRoomConvolver = conv;
+  }
+
+  async awaitDspReady(): Promise<void> {
+    if (this.dspInitPromise) {
+      await this.dspInitPromise;
+    }
+  }
+
+  setStageOutputMode(mode: StageOutputMode): void {
+    this.stageOutputMode = mode;
+    this.applyStageOutputMode();
+  }
+
+  getStageOutputMode(): StageOutputMode {
+    return this.stageOutputMode;
+  }
+
+  setTrackDspMap(trackDsp: Record<string, TrackDspSettings>): void {
+    this.trackDspMap = { ...trackDsp };
+    for (const id of MUSICAL_DSP_TRACK_IDS) {
+      const strip = this.dspStripPool.get(id);
+      if (strip) {
+        strip.port.postMessage({ type: "set-params", params: trackDspToFloat64Array(this.trackDspMap[id], id) });
+      }
+      const tr = this.tracks.get(id);
+      if (tr?.roomSendGain && this.ctx) {
+        setParamSmooth(tr.roomSendGain.gain, computeTrackReverbSendLinear(this.trackDspMap[id], id), this.ctx, 0.012);
+      }
+    }
+  }
+
+  setTrackDsp(trackId: string, cfg: TrackDspSettings): void {
+    if (isGuideTrack(trackId)) return;
+    this.trackDspMap = { ...this.trackDspMap, [trackId]: cfg };
+    const strip = this.dspStripPool.get(trackId);
+    if (strip) {
+      strip.port.postMessage({ type: "set-params", params: trackDspToFloat64Array(cfg, trackId) });
+    }
+    const tr = this.tracks.get(trackId);
+    if (tr?.roomSendGain && this.ctx) {
+      setParamSmooth(tr.roomSendGain.gain, computeTrackReverbSendLinear(cfg, trackId), this.ctx, 0.012);
+    }
+  }
+
+  setMasterChain(cfg: MasterChainSettings | null): void {
+    this.masterChain = cfg;
+    if (this.dspMasterNode) {
+      this.dspMasterNode.port.postMessage({ type: "set-params", params: masterChainToFloat64Array(cfg) });
+    }
+  }
+
+  getTrackDspMeters(trackId: string): TrackDspMeters {
+    return (
+      this.trackDspMeters.get(trackId) ?? {
+        gateOpen: 1,
+        gateGrDb: 0,
+        compGrDb: 0,
+        reverbSend: 0,
+      }
+    );
+  }
+
+  getMasterDspMeters(): MasterDspMeters {
+    return { ...this.masterDspMeters };
+  }
+
+  private wireTrackDspNodes(ctx: AudioContext, trackId: string, gainNode: GainNode): { inputNode?: AudioNode; roomSendGain?: GainNode } {
+    if (isGuideTrack(trackId)) {
+      return {};
+    }
+    let inputNode: AudioNode | undefined;
+    const strip = this.dspStripPool.get(trackId);
+    if (strip) {
+      try { strip.disconnect(); } catch { /* ignore */ }
+      strip.connect(gainNode);
+      inputNode = strip;
+    }
+    // Post-fader room send (taps after tr.gainNode so muted/non-soloed stems send 0.0!)
+    let roomSendGain: GainNode | undefined;
+    if (this.sharedRoomInput) {
+      roomSendGain = ctx.createGain();
+      roomSendGain.gain.value = computeTrackReverbSendLinear(this.trackDspMap[trackId], trackId);
+      gainNode.connect(roomSendGain);
+      roomSendGain.connect(this.sharedRoomInput);
+    }
+    return { inputNode, roomSendGain };
+  }
+
   private disposeActiveTracks(): void {
     this.abortAllHotSwaps();
     this.stopRegenciaClipNodesImmediate();
@@ -1192,12 +1589,21 @@ export class MultitrackAudioEngine {
         }
         this.disposeMeterTap(tr.meterTap);
         tr.meterTap = undefined;
+        if (tr.roomSendGain) {
+          tr.roomSendGain.disconnect();
+          tr.roomSendGain = undefined;
+        }
         tr.gainNode.disconnect();
         this.disposePanMatrix(tr.pan);
       } catch {
         // ignore already disposed nodes
       }
     }
+    for (const strip of this.dspStripPool.values()) {
+      try { strip.disconnect(); } catch { /* ignore */ }
+      strip.port.postMessage({ type: "reset" });
+    }
+    this.guideDelayNode?.port.postMessage({ type: "reset" });
     this.tracks.clear();
     this.activeBytes = 0;
     this.activeProjectId = null;
@@ -1321,15 +1727,19 @@ export class MultitrackAudioEngine {
     const ctx = this.ensureContext();
     this.resetPanicState();
     this.disposeActiveTracks();
+    if (this.dspReady) {
+      this.rebuildRoomConvolver(ctx);
+    }
     this.meterStates.clear();
     this.mixStates = { ...mixStates };
     let totalBytes = 0;
     for (const [id, audioBuf] of buffers.entries()) {
       const gainNode = ctx.createGain();
       const pan = this.createPanMatrix(ctx, gainNode, id);
+      const { inputNode, roomSendGain } = this.wireTrackDspNodes(ctx, id, gainNode);
       const meterTap = this.createMeterTap(ctx, gainNode, false);
       const isSparsePlaceholder = id === "regencia" && audioBuf.length <= 1;
-      this.tracks.set(id, { buffer: audioBuf, gainNode, pan, meterTap, isSparsePlaceholder });
+      this.tracks.set(id, { buffer: audioBuf, gainNode, inputNode, roomSendGain, pan, meterTap, isSparsePlaceholder });
       totalBytes += estimateBufferBytes(audioBuf);
     }
     if (this.regenciaOriginalBuffer) {
@@ -1605,8 +2015,9 @@ export class MultitrackAudioEngine {
     } else {
       const gainNode = ctx.createGain();
       const pan = this.createPanMatrix(ctx, gainNode, trackId);
+      const { inputNode, roomSendGain } = this.wireTrackDspNodes(ctx, trackId, gainNode);
       const meterTap = this.createMeterTap(ctx, gainNode, false);
-      existing = { buffer: audioBuf, gainNode, pan, meterTap };
+      existing = { buffer: audioBuf, gainNode, inputNode, roomSendGain, pan, meterTap };
       this.tracks.set(trackId, existing);
     }
 
@@ -1645,7 +2056,7 @@ export class MultitrackAudioEngine {
       newFade.gain.setValueAtTime(0.0, swapAt);
       newFade.gain.linearRampToValueAtTime(1.0, swapAt + 0.005);
       newSrc.connect(newFade);
-      newFade.connect(existing.gainNode);
+      newFade.connect(existing.inputNode ?? existing.gainNode);
       newSrc.start(swapAt, offsetAtSwap);
       existing.source = newSrc;
       existing.fadeGain = newFade;
@@ -1683,8 +2094,9 @@ export class MultitrackAudioEngine {
       } else {
         const gainNode = ctx.createGain();
         const pan = this.createPanMatrix(ctx, gainNode, id);
+        const { inputNode, roomSendGain } = this.wireTrackDspNodes(ctx, id, gainNode);
         const meterTap = this.createMeterTap(ctx, gainNode, false);
-        existing = { buffer: buf, gainNode, pan, meterTap };
+        existing = { buffer: buf, gainNode, inputNode, roomSendGain, pan, meterTap };
         this.tracks.set(id, existing);
       }
       swapped += 1;
@@ -1980,7 +2392,7 @@ export class MultitrackAudioEngine {
         fg.gain.setValueAtTime(0.0, spliceAt);
         fg.gain.linearRampToValueAtTime(1.0, spliceAt + fadeDur);
         src.connect(fg);
-        fg.connect(tr.gainNode);
+        fg.connect(tr.inputNode ?? tr.gainNode);
         if (id === authKey) {
           src.onended = () => {
             if (myPlayGen !== this.playbackGen || !this.isPlaying || this.loopEnabled) return;
@@ -2048,22 +2460,36 @@ export class MultitrackAudioEngine {
     if (!ctx) return;
     const anySolo = Object.values(this.mixStates).some((m) => m.solo);
 
+    // Gain staging parity:
+    // - songLoudnessTrimLinear sits on musicBusGain (pre-MasterBusWorklet)
+    // - globalTrackTrimLinear sits on musicGlobalTrimGain (post-MasterBusWorklet)
+    // - tr.gainNode carries pure fader/mute/solo so per-track thresholds never shift
+    if (this.musicBusGain) {
+      setParamSmooth(this.musicBusGain.gain, this.songLoudnessTrimLinear, ctx, 0.012);
+    }
+    if (this.musicGlobalTrimGain) {
+      setParamSmooth(this.musicGlobalTrimGain.gain, this.globalTrackTrimLinear, ctx, 0.012);
+    }
+
     for (const [id, tr] of this.tracks.entries()) {
       const st = this.mixStates[id] ?? { volume: 1.0, pan: 0, muted: false, solo: false };
       const audible = !st.muted && (!anySolo || st.solo);
-      const busTrim = isGuideTrack(id) ? 1.0 : this.globalTrackTrimLinear * this.songLoudnessTrimLinear;
-      setParamSmooth(tr.gainNode.gain, audible ? st.volume * busTrim : 0.0, ctx, 0.012);
+      setParamSmooth(tr.gainNode.gain, audible ? st.volume : 0.0, ctx, 0.012);
       const m = computePanMatrix(st.pan);
       setParamSmooth(tr.pan.gainLL.gain, m.ll, ctx, 0.012);
       setParamSmooth(tr.pan.gainRL.gain, m.rl, ctx, 0.012);
       setParamSmooth(tr.pan.gainLR.gain, m.lr, ctx, 0.012);
       setParamSmooth(tr.pan.gainRR.gain, m.rr, ctx, 0.012);
+      if (tr.roomSendGain) {
+        setParamSmooth(tr.roomSendGain.gain, computeTrackReverbSendLinear(this.trackDspMap[id], id), ctx, 0.012);
+      }
     }
   }
 
   async play(fromSec?: number): Promise<void> {
     if (this.tracks.size === 0 || this.durationSec <= 0.05) return;
     const ctx = this.ensureContext();
+    await this.awaitDspReady();
     if (ctx.state === "suspended") {
       await ctx.resume();
     }
@@ -2127,7 +2553,7 @@ export class MultitrackAudioEngine {
       const fadeGain = ctx.createGain();
       fadeGain.gain.value = 1.0;
       src.connect(fadeGain);
-      fadeGain.connect(tr.gainNode);
+      fadeGain.connect(tr.inputNode ?? tr.gainNode);
       if (id === authKey) {
         src.onended = () => {
           if (myPlayGen !== this.playbackGen || !this.isPlaying || this.loopEnabled) return;
@@ -2327,9 +2753,11 @@ export class MultitrackAudioEngine {
         }
       }
 
-      // 3) Lookahead sparse Regência scheduling inside [t, t + LOOKAHEAD_SEC]
+      // 3) Lookahead sparse Regência scheduling inside [anchorOffset, anchorOffset + LOOKAHEAD_SEC]
       if (this.regenciaSparseEnabled && this.regenciaSourceMode !== "original") {
-        this.scheduleSparseRegenciaFrom(this.ctx, this.startCtxTime, this.startOffsetSec, t + LOOKAHEAD_SEC);
+        const anchorCtx = Math.max(this.ctx.currentTime, this.startCtxTime);
+        const anchorOffset = this.startOffsetSec + Math.max(0, anchorCtx - this.startCtxTime);
+        this.scheduleSparseRegenciaFrom(this.ctx, anchorCtx, anchorOffset, anchorOffset + LOOKAHEAD_SEC);
       }
 
       if (t >= this.durationSec - 0.02 && !this.loopEnabled) {
@@ -2361,14 +2789,33 @@ export class MultitrackAudioEngine {
     this.masterMeterTap = null;
     for (const node of [
       this.musicBusGain,
+      this.musicGlobalTrimGain,
       this.musicPanicGain,
       this.masterGain,
       this.previewFadeGain,
-      this.masterSafetyLimiter,
       this.guideBusGain,
       this.guidePanicGain,
-      this.guideSafetyLimiter,
+      this.dspMasterNode,
+      this.guideDelayNode,
+      this.sharedRoomInput,
+      this.sharedRoomConvolver,
       this.silentSinkGain,
+      ...this.dspStripPool.values(),
+      ...(this.stageRouter
+        ? [
+            this.stageRouter.mSplit,
+            this.stageRouter.mLL,
+            this.stageRouter.mRL,
+            this.stageRouter.mLR,
+            this.stageRouter.mRR,
+            this.stageRouter.gSplit,
+            this.stageRouter.gLL,
+            this.stageRouter.gRL,
+            this.stageRouter.gLR,
+            this.stageRouter.gRR,
+            this.stageRouter.merger,
+          ]
+        : []),
     ]) {
       if (node) {
         try {
@@ -2379,13 +2826,20 @@ export class MultitrackAudioEngine {
       }
     }
     this.musicBusGain = null;
+    this.musicGlobalTrimGain = null;
     this.musicPanicGain = null;
     this.masterGain = null;
     this.previewFadeGain = null;
-    this.masterSafetyLimiter = null;
     this.guideBusGain = null;
     this.guidePanicGain = null;
-    this.guideSafetyLimiter = null;
+    this.stageRouter = null;
+    this.dspMasterNode = null;
+    this.guideDelayNode = null;
+    this.sharedRoomInput = null;
+    this.sharedRoomConvolver = null;
+    this.dspStripPool.clear();
+    this.dspReady = false;
+    this.dspInitPromise = null;
     this.silentSinkGain = null;
     if (this.meterWorkletBlobUrl) {
       try {

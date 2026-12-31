@@ -6,9 +6,10 @@
   "author": "MaestroVS",
   "license": "MIT",
   "scripts": {
+    "build:dsp": "python3 scripts/build_dsp.py",
     "dev:engine": "PYTHONPATH=engine engine/.venv/bin/python -m maestro_engine.server",
     "dev:frontend": "npm --prefix frontend run dev",
-    "build:frontend": "npm --prefix frontend run build",
+    "build:frontend": "npm run build:dsp && npm --prefix frontend run build",
     "electron:dev": "node scripts/dev.js",
     "electron:start": "npm run build:frontend && electron .",
     "dist:win": "npm run build:frontend && electron-builder --win",

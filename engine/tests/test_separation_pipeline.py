@@ -205,9 +205,9 @@ def test_schema_v1_migration_in_list_and_load(tmp_path: Path):
     (proj_dir / "project.json").write_text(json.dumps(legacy), encoding="utf-8")
 
     migrated = migrate_project_map(legacy)
-    assert migrated["schema_version"] == 4
+    assert migrated["schema_version"] == 5
     loaded = pipeline.load_project_map("vs_legacy", base_dir=tmp_path / "projects")
-    assert loaded.schema_version == 4
+    assert loaded.schema_version == 5
     assert loaded.separation_engine_used == "htdemucs_6s"
     assert loaded.config.trim.enabled is False
     assert loaded.config.regencia.announce_track_name is False
@@ -257,18 +257,43 @@ def test_reseparate_atomic_preserves_edits_and_rolls_back_on_error(tmp_path: Pat
     assert not (projects_dir / proj.project_id / "staging").exists()
 
     # 2) Mock successful BS-RoFormer cascade -> preserves regions, cues, and muted state
-    def _fake_roformer(canonical_wav_path, target_samples, sr, engine, progress_cb=None, cancel_event=None):
+    seen_work_dirs: list[Path] = []
+    seen_key_stems: list[dict] = []
+    real_detect_key = pipeline.detect_key_from_stems_dict
+
+    def _spy_detect_key(stems_dict, *args, **kwargs):
+        seen_key_stems.append(stems_dict)
+        return real_detect_key(stems_dict, *args, **kwargs)
+
+    monkeypatch.setattr(pipeline, "detect_key_from_stems_dict", _spy_detect_key)
+
+    def _fake_roformer(
+        canonical_wav_path,
+        target_samples,
+        sr,
+        engine,
+        progress_cb=None,
+        cancel_event=None,
+        process_cb=None,
+        work_dir=None,
+    ):
+        assert work_dir is not None
+        seen_work_dirs.append(Path(work_dir))
         stems = {k: np.full((2, target_samples), 0.05 if k != "guitar" else 0.25, dtype=np.float32) for k in CANONICAL_STEMS}
         return SeparationResult(
             stems=stems,
             engine_used=SeparationEngine.BS_ROFORMER_CASCADE.value,
             backend_id="local",
-            models_used=["mock_vocal", "mock_sw"],
+            models_used=["mock_res", "mock_ft", "mock_sw"],
             device="cpu",
-            residual_policy="harmonic_bed_instrumental",
-            harmonic_bed_snr_db=118.5,
-            alignment_lag_samples=0,
+            residual_policy="harmonic_bed_3stage_ft",
+            harmonic_bed_snr_db=16.6,
+            alignment_lag_samples=3,
             separate_sec=0.1,
+            stage_alignment_lags_samples={"stage1": 3, "stage2": 0, "stage3": 0},
+            stage_lag_confidences={"stage1": 0.99, "stage2": 0.99, "stage3": 0.99},
+            stage_pre_residual_snr_db={"stage1": 24.5, "stage2": 23.4, "stage3": 20.1},
+            warnings=[],
         )
 
     monkeypatch.setattr(pipeline, "separate_stems_with_result", _fake_roformer)
@@ -277,6 +302,9 @@ def test_reseparate_atomic_preserves_edits_and_rolls_back_on_error(tmp_path: Pat
         engine=SeparationEngine.BS_ROFORMER_CASCADE,
         base_dir=projects_dir,
     )
+    assert len(seen_work_dirs) == 1
+    assert len(seen_key_stems) == 1
+    assert set(seen_key_stems[0].keys()) == set(CANONICAL_STEMS)
     assert updated.separation_engine_used == "bs_roformer_cascade"
     assert updated.regions[0].name == "Minha Intro Editada"
     if updated.cues:
@@ -284,7 +312,11 @@ def test_reseparate_atomic_preserves_edits_and_rolls_back_on_error(tmp_path: Pat
     drums_track = next(t for t in updated.tracks if t.id == "drums")
     assert drums_track.muted is True
     assert updated.processing_telemetry is not None
-    assert updated.processing_telemetry.harmonic_bed_snr_db == 118.5
+    assert updated.processing_telemetry.harmonic_bed_snr_db == 16.6
+    assert updated.processing_telemetry.alignment_lag_samples == 3
+    assert updated.processing_telemetry.stage_alignment_lags_samples == {"stage1": 3, "stage2": 0, "stage3": 0}
+    assert updated.processing_telemetry.stage_lag_confidences["stage1"] == 0.99
+    assert updated.processing_telemetry.stage_pre_residual_snr_db["stage2"] == 23.4
     assert not (projects_dir / proj.project_id / "staging").exists()
 
 
@@ -444,3 +476,291 @@ def test_steady_live_pocket_locks_linear_grid_and_bypasses_rubberband():
     fitted_beats, fitted_bpm = fit
     assert abs(fitted_bpm - true_bpm) <= 0.15
     assert len(fitted_beats) > 250
+
+
+def test_measure_alignment_lag_with_confidence_active_window_and_rejection():
+    sr = 44100
+    rng = np.random.default_rng(123)
+    # 70 s signal: first 45 s silent (middle is silent!), last 25 s active noise
+    total = sr * 70
+    ref = np.zeros((2, total), dtype=np.float32)
+    ref[:, sr * 45 :] = (0.4 * rng.standard_normal((2, sr * 25))).astype(np.float32)
+    delayed = audio_io.shift_audio_samples(ref, -211)
+
+    lag, conf = audio_io.measure_alignment_lag_with_confidence(ref, delayed, max_lag_samples=1024, sr=sr)
+    assert lag == 211
+    assert conf >= 0.95
+
+    # Uncorrelated noise must produce low confidence (< 0.7)
+    noise_a = (0.3 * rng.standard_normal((2, sr * 4))).astype(np.float32)
+    noise_b = (0.3 * rng.standard_normal((2, sr * 4))).astype(np.float32)
+    _, low_conf = audio_io.measure_alignment_lag_with_confidence(noise_a, noise_b, max_lag_samples=512, sr=sr)
+    assert low_conf < 0.7
+
+
+def test_3stage_cascade_independent_lags_conservation_and_stage_cleanup(tmp_path: Path, monkeypatch):
+    sr = 44100
+    n = sr * 2
+    rng = np.random.default_rng(99)
+    vocals = (0.20 * rng.standard_normal((2, n))).astype(np.float32)
+    drums = (0.25 * rng.standard_normal((2, n))).astype(np.float32)
+    bass = (0.20 * rng.standard_normal((2, n))).astype(np.float32)
+    guitar = (0.18 * rng.standard_normal((2, n))).astype(np.float32)
+    piano = (0.12 * rng.standard_normal((2, n))).astype(np.float32)
+    other_true = (0.15 * rng.standard_normal((2, n))).astype(np.float32)
+    inst = drums + bass + guitar + piano + other_true
+    full_audio = vocals + inst
+
+    work_dir = tmp_path / "staging" / "sep_test"
+    work_dir.mkdir(parents=True)
+    canon_wav = work_dir / "canonical.wav"
+    audio_io.save_audio_wav(canon_wav, full_audio, sr=sr, bit_depth=32, peak_limit=False)
+
+    monkeypatch.setattr(separation_backends, "is_audio_separator_available", lambda: True)
+    monkeypatch.setattr(separation_backends, "prefetch_model_if_needed", lambda **kwargs: None)
+
+    seen_calls: list[dict] = []
+
+    def _fake_stage(**kwargs):
+        out_dir: Path = kwargs["output_dir"]
+        in_wav: Path = kwargs["input_wav"]
+        model_name: str = kwargs["model_name"]
+        seen_calls.append({
+            "model": model_name,
+            "input_name": in_wav.name,
+            "total_bars": kwargs.get("total_bars"),
+            "stage1_exists": (out_dir.parent / "stage1").exists(),
+            "stage2_exists": (out_dir.parent / "stage2").exists(),
+        })
+        assert "(" not in in_wav.name and ")" not in in_wav.name
+        if model_name == separation_backends.BS_ROFORMER_RESURRECTION_MODEL:
+            # Stage 1 delayed by 120 samples
+            v_p = out_dir / "s1_(Vocals).wav"
+            i_p = out_dir / "s1_(Instrumental).wav"
+            audio_io.save_audio_wav(v_p, audio_io.shift_audio_samples(vocals, -120), sr=sr, bit_depth=32, peak_limit=False)
+            audio_io.save_audio_wav(i_p, audio_io.shift_audio_samples(inst, -120), sr=sr, bit_depth=32, peak_limit=False)
+            return {"vocals": v_p, "instrumental": i_p}
+        if model_name == separation_backends.HTDEMUCS_FT_MODEL:
+            # Stage 1 temp dir must already be deleted before Stage 2 runs
+            assert not (out_dir.parent / "stage1").exists()
+            # Stage 2 has its OWN lag of 45 samples (NOT 120!)
+            d_p = out_dir / "s2_(Drums).wav"
+            b_p = out_dir / "s2_(Bass).wav"
+            o_p = out_dir / "s2_(Other).wav"
+            audio_io.save_audio_wav(d_p, audio_io.shift_audio_samples(drums, -45), sr=sr, bit_depth=32, peak_limit=False)
+            audio_io.save_audio_wav(b_p, audio_io.shift_audio_samples(bass, -45), sr=sr, bit_depth=32, peak_limit=False)
+            audio_io.save_audio_wav(o_p, audio_io.shift_audio_samples(guitar + piano + other_true, -45), sr=sr, bit_depth=32, peak_limit=False)
+            return {"drums": d_p, "bass": b_p, "other": o_p}
+        # Stage 3: Stage 2 temp dir must already be deleted before Stage 3 runs
+        assert not (out_dir.parent / "stage2").exists()
+        assert not (out_dir.parent / "_stage2_in_inst.wav").exists()
+        g_p = out_dir / "s3_(Guitar).wav"
+        p_p = out_dir / "s3_(Piano).wav"
+        # Perturb direct SW other slightly so pre-residual bed_snr is NOT tautological 120 dB
+        o_p = out_dir / "s3_(Other).wav"
+        audio_io.save_audio_wav(g_p, audio_io.shift_audio_samples(guitar, -15), sr=sr, bit_depth=32, peak_limit=False)
+        audio_io.save_audio_wav(p_p, audio_io.shift_audio_samples(piano, -15), sr=sr, bit_depth=32, peak_limit=False)
+        noisy_other = other_true + (0.015 * rng.standard_normal((2, n))).astype(np.float32)
+        audio_io.save_audio_wav(o_p, audio_io.shift_audio_samples(noisy_other, -15), sr=sr, bit_depth=32, peak_limit=False)
+        return {"guitar": g_p, "piano": p_p, "other": o_p}
+
+    monkeypatch.setattr(separation_backends, "_run_audio_separator_stage", _fake_stage)
+
+    backend = separation_backends.LocalAudioSeparatorBackend()
+    res = backend.separate(
+        separation_backends.SeparationRequest(
+            canonical_wav_path=canon_wav,
+            sample_rate=sr,
+            engine=SeparationEngine.BS_ROFORMER_CASCADE,
+            target_samples=n,
+            work_dir=work_dir,
+        )
+    )
+    assert [c["model"] for c in seen_calls] == [
+        separation_backends.BS_ROFORMER_RESURRECTION_MODEL,
+        separation_backends.HTDEMUCS_FT_MODEL,
+        separation_backends.BS_ROFORMER_6S_MODEL,
+    ]
+    assert seen_calls[1]["total_bars"] == 4
+    assert seen_calls[1]["input_name"] == "_stage2_in_inst.wav"
+    assert seen_calls[2]["input_name"] == "_stage3_in_bed.wav"
+    assert res.residual_policy == "harmonic_bed_3stage_ft"
+    assert res.alignment_lag_samples == 120
+    assert res.stage_alignment_lags_samples == {"stage1": 120, "stage2": 45, "stage3": 15}
+    assert all(c >= 0.7 for c in res.stage_lag_confidences.values())
+    # Non-tautological bed_snr should reflect the perturbed SW other (< 60 dB, not 120 dB)
+    assert res.harmonic_bed_snr_db is not None and res.harmonic_bed_snr_db < 60.0
+    # Conserved sum guitar + piano + other reproduces harmonic_bed (inst - drums - bass)
+    harmonic_bed_ref = inst - drums - bass
+    cons_snr = audio_io.compute_reconstruction_snr_db(
+        harmonic_bed_ref[:, 1000:-1000],
+        (res.stems["guitar"] + res.stems["piano"] + res.stems["other"])[:, 1000:-1000],
+    )
+    assert cons_snr >= 60.0
+    # sep_work_* temp subdir must be removed
+    assert not list(work_dir.glob("sep_work_*"))
+
+
+def test_3stage_cascade_stage3_low_conf_fallback(tmp_path: Path, monkeypatch):
+    sr = 44100
+    n = sr * 2
+    rng = np.random.default_rng(77)
+    vocals = (0.15 * rng.standard_normal((2, n))).astype(np.float32)
+    drums = (0.15 * rng.standard_normal((2, n))).astype(np.float32)
+    bass = (0.15 * rng.standard_normal((2, n))).astype(np.float32)
+    harm = (0.20 * rng.standard_normal((2, n))).astype(np.float32)
+    full_audio = vocals + drums + bass + harm
+
+    canon_wav = tmp_path / "canonical.wav"
+    audio_io.save_audio_wav(canon_wav, full_audio, sr=sr, bit_depth=32, peak_limit=False)
+    sw_other_uncorr = (0.20 * rng.standard_normal((2, n))).astype(np.float32)
+
+    monkeypatch.setattr(separation_backends, "is_audio_separator_available", lambda: True)
+    monkeypatch.setattr(separation_backends, "prefetch_model_if_needed", lambda **kwargs: None)
+
+    def _fake_stage(**kwargs):
+        out_dir: Path = kwargs["output_dir"]
+        model_name: str = kwargs["model_name"]
+        if model_name == separation_backends.BS_ROFORMER_RESURRECTION_MODEL:
+            v_p, i_p = out_dir / "a_(Vocals).wav", out_dir / "a_(Instrumental).wav"
+            audio_io.save_audio_wav(v_p, vocals, sr=sr, bit_depth=32, peak_limit=False)
+            audio_io.save_audio_wav(i_p, drums + bass + harm, sr=sr, bit_depth=32, peak_limit=False)
+            return {"vocals": v_p, "instrumental": i_p}
+        if model_name == separation_backends.HTDEMUCS_FT_MODEL:
+            d_p, b_p, o_p = out_dir / "b_(Drums).wav", out_dir / "b_(Bass).wav", out_dir / "b_(Other).wav"
+            audio_io.save_audio_wav(d_p, drums, sr=sr, bit_depth=32, peak_limit=False)
+            audio_io.save_audio_wav(b_p, bass, sr=sr, bit_depth=32, peak_limit=False)
+            audio_io.save_audio_wav(o_p, harm, sr=sr, bit_depth=32, peak_limit=False)
+            return {"drums": d_p, "bass": b_p, "other": o_p}
+        # Uncorrelated Stage-3 output forces conf3 < 0.7
+        o_p = out_dir / "c_(Other).wav"
+        audio_io.save_audio_wav(o_p, sw_other_uncorr, sr=sr, bit_depth=32, peak_limit=False)
+        return {"other": o_p}
+
+    monkeypatch.setattr(separation_backends, "_run_audio_separator_stage", _fake_stage)
+    res = separation_backends.LocalAudioSeparatorBackend().separate(
+        separation_backends.SeparationRequest(
+            canonical_wav_path=canon_wav,
+            sample_rate=sr,
+            engine=SeparationEngine.BS_ROFORMER_CASCADE,
+            target_samples=n,
+            work_dir=tmp_path,
+        )
+    )
+    assert res.residual_policy == "direct_sw_low_conf_fallback"
+    assert res.stage_alignment_lags_samples["stage3"] == 0
+    assert res.stage_lag_confidences["stage3"] < 0.7
+    assert np.allclose(res.stems["other"], sw_other_uncorr, atol=1e-5)
+    assert any("etapa 3" in w.lower() for w in res.warnings)
+
+
+def test_multishard_htdemucs_ft_cache_validation(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(separation_backends, "_min_valid_model_file_bytes", lambda p: 16)
+    mdir = tmp_path / "models"
+    mdir.mkdir()
+
+    # Empty dir -> not cached
+    assert separation_backends.is_model_cached(separation_backends.HTDEMUCS_FT_MODEL, mdir) is False
+    assert separation_backends.is_engine_cached(SeparationEngine.BS_ROFORMER_CASCADE, mdir) is False
+
+    # Write yaml + 3 of 4 shards -> still False
+    (mdir / separation_backends.HTDEMUCS_FT_MODEL).write_bytes(b"models: ['f7e0c4bc']")
+    for shard in separation_backends.HTDEMUCS_FT_SHARDS[:3]:
+        (mdir / shard).write_bytes(b"x" * 32)
+    assert separation_backends.is_model_cached(separation_backends.HTDEMUCS_FT_MODEL, mdir) is False
+
+    # 4th shard truncated -> still False
+    (mdir / separation_backends.HTDEMUCS_FT_SHARDS[3]).write_bytes(b"x" * 4)
+    assert separation_backends.is_model_cached(separation_backends.HTDEMUCS_FT_MODEL, mdir) is False
+
+    # 4th shard valid -> True
+    (mdir / separation_backends.HTDEMUCS_FT_SHARDS[3]).write_bytes(b"x" * 32)
+    assert separation_backends.is_model_cached(separation_backends.HTDEMUCS_FT_MODEL, mdir) is True
+
+    # Populate RoFormer files -> cascade engine ready
+    for f in (
+        separation_backends.BS_ROFORMER_RESURRECTION_MODEL,
+        separation_backends.BS_ROFORMER_RESURRECTION_CONFIG,
+        separation_backends.BS_ROFORMER_6S_MODEL,
+        separation_backends.BS_ROFORMER_6S_CONFIG,
+    ):
+        (mdir / f).write_bytes(b"x" * 32)
+    assert separation_backends.is_engine_cached(SeparationEngine.BS_ROFORMER_CASCADE, mdir) is True
+
+
+def test_multibar_tqdm_rollover_is_monotonic(tmp_path: Path, monkeypatch):
+    import subprocess
+    import sys
+
+    out_dir = tmp_path / "stage_out"
+    out_dir.mkdir()
+    fake_stem = out_dir / "track_(Drums).wav"
+    fake_stem.write_bytes(b"RIFF")
+
+    bars_script = (
+        "import json, sys; "
+        "print(json.dumps({'event': 'stage', 'sub_stage': 'separating', 'detail': 'start'}), flush=True); "
+        "["
+        "  (sys.stderr.write(f'\\r{p:3d}%|#####| {p}/100 [00:01<00:00, 50it/s]'), sys.stderr.flush()) "
+        "  for _bar in range(4) for p in (0, 25, 50, 75, 100)"
+        "]; "
+        f"print(json.dumps({{'event': 'done', 'files': [{str(fake_stem)!r}]}}), flush=True)"
+    )
+    real_popen = subprocess.Popen
+    monkeypatch.setattr(separation_backends.subprocess, "Popen", lambda cmd, **kw: real_popen([sys.executable, "-c", bars_script], **kw))
+
+    pcts: list[float] = []
+    res = separation_backends._run_audio_separator_stage(
+        input_wav=tmp_path / "in.wav",
+        output_dir=out_dir,
+        model_name="htdemucs_ft.yaml",
+        models_dir=tmp_path,
+        sr=44100,
+        stage_pct_start=0.34,
+        stage_pct_end=0.67,
+        stage_label="Etapa 2/3",
+        total_bars=4,
+        progress_cb=lambda pct, sub, msg: pcts.append(pct) if sub == "separating" else None,
+    )
+    assert "drums" in res
+    assert len(pcts) >= 8
+    assert all(b >= a for a, b in zip(pcts, pcts[1:])), f"Progress must be monotonic: {pcts}"
+    # End of 4th bar must reach near stage_pct_end (~0.66)
+    assert pcts[-1] >= 0.65
+
+
+def test_inter_stage_cancellation_cleans_staging(tmp_path: Path, monkeypatch):
+    sr = 44100
+    n = sr * 2
+    full_audio = np.zeros((2, n), dtype=np.float32)
+    work_dir = tmp_path / "staging" / "sep_cancel"
+    work_dir.mkdir(parents=True)
+    canon_wav = work_dir / "canonical.wav"
+    audio_io.save_audio_wav(canon_wav, full_audio, sr=sr, bit_depth=32, peak_limit=False)
+
+    cancel_evt = threading.Event()
+    monkeypatch.setattr(separation_backends, "is_audio_separator_available", lambda: True)
+    monkeypatch.setattr(separation_backends, "prefetch_model_if_needed", lambda **kwargs: None)
+
+    def _cancel_after_stage1(**kwargs):
+        out_dir: Path = kwargs["output_dir"]
+        v_p, i_p = out_dir / "x_(Vocals).wav", out_dir / "x_(Instrumental).wav"
+        audio_io.save_audio_wav(v_p, full_audio, sr=sr, bit_depth=32, peak_limit=False)
+        audio_io.save_audio_wav(i_p, full_audio, sr=sr, bit_depth=32, peak_limit=False)
+        cancel_evt.set()
+        return {"vocals": v_p, "instrumental": i_p}
+
+    monkeypatch.setattr(separation_backends, "_run_audio_separator_stage", _cancel_after_stage1)
+
+    with pytest.raises(SeparationCancelledError):
+        separation_backends.LocalAudioSeparatorBackend().separate(
+            separation_backends.SeparationRequest(
+                canonical_wav_path=canon_wav,
+                sample_rate=sr,
+                engine=SeparationEngine.BS_ROFORMER_CASCADE,
+                target_samples=n,
+                work_dir=work_dir,
+            ),
+            cancel_event=cancel_evt,
+        )
+    assert not list(work_dir.glob("sep_work_*"))

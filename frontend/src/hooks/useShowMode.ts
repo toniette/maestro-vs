@@ -103,9 +103,20 @@ export interface UseShowModeResult {
   ) => void;
   updateShowSettings: (
     patch: Partial<
-      Pick<ShowPlan, "target_lufs" | "auto_advance" | "auto_advance_countdown_sec" | "keep_guides_on_panic" | "master_volume">
+      Pick<
+        ShowPlan,
+        | "target_lufs"
+        | "auto_advance"
+        | "auto_advance_countdown_sec"
+        | "keep_guides_on_panic"
+        | "master_volume"
+        | "master_chain"
+        | "stage_output_mode"
+      >
     >,
-    historyLabel?: string
+    historyLabel?: string,
+    coalesceKey?: string,
+    skipHistory?: boolean
   ) => void;
   replaceOrphanSong: (itemId: string, project: ProjectMap) => void;
   applyShowMixChange: (
@@ -114,6 +125,12 @@ export interface UseShowModeResult {
     currentProject: ProjectMap,
     opts?: { skipHistory?: boolean; label?: string; currentSoloMap?: Record<string, boolean>; masterVolume?: number }
   ) => Record<string, TrackMixState>;
+  applyShowTracksMuteBatch: (
+    mutesByTrackId: Record<string, boolean>,
+    currentProject: ProjectMap,
+    label?: string,
+    masterVolume?: number
+  ) => void;
   applyShowPresetAllTracks: (
     nextMix: Record<string, TrackMixState>,
     currentProject: ProjectMap,
@@ -240,11 +257,9 @@ export function useShowMode(
       const saved = await updateShow(req.plan.show_id, req.plan);
       // Only overwrite React state if no newer local mutation/undo superseded this request
       if (req.gen >= saveGenRef.current && queuedSaveRef.current === null && !pendingPlanRef.current) {
-        setShows((prev) => {
-          const next = prev.map((s) => (s.show_id === saved.show_id ? saved : s));
-          showsRef.current = next;
-          return next;
-        });
+        const next = showsRef.current.map((s) => (s.show_id === saved.show_id ? saved : s));
+        showsRef.current = next;
+        setShows(next);
         setSaveStatus("saved");
       }
     } catch (err) {
@@ -368,11 +383,9 @@ export function useShowMode(
         }
       }
 
-      setShows((prev) => {
-        const next = prev.map((s) => (s.show_id === updated.show_id ? updated : s));
-        showsRef.current = next;
-        return next;
-      });
+      const next = showsRef.current.map((s) => (s.show_id === updated.show_id ? updated : s));
+      showsRef.current = next;
+      setShows(next);
       schedulePlanSave(updated, opts?.delayMs ?? 450);
       return updated;
     },
@@ -384,11 +397,9 @@ export function useShowMode(
       const plan = clonePlan(snapshot.plan);
       soloMapRef.current = { ...snapshot.soloMap };
       masterVolumeRef.current = snapshot.masterVolume;
-      setShows((prev) => {
-        const next = prev.map((s) => (s.show_id === plan.show_id ? plan : s));
-        showsRef.current = next;
-        return next;
-      });
+      const next = showsRef.current.map((s) => (s.show_id === plan.show_id ? plan : s));
+      showsRef.current = next;
+      setShows(next);
       // Reconcile activeItemId safely: if the playing item was removed, clear activeItemId
       // without stopping playback (Live-Guard is enforced by caller).
       const curId = activeItemIdRef.current;
@@ -455,11 +466,9 @@ export function useShowMode(
         const created = await createShow({ name: trimmed, items });
         history.clearScope(activeShowIdRef.current ?? undefined);
         history.clearScope(created.show_id);
-        setShows((prev) => {
-          const next = [created, ...prev];
-          showsRef.current = next;
-          return next;
-        });
+        const next = [created, ...showsRef.current];
+        showsRef.current = next;
+        setShows(next);
         setActiveShowId(created.show_id);
         activeShowIdRef.current = created.show_id;
         setActiveItemId(items[0]?.id ?? null);
@@ -493,11 +502,9 @@ export function useShowMode(
       const copy = await duplicateShow(cur.show_id);
       history.clearScope(cur.show_id);
       history.clearScope(copy.show_id);
-      setShows((prev) => {
-        const next = [copy, ...prev];
-        showsRef.current = next;
-        return next;
-      });
+      const next = [copy, ...showsRef.current];
+      showsRef.current = next;
+      setShows(next);
       setActiveShowId(copy.show_id);
       activeShowIdRef.current = copy.show_id;
       showToast(`Plano duplicado: "${copy.name}".`);
@@ -624,9 +631,20 @@ export function useShowMode(
   const updateShowSettings = useCallback(
     (
       patch: Partial<
-        Pick<ShowPlan, "target_lufs" | "auto_advance" | "auto_advance_countdown_sec" | "keep_guides_on_panic" | "master_volume">
+        Pick<
+          ShowPlan,
+          | "target_lufs"
+          | "auto_advance"
+          | "auto_advance_countdown_sec"
+          | "keep_guides_on_panic"
+          | "master_volume"
+          | "master_chain"
+          | "stage_output_mode"
+        >
       >,
-      historyLabel = "Alterar configurações do show"
+      historyLabel = "Alterar configurações do show",
+      coalesceKey?: string,
+      skipHistory = false
     ) => {
       mutateActiveShow(
         (plan) => ({
@@ -635,6 +653,8 @@ export function useShowMode(
         }),
         {
           historyLabel,
+          coalesceKey,
+          skipHistory,
           masterVolume: patch.master_volume,
           delayMs: 250,
         }
@@ -843,6 +863,79 @@ export function useShowMode(
       return { ...resolvedBefore, [trackId]: nextTrackState };
     },
     [getActiveShowLive, mixScope, mutateActiveShow, history]
+  );
+
+  const applyShowTracksMuteBatch = useCallback(
+    (
+      mutesByTrackId: Record<string, boolean>,
+      currentProject: ProjectMap,
+      label = "Alternar mute no show",
+      masterVolume?: number
+    ) => {
+      const curShow = getActiveShowLive();
+      const touchedIds = Object.keys(mutesByTrackId);
+      if (!curShow || touchedIds.length === 0) return;
+      const curItem = activeItemIdRef.current
+        ? (curShow.items.find((it) => it.id === activeItemIdRef.current && it.type === "song") as
+            | ShowSongItem
+            | undefined) ?? null
+        : null;
+      if (mixScope === "show" || !curItem) {
+        mutateActiveShow(
+          (plan) => {
+            const def = { ...plan.default_mix };
+            for (const tid of touchedIds) {
+              const tr = currentProject.tracks.find((t) => t.id === tid);
+              const existing = def[tid] ?? {
+                volume: tr?.default_volume ?? 1.0,
+                pan: tr?.default_pan ?? 0,
+                muted: tr?.muted ?? false,
+              };
+              def[tid] = {
+                volume: existing.volume,
+                pan: existing.pan,
+                muted: Boolean(mutesByTrackId[tid]),
+              };
+            }
+            return {
+              ...plan,
+              default_mix: def,
+              items: clearShowOverrideKeys(plan.items, touchedIds, ["muted"]),
+            };
+          },
+          { historyLabel: label, masterVolume, delayMs: 250 }
+        );
+      } else {
+        const itemId = curItem.id;
+        mutateActiveShow(
+          (plan) => ({
+            ...plan,
+            items: plan.items.map((it) => {
+              if (it.id !== itemId || it.type !== "song") return it;
+              const ov = { ...it.mix_overrides };
+              for (const tid of touchedIds) {
+                const tr = currentProject.tracks.find((t) => t.id === tid);
+                const baseDef = plan.default_mix[tid] ?? {
+                  volume: tr?.default_volume ?? 1.0,
+                  pan: tr?.default_pan ?? 0,
+                  muted: tr?.muted ?? false,
+                };
+                const p = computeTrackOverridePatch(
+                  ov[tid],
+                  { muted: Boolean(mutesByTrackId[tid]) },
+                  baseDef
+                );
+                if (p) ov[tid] = p;
+                else delete ov[tid];
+              }
+              return { ...it, mix_overrides: ov };
+            }),
+          }),
+          { historyLabel: label, masterVolume, delayMs: 250 }
+        );
+      }
+    },
+    [getActiveShowLive, mixScope, mutateActiveShow]
   );
 
   const applyShowPresetAllTracks = useCallback(
@@ -1072,6 +1165,7 @@ export function useShowMode(
     updateShowSettings,
     replaceOrphanSong,
     applyShowMixChange,
+    applyShowTracksMuteBatch,
     applyShowPresetAllTracks,
     resetActiveSongOverrides,
     promoteSongMixToShowDefault,

@@ -17,6 +17,13 @@ describe("loudness utils (exact parity with Python loudness.py)", () => {
     expect(computeShowTrimDb(-2.0, -10.0, -24.0, 0.0, -1.0)).toBe(-18.0);
   });
 
+  it("relaxes raw true-peak clamp to bounded maxBoostDb when limiterActive is true", () => {
+    expect(computeShowTrimDb(-20.0, -2.0, -14.0, 0.0, -1.0, false)).toBe(1.0);
+    expect(computeShowTrimDb(-20.0, -2.0, -14.0, 0.0, -1.0, true, 6.0)).toBe(6.0);
+    expect(computeShowTrimDb(-24.0, -2.0, -14.0, 0.0, -1.0, true, 6.0)).toBe(6.0);
+    expect(computeShowTrimDb(-24.0, -2.0, -14.0, 0.0, -1.0, true, 9.0)).toBe(9.0);
+  });
+
   it("formats PT-BR badges cleanly", () => {
     expect(formatTrimDb(0.2)).toBe("+0,2 dB");
     expect(formatTrimDb(-1.5)).toBe("-1,5 dB");

@@ -13,6 +13,7 @@ import type {
   ShowPlan,
   SplitChannelSide,
   TempoRegion,
+  TrackDspSettings,
   TrimSettings,
 } from "./types";
 import { getFriendlyErrorMessage } from "./uiLabels";
@@ -156,6 +157,19 @@ export async function setRegenciaSource(
       method: "PUT",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ source }),
+    })
+  );
+}
+
+export async function updateProjectDsp(
+  projectId: string,
+  trackDsp: Record<string, TrackDspSettings>
+): Promise<ProjectMap> {
+  return handleJson<ProjectMap>(
+    await fetch(apiUrl(`/api/projects/${encodeURIComponent(projectId)}/dsp`), {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(trackDsp),
     })
   );
 }

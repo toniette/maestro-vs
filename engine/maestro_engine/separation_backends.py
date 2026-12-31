@@ -1,16 +1,19 @@
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import logging
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import uuid
 from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -24,6 +27,7 @@ from .audio_io import (
     compute_reconstruction_snr_db,
     load_audio_stereo,
     measure_alignment_lag,
+    measure_alignment_lag_with_confidence,
     pad_or_trim,
     save_audio_wav,
     shift_audio_samples,
@@ -34,7 +38,22 @@ from .stems_catalog import CANONICAL_STEMS
 logger = logging.getLogger(__name__)
 
 BS_ROFORMER_VOCAL_MODEL = "model_bs_roformer_ep_317_sdr_12.9755.ckpt"
+BS_ROFORMER_RESURRECTION_MODEL = "bs_roformer_instrumental_resurrection_unwa.ckpt"
+BS_ROFORMER_RESURRECTION_CONFIG = "config_bs_roformer_instrumental_resurrection_unwa.yaml"
+HTDEMUCS_FT_MODEL = "htdemucs_ft.yaml"
+HTDEMUCS_FT_SHARDS = (
+    "f7e0c4bc-ba3fe64a.th",
+    "d12395a8-e57c48e6.th",
+    "92cfc3b6-ef3bcb9c.th",
+    "04573f0d-f3cf25b2.th",
+)
 BS_ROFORMER_6S_MODEL = "BS-Roformer-SW.ckpt"
+BS_ROFORMER_6S_CONFIG = "BS-Roformer-SW.yaml"
+
+# Optional pinned SHA-256 digests per model artifact (verified when present).
+MODEL_SHA256: Dict[str, str] = {}
+
+LAG_CONFIDENCE_THRESHOLD = 0.7
 
 
 class SeparationError(RuntimeError):
@@ -87,6 +106,10 @@ class SeparationResult:
     harmonic_bed_snr_db: Optional[float]
     alignment_lag_samples: int
     separate_sec: float
+    stage_alignment_lags_samples: Dict[str, int] = field(default_factory=dict)
+    stage_lag_confidences: Dict[str, float] = field(default_factory=dict)
+    stage_pre_residual_snr_db: Dict[str, float] = field(default_factory=dict)
+    warnings: List[str] = field(default_factory=list)
 
 
 ProgressCb = Callable[[float, str, str], None]
@@ -168,7 +191,11 @@ def suspend_process_group(proc: subprocess.Popen[str]) -> bool:
                 pass
         p.suspend()
         return True
-    except Exception:
+    except ImportError:
+        logger.warning("psutil indisponível no ambiente não-POSIX; pausa automática de worker ignorada.")
+        return False
+    except Exception as exc:
+        logger.warning("Falha ao suspender worker pid=%d: %s", proc.pid, exc)
         return False
 
 
@@ -192,7 +219,11 @@ def resume_process_group(proc: subprocess.Popen[str]) -> bool:
             except Exception:
                 pass
         return True
-    except Exception:
+    except ImportError:
+        logger.warning("psutil indisponível no ambiente não-POSIX; retomada automática de worker ignorada.")
+        return False
+    except Exception as exc:
+        logger.warning("Falha ao retomar worker pid=%d: %s", proc.pid, exc)
         return False
 
 
@@ -238,11 +269,88 @@ def resolve_models_dir() -> Path:
     return p
 
 
+def resolve_required_model_files(model_filename: str) -> List[str]:
+    """Return every required checkpoint, config YAML, and weight shard for a given model filename."""
+    if model_filename == BS_ROFORMER_RESURRECTION_MODEL:
+        return [BS_ROFORMER_RESURRECTION_MODEL, BS_ROFORMER_RESURRECTION_CONFIG]
+    if model_filename == HTDEMUCS_FT_MODEL:
+        return [HTDEMUCS_FT_MODEL, *HTDEMUCS_FT_SHARDS]
+    if model_filename == BS_ROFORMER_6S_MODEL:
+        return [BS_ROFORMER_6S_MODEL, BS_ROFORMER_6S_CONFIG]
+    return [model_filename]
+
+
+def resolve_required_model_files_for_engine(engine: SeparationEngine) -> List[str]:
+    """Return the deduplicated list of required model artifacts for a SeparationEngine."""
+    models: List[str]
+    if engine == SeparationEngine.BS_ROFORMER_CASCADE:
+        models = [BS_ROFORMER_RESURRECTION_MODEL, HTDEMUCS_FT_MODEL, BS_ROFORMER_6S_MODEL]
+    elif engine == SeparationEngine.BS_ROFORMER_SW:
+        models = [BS_ROFORMER_6S_MODEL]
+    else:
+        return []
+    seen: set[str] = set()
+    files: List[str] = []
+    for m in models:
+        for f in resolve_required_model_files(m):
+            if f not in seen:
+                seen.add(f)
+                files.append(f)
+    return files
+
+
+def _min_valid_model_file_bytes(path: Path) -> int:
+    suf = path.suffix.lower()
+    if suf == ".ckpt":
+        return 50_000_000
+    if suf == ".th":
+        return 20_000_000
+    if suf in (".yaml", ".yml"):
+        return 16
+    return 1_000_000
+
+
+def is_model_file_valid(path: Path, expected_sha256: Optional[str] = None) -> bool:
+    """Validate artifact existence, minimum byte size, and optional SHA-256 digest."""
+    if not path.is_file():
+        return False
+    try:
+        size = path.stat().st_size
+    except OSError:
+        return False
+    if size < _min_valid_model_file_bytes(path):
+        return False
+    digest = expected_sha256 or MODEL_SHA256.get(path.name)
+    if digest:
+        h = hashlib.sha256()
+        try:
+            with path.open("rb") as fh:
+                for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                    h.update(chunk)
+        except OSError:
+            return False
+        return h.hexdigest().lower() == digest.lower()
+    return True
+
+
+def is_model_cached(model_filename: str, models_dir: Optional[Path] = None) -> bool:
+    mdir = models_dir or resolve_models_dir()
+    return all(is_model_file_valid(mdir / fname) for fname in resolve_required_model_files(model_filename))
+
+
+def is_engine_cached(engine: SeparationEngine, models_dir: Optional[Path] = None) -> bool:
+    req = resolve_required_model_files_for_engine(engine)
+    if not req:
+        return True
+    mdir = models_dir or resolve_models_dir()
+    return all(is_model_file_valid(mdir / fname) for fname in req)
+
+
 def get_cached_roformer_models(models_dir: Optional[Path] = None) -> List[str]:
     mdir = models_dir or resolve_models_dir()
     cached: List[str] = []
-    for fname in (BS_ROFORMER_VOCAL_MODEL, BS_ROFORMER_6S_MODEL):
-        if (mdir / fname).exists() and (mdir / fname).stat().st_size > 1_000_000:
+    for fname in (BS_ROFORMER_RESURRECTION_MODEL, HTDEMUCS_FT_MODEL, BS_ROFORMER_6S_MODEL):
+        if is_model_cached(fname, mdir):
             cached.append(fname)
     return cached
 
@@ -255,6 +363,10 @@ def get_backend_capabilities() -> dict:
         "device": detect_compute_device(),
         "models_dir": str(mdir),
         "cached_models": get_cached_roformer_models(mdir),
+        "cached_ready_engines": {
+            SeparationEngine.BS_ROFORMER_CASCADE.value: is_engine_cached(SeparationEngine.BS_ROFORMER_CASCADE, mdir),
+            SeparationEngine.BS_ROFORMER_SW.value: is_engine_cached(SeparationEngine.BS_ROFORMER_SW, mdir),
+        },
         "active_backend": "local",
     }
 
@@ -345,6 +457,104 @@ def _terminate_process_group(proc: subprocess.Popen[str]) -> None:
         proc.wait(timeout=2.0)
 
 
+def prefetch_model_if_needed(
+    model_name: str,
+    models_dir: Path,
+    stage_pct: float,
+    stage_label: str,
+    progress_cb: Optional[ProgressCb] = None,
+    cancel_event: Optional[threading.Event] = None,
+) -> None:
+    """Download and verify required model artifacts without registering the worker as 'separating'."""
+    _check_cancelled(cancel_event)
+    if is_model_cached(model_name, models_dir):
+        return
+
+    if progress_cb:
+        progress_cb(stage_pct, "downloading_model", f"{stage_label}: preparando recursos...")
+
+    threads = compute_bg_thread_cap()
+    cmd = [
+        sys.executable, "-m", "maestro_engine.separation_worker",
+        "--model", model_name,
+        "--models-dir", str(models_dir),
+        "--threads", str(threads),
+        "--prefetch-only",
+    ]
+    engine_dir = str(Path(__file__).resolve().parent.parent)
+    env = build_low_priority_env(threads=threads, extra={"PYTHONPATH": engine_dir})
+    logger.info("Prefetching model artifacts: model=%s models_dir=%s", model_name, models_dir)
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        bufsize=1,
+        env=env,
+        **_popen_platform_kwargs(),
+    )
+    apply_subprocess_low_priority(proc)
+
+    worker_error: Optional[tuple[str, str]] = None
+    stderr_lines: deque[str] = deque(maxlen=40)
+
+    def _drain_stderr() -> None:
+        if proc.stderr is None:
+            return
+        try:
+            for raw_err in proc.stderr:
+                clean = raw_err.strip()
+                if clean:
+                    stderr_lines.append(clean)
+        except Exception:
+            pass
+
+    def _cancel_watcher() -> None:
+        if cancel_event is None:
+            return
+        while proc.poll() is None:
+            if cancel_event.is_set():
+                _terminate_process_group(proc)
+                return
+            time.sleep(0.25)
+
+    t_err = threading.Thread(target=_drain_stderr, daemon=True)
+    t_err.start()
+    t_watch = threading.Thread(target=_cancel_watcher, daemon=True)
+    t_watch.start()
+
+    try:
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            _check_cancelled(cancel_event)
+            raw = line.strip()
+            if not raw:
+                continue
+            try:
+                evt = json.loads(raw)
+            except json.JSONDecodeError:
+                continue
+            etype = evt.get("event")
+            if etype == "stage" and progress_cb:
+                progress_cb(stage_pct, "downloading_model", f"{stage_label}: {evt.get('detail', 'preparando recursos...')}")
+            elif etype == "error":
+                worker_error = (str(evt.get("code", "download_error")), str(evt.get("message", "Erro no download")))
+        rc = proc.wait()
+        t_err.join(timeout=3.0)
+        stderr_tail = "\n".join(stderr_lines)[-1200:]
+    finally:
+        _terminate_process_group(proc)
+
+    _check_cancelled(cancel_event)
+    if rc != 0 or worker_error is not None:
+        code, msg = worker_error or ("download_error", stderr_tail.strip() or f"Prefetch retornou código {rc}")
+        if code == "backend_unavailable":
+            raise BackendUnavailableError(msg)
+        raise ModelDownloadError(
+            f"Falha ao baixar o modelo {model_name}. Verifique sua conexão com a internet para o cache inicial em {models_dir}. Detalhe: {msg}"
+        )
+
+
 def _run_audio_separator_stage(
     input_wav: Path,
     output_dir: Path,
@@ -357,8 +567,10 @@ def _run_audio_separator_stage(
     progress_cb: Optional[ProgressCb] = None,
     cancel_event: Optional[threading.Event] = None,
     process_cb: Optional[ProcessCb] = None,
+    total_bars: int = 1,
 ) -> Dict[str, Path]:
     threads = compute_bg_thread_cap()
+    total_bars = max(1, int(total_bars))
     cmd = [
         sys.executable, "-m", "maestro_engine.separation_worker",
         "--input", str(input_wav),
@@ -393,9 +605,12 @@ def _run_audio_separator_stage(
     span = max(0.01, stage_pct_end - stage_pct_start)
     last_emit_pct = -1
     last_emit_ts = 0.0
+    bar_idx = 0
+    prev_raw_pct = -1
+    max_mapped = stage_pct_start
 
     def _drain_stderr() -> None:
-        nonlocal last_emit_pct, last_emit_ts
+        nonlocal last_emit_pct, last_emit_ts, bar_idx, prev_raw_pct, max_mapped
         if proc.stderr is None:
             return
         try:
@@ -407,19 +622,27 @@ def _run_audio_separator_stage(
                 m = tqdm_pct_re.search(clean)
                 if m and progress_cb is not None:
                     raw_pct = max(0, min(100, int(m.group(1))))
+                    is_dl_bar = any(u in clean for u in ("MiB/s", "KiB/s", "MB/s", "KB/s", "B/s"))
+                    if not is_dl_bar:
+                        if prev_raw_pct >= 0 and raw_pct < prev_raw_pct - 20:
+                            bar_idx = min(bar_idx + 1, total_bars - 1)
+                        prev_raw_pct = raw_pct
                     now = time.monotonic()
-                    if raw_pct != last_emit_pct and (raw_pct == 100 or raw_pct >= last_emit_pct + 1 or (now - last_emit_ts) >= 1.0):
+                    if raw_pct != last_emit_pct and (raw_pct == 100 or raw_pct >= last_emit_pct + 1 or (now - last_emit_ts) >= 1.0 or raw_pct < last_emit_pct):
                         last_emit_pct = raw_pct
                         last_emit_ts = now
-                        mapped = stage_pct_start + (0.12 + 0.85 * (raw_pct / 100.0)) * span
-                        detail_msg = clean[:140]
-                        is_dl_bar = any(u in clean for u in ("MiB/s", "KiB/s", "MB/s", "KB/s", "B/s"))
-                        sub = "downloading_model" if is_dl_bar else "separating"
-                        progress_cb(
-                            mapped,
-                            sub,
-                            f"{stage_label}: download {detail_msg}" if is_dl_bar else f"{stage_label}: {detail_msg}",
-                        )
+                        overall_frac = (bar_idx + (raw_pct / 100.0)) / float(total_bars)
+                        candidate = stage_pct_start + (0.12 + 0.85 * overall_frac) * span
+                        if is_dl_bar:
+                            mapped = max(max_mapped, stage_pct_start + 0.08 * span)
+                            sub = "downloading_model"
+                            msg = f"{stage_label}: download {clean[:140]}"
+                        else:
+                            mapped = max(max_mapped, candidate)
+                            max_mapped = mapped
+                            sub = "separating"
+                            msg = f"{stage_label}: {clean[:140]}"
+                        progress_cb(mapped, sub, msg)
         except Exception as exc:
             logger.debug("stderr drain exited: %s", exc)
 
@@ -529,92 +752,244 @@ class LocalAudioSeparatorBackend:
         full_audio = pad_or_trim(full_audio, target_len)
 
         if request.engine == SeparationEngine.BS_ROFORMER_CASCADE:
-            with tempfile.TemporaryDirectory(prefix="maestro_roformer_") as td:
-                stage1_dir = Path(td) / "stage1"
-                stage2_dir = Path(td) / "stage2"
-                stage1_dir.mkdir(parents=True, exist_ok=True)
-                stage2_dir.mkdir(parents=True, exist_ok=True)
+            owns_temp = request.work_dir is None
+            if request.work_dir is not None:
+                work_root = request.work_dir / f"sep_work_{uuid.uuid4().hex[:8]}"
+                work_root.mkdir(parents=True, exist_ok=True)
+            else:
+                work_root = Path(tempfile.mkdtemp(prefix="maestro_roformer_"))
 
+            warnings: List[str] = []
+            try:
+                # Non-SIGSTOP-able prefetch of all 3 stages before compute workers launch
+                for idx, model_name in enumerate(
+                    (BS_ROFORMER_RESURRECTION_MODEL, HTDEMUCS_FT_MODEL, BS_ROFORMER_6S_MODEL),
+                    start=1,
+                ):
+                    prefetch_model_if_needed(
+                        model_name=model_name,
+                        models_dir=models_dir,
+                        stage_pct=0.01,
+                        stage_label=f"Separando instrumentos (etapa {idx} de 3)",
+                        progress_cb=progress_cb,
+                        cancel_event=cancel_event,
+                    )
+
+                stage1_dir = work_root / "stage1"
+                stage2_dir = work_root / "stage2"
+                stage3_dir = work_root / "stage3"
+                stage1_dir.mkdir(parents=True, exist_ok=True)
+
+                # Stage 1: BS-Roformer Resurrection (Vocals / Instrumental)
                 s1_files = _run_audio_separator_stage(
                     input_wav=request.canonical_wav_path,
                     output_dir=stage1_dir,
-                    model_name=BS_ROFORMER_VOCAL_MODEL,
+                    model_name=BS_ROFORMER_RESURRECTION_MODEL,
                     models_dir=models_dir,
                     sr=sr,
                     stage_pct_start=0.02,
-                    stage_pct_end=0.50,
-                    stage_label="Estágio 1/2 (Voz · BS-RoFormer)",
+                    stage_pct_end=0.34,
+                    stage_label="Separando instrumentos (etapa 1 de 3)",
                     progress_cb=progress_cb,
                     cancel_event=cancel_event,
                     process_cb=process_cb,
+                    total_bars=1,
                 )
                 if "vocals" not in s1_files or "instrumental" not in s1_files:
-                    raise SeparationError(f"Estágio 1 não retornou 'vocals' e 'instrumental': {list(s1_files.keys())}")
+                    raise SeparationError(f"Etapa 1 não retornou 'vocals' e 'instrumental': {list(s1_files.keys())}")
 
                 vocals_raw, _ = load_audio_stereo(s1_files["vocals"], sr=sr)
                 inst_raw, _ = load_audio_stereo(s1_files["instrumental"], sr=sr)
                 vocals_raw = pad_or_trim(vocals_raw, target_len)
                 inst_raw = pad_or_trim(inst_raw, target_len)
 
-                lag = measure_alignment_lag(full_audio, vocals_raw + inst_raw, max_lag_samples=2048)
-                if lag != 0:
-                    logger.warning("Correcting stage-1 alignment lag of %d samples", lag)
-                    vocals_raw = shift_audio_samples(vocals_raw, lag)
-                    inst_raw = shift_audio_samples(inst_raw, lag)
+                lag1, conf1 = measure_alignment_lag_with_confidence(
+                    full_audio, vocals_raw + inst_raw, max_lag_samples=2048, sr=sr
+                )
+                if conf1 >= LAG_CONFIDENCE_THRESHOLD:
+                    if lag1 != 0:
+                        logger.warning("Correcting stage-1 alignment lag of %d samples (conf=%.3f)", lag1, conf1)
+                        vocals_raw = shift_audio_samples(vocals_raw, lag1)
+                        inst_raw = shift_audio_samples(inst_raw, lag1)
+                else:
+                    warnings.append(f"Alinhamento da etapa 1 com baixa confiança (r={conf1:.3f}); ajuste ignorado.")
+                    lag1 = 0
+                pre_snr_s1 = compute_reconstruction_snr_db(full_audio, vocals_raw + inst_raw)
 
-                # Write canonical float32 instrumental for stage 2
-                inst_canon = stage2_dir / "_canonical_instrumental.wav"
-                save_audio_wav(inst_canon, inst_raw, sr=sr, bit_depth=32, peak_limit=False)
+                # Delete Stage-1 outputs before launching Stage 2
+                shutil.rmtree(stage1_dir, ignore_errors=True)
+                _check_cancelled(cancel_event)
 
+                stage2_in = work_root / "_stage2_in_inst.wav"
+                save_audio_wav(stage2_in, inst_raw, sr=sr, bit_depth=32, peak_limit=False)
+                stage2_dir.mkdir(parents=True, exist_ok=True)
+
+                # Stage 2: htdemucs_ft.yaml (4-model bag -> drums, bass, other, residual vocals)
                 s2_files = _run_audio_separator_stage(
-                    input_wav=inst_canon,
+                    input_wav=stage2_in,
                     output_dir=stage2_dir,
-                    model_name=BS_ROFORMER_6S_MODEL,
+                    model_name=HTDEMUCS_FT_MODEL,
                     models_dir=models_dir,
                     sr=sr,
-                    stage_pct_start=0.50,
-                    stage_pct_end=0.96,
-                    stage_label="Estágio 2/2 (Instrumentos · BS-RoFormer-SW)",
+                    stage_pct_start=0.34,
+                    stage_pct_end=0.67,
+                    stage_label="Separando instrumentos (etapa 2 de 3)",
                     progress_cb=progress_cb,
                     cancel_event=cancel_event,
                     process_cb=process_cb,
+                    total_bars=4,
                 )
-
-                stems: Dict[str, np.ndarray] = {"vocals": vocals_raw.astype(np.float32)}
-                for k in ("drums", "bass", "guitar", "piano"):
+                s2_loaded: Dict[str, np.ndarray] = {}
+                for k in ("drums", "bass", "other", "vocals"):
                     if k in s2_files:
                         arr, _ = load_audio_stereo(s2_files[k], sr=sr)
-                        arr = pad_or_trim(arr, target_len)
-                        if lag != 0:
-                            arr = shift_audio_samples(arr, lag)
-                        stems[k] = arr.astype(np.float32)
+                        s2_loaded[k] = pad_or_trim(arr, target_len).astype(np.float32)
                     else:
-                        stems[k] = np.zeros((2, target_len), dtype=np.float32)
+                        s2_loaded[k] = np.zeros((2, target_len), dtype=np.float32)
 
-                # Strict harmonic-bed conservation (OQ3 = A):
-                # other = instrumental - drums - bass - guitar - piano
-                backing_bed = inst_raw - stems["drums"] - stems["bass"]
-                stems["other"] = (backing_bed - stems["guitar"] - stems["piano"]).astype(np.float32)
-                bed_snr = compute_reconstruction_snr_db(backing_bed, stems["guitar"] + stems["piano"] + stems["other"])
+                s2_sum = (
+                    s2_loaded["drums"] + s2_loaded["bass"] + s2_loaded["other"] + s2_loaded["vocals"]
+                )
+                lag2, conf2 = measure_alignment_lag_with_confidence(
+                    inst_raw, s2_sum, max_lag_samples=2048, sr=sr
+                )
+                if conf2 >= LAG_CONFIDENCE_THRESHOLD:
+                    if lag2 != 0:
+                        logger.warning("Correcting stage-2 alignment lag of %d samples (conf=%.3f)", lag2, conf2)
+                        for k in s2_loaded:
+                            s2_loaded[k] = shift_audio_samples(s2_loaded[k], lag2)
+                else:
+                    warnings.append(f"Alinhamento da etapa 2 com baixa confiança (r={conf2:.3f}); ajuste ignorado.")
+                    lag2 = 0
+                pre_snr_s2 = compute_reconstruction_snr_db(
+                    inst_raw,
+                    s2_loaded["drums"] + s2_loaded["bass"] + s2_loaded["other"] + s2_loaded["vocals"],
+                )
+
+                # Harmonic bed absorbs any residual stage-2 vocals
+                harmonic_bed = (
+                    inst_raw.astype(np.float64)
+                    - s2_loaded["drums"].astype(np.float64)
+                    - s2_loaded["bass"].astype(np.float64)
+                ).astype(np.float32)
+
+                # Delete Stage-2 outputs before launching Stage 3
+                shutil.rmtree(stage2_dir, ignore_errors=True)
+                stage2_in.unlink(missing_ok=True)
+                _check_cancelled(cancel_event)
+
+                stage3_in = work_root / "_stage3_in_bed.wav"
+                save_audio_wav(stage3_in, harmonic_bed, sr=sr, bit_depth=32, peak_limit=False)
+                stage3_dir.mkdir(parents=True, exist_ok=True)
+
+                # Stage 3: BS-Roformer-SW on harmonic_bed -> guitar, piano, conserved other
+                s3_files = _run_audio_separator_stage(
+                    input_wav=stage3_in,
+                    output_dir=stage3_dir,
+                    model_name=BS_ROFORMER_6S_MODEL,
+                    models_dir=models_dir,
+                    sr=sr,
+                    stage_pct_start=0.67,
+                    stage_pct_end=0.98,
+                    stage_label="Separando instrumentos (etapa 3 de 3)",
+                    progress_cb=progress_cb,
+                    cancel_event=cancel_event,
+                    process_cb=process_cb,
+                    total_bars=1,
+                )
+                sw_all: Dict[str, np.ndarray] = {}
+                for k in CANONICAL_STEMS:
+                    if k in s3_files:
+                        arr, _ = load_audio_stereo(s3_files[k], sr=sr)
+                        sw_all[k] = pad_or_trim(arr, target_len).astype(np.float32)
+                    else:
+                        sw_all[k] = np.zeros((2, target_len), dtype=np.float32)
+
+                s3_sum = sum(sw_all[k] for k in CANONICAL_STEMS)
+                lag3, conf3 = measure_alignment_lag_with_confidence(
+                    harmonic_bed, s3_sum, max_lag_samples=2048, sr=sr
+                )
+                if conf3 >= LAG_CONFIDENCE_THRESHOLD:
+                    if lag3 != 0:
+                        logger.warning("Correcting stage-3 alignment lag of %d samples (conf=%.3f)", lag3, conf3)
+                        for k in CANONICAL_STEMS:
+                            sw_all[k] = shift_audio_samples(sw_all[k], lag3)
+                    pre_snr_s3 = compute_reconstruction_snr_db(
+                        harmonic_bed, sum(sw_all[k] for k in CANONICAL_STEMS)
+                    )
+                    other_stem = (
+                        harmonic_bed.astype(np.float64)
+                        - sw_all["guitar"].astype(np.float64)
+                        - sw_all["piano"].astype(np.float64)
+                    ).astype(np.float32)
+                    residual_policy = "harmonic_bed_3stage_ft"
+                else:
+                    lag3 = 0
+                    pre_snr_s3 = compute_reconstruction_snr_db(harmonic_bed, s3_sum)
+                    other_stem = sw_all["other"]
+                    residual_policy = "direct_sw_low_conf_fallback"
+                    warnings.append(
+                        f"Alinhamento da etapa 3 com baixa confiança (r={conf3:.3f}); usado fallback direto."
+                    )
+
+                # Non-tautological pre-residual SNR comparing harmonic_bed vs direct SW harmonic stems
+                bed_snr = compute_reconstruction_snr_db(
+                    harmonic_bed, sw_all["guitar"] + sw_all["piano"] + sw_all["other"]
+                )
+
+                stems: Dict[str, np.ndarray] = {
+                    "vocals": vocals_raw.astype(np.float32),
+                    "drums": s2_loaded["drums"].astype(np.float32),
+                    "bass": s2_loaded["bass"].astype(np.float32),
+                    "guitar": sw_all["guitar"].astype(np.float32),
+                    "piano": sw_all["piano"].astype(np.float32),
+                    "other": other_stem,
+                }
+
+                # Clean Stage-3 artifacts
+                shutil.rmtree(stage3_dir, ignore_errors=True)
+                stage3_in.unlink(missing_ok=True)
+                _check_cancelled(cancel_event)
 
                 if progress_cb:
-                    progress_cb(1.0, "separating", "Cascata BS-RoFormer (2 estágios) concluída.")
+                    progress_cb(1.0, "separating", "Separação em 3 estágios concluída.")
 
                 return SeparationResult(
                     stems=stems,
                     engine_used=SeparationEngine.BS_ROFORMER_CASCADE.value,
                     backend_id=self.backend_id,
-                    models_used=[BS_ROFORMER_VOCAL_MODEL, BS_ROFORMER_6S_MODEL],
+                    models_used=[BS_ROFORMER_RESURRECTION_MODEL, HTDEMUCS_FT_MODEL, BS_ROFORMER_6S_MODEL],
                     device=device,
-                    residual_policy="harmonic_bed_instrumental",
+                    residual_policy=residual_policy,
                     harmonic_bed_snr_db=bed_snr,
-                    alignment_lag_samples=lag,
+                    alignment_lag_samples=lag1,
                     separate_sec=round(time.monotonic() - t0, 2),
+                    stage_alignment_lags_samples={"stage1": lag1, "stage2": lag2, "stage3": lag3},
+                    stage_lag_confidences={"stage1": conf1, "stage2": conf2, "stage3": conf3},
+                    stage_pre_residual_snr_db={"stage1": pre_snr_s1, "stage2": pre_snr_s2, "stage3": pre_snr_s3},
+                    warnings=warnings,
                 )
+            finally:
+                if owns_temp or work_root.exists():
+                    shutil.rmtree(work_root, ignore_errors=True)
 
         # Single-pass BS-RoFormer-SW (6 stems)
-        with tempfile.TemporaryDirectory(prefix="maestro_roformer_sw_") as td:
-            out_dir = Path(td) / "out"
+        if request.work_dir is not None:
+            work_root_sw = request.work_dir / f"sep_sw_{uuid.uuid4().hex[:8]}"
+            work_root_sw.mkdir(parents=True, exist_ok=True)
+        else:
+            work_root_sw = Path(tempfile.mkdtemp(prefix="maestro_roformer_sw_"))
+        warnings_sw: List[str] = []
+        try:
+            prefetch_model_if_needed(
+                model_name=BS_ROFORMER_6S_MODEL,
+                models_dir=models_dir,
+                stage_pct=0.02,
+                stage_label="Separação 6 Stems (BS-Roformer-SW)",
+                progress_cb=progress_cb,
+                cancel_event=cancel_event,
+            )
+            out_dir = work_root_sw / "out"
             out_dir.mkdir(parents=True, exist_ok=True)
             s_files = _run_audio_separator_stage(
                 input_wav=request.canonical_wav_path,
@@ -624,10 +999,11 @@ class LocalAudioSeparatorBackend:
                 sr=sr,
                 stage_pct_start=0.05,
                 stage_pct_end=0.95,
-                stage_label="Separação 6 Stems (BS-RoFormer-SW)",
+                stage_label="Separação 6 Stems (BS-Roformer-SW)",
                 progress_cb=progress_cb,
                 cancel_event=cancel_event,
                 process_cb=process_cb,
+                total_bars=1,
             )
             stems = {}
             for k in CANONICAL_STEMS:
@@ -638,14 +1014,20 @@ class LocalAudioSeparatorBackend:
                     stems[k] = np.zeros((2, target_len), dtype=np.float32)
 
             recon_sum = sum(stems[k] for k in CANONICAL_STEMS)
-            lag = measure_alignment_lag(full_audio, recon_sum, max_lag_samples=2048)
-            if lag != 0:
-                logger.warning("Correcting BS-RoFormer-SW alignment lag of %d samples", lag)
-                for k in CANONICAL_STEMS:
-                    stems[k] = shift_audio_samples(stems[k], lag)
+            lag, conf = measure_alignment_lag_with_confidence(
+                full_audio, recon_sum, max_lag_samples=2048, sr=sr
+            )
+            if conf >= LAG_CONFIDENCE_THRESHOLD:
+                if lag != 0:
+                    logger.warning("Correcting BS-RoFormer-SW alignment lag of %d samples (conf=%.3f)", lag, conf)
+                    for k in CANONICAL_STEMS:
+                        stems[k] = shift_audio_samples(stems[k], lag)
+            else:
+                warnings_sw.append(f"Alinhamento BS-RoFormer-SW com baixa confiança (r={conf:.3f}); ajuste ignorado.")
+                lag = 0
 
-            bed_ref = stems["guitar"] + stems["piano"] + stems["other"]
-            bed_snr = compute_reconstruction_snr_db(bed_ref, stems["guitar"] + stems["piano"] + stems["other"])
+            # Non-tautological reconstruction SNR comparing full_audio vs sum of all 6 SW stems
+            bed_snr = compute_reconstruction_snr_db(full_audio, sum(stems[k] for k in CANONICAL_STEMS))
 
             if progress_cb:
                 progress_cb(1.0, "separating", "Separação BS-RoFormer-SW concluída.")
@@ -660,7 +1042,13 @@ class LocalAudioSeparatorBackend:
                 harmonic_bed_snr_db=bed_snr,
                 alignment_lag_samples=lag,
                 separate_sec=round(time.monotonic() - t0, 2),
+                stage_alignment_lags_samples={"stage1": lag},
+                stage_lag_confidences={"stage1": conf},
+                stage_pre_residual_snr_db={"stage1": bed_snr},
+                warnings=warnings_sw,
             )
+        finally:
+            shutil.rmtree(work_root_sw, ignore_errors=True)
 
 
 class LocalDemucsBackend:

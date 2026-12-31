@@ -16,16 +16,19 @@ import {
   Trash2,
   Undo2,
 } from "lucide-react";
+import type { MultitrackAudioEngine } from "../audio/MultitrackAudioEngine";
 import type { ProjectMap, ShowItem, ShowSongItem } from "../types";
 import type { ShowMixScope, UseShowModeResult } from "../hooks/useShowMode";
 import { computeShowTrimDb, formatLufsBadge } from "../utils/loudness";
 import { resolveDisplayKey } from "../utils/musicalKey";
+import { ShowMasterLauncher } from "./ShowMasterLauncher";
 
 interface ShowSetlistPanelProps {
   showMode: UseShowModeResult;
   projects: ProjectMap[];
   activeProject: ProjectMap | null;
   busyProjectIds?: ReadonlySet<string>;
+  engine?: MultitrackAudioEngine | null;
   isPlaying: boolean;
   stageLocked?: boolean;
   onSelectSongItem: (index: number, item: ShowSongItem) => void;
@@ -36,6 +39,7 @@ interface ShowSetlistPanelProps {
   onUndoShow?: () => void;
   onRedoShow?: () => void;
   onOpenStageSettings?: () => void;
+  onOpenMasterRack?: () => void;
   sidebarSide?: "left" | "right";
   onToggleSidebarSide?: () => void;
   backupActionsSlot?: React.ReactNode;
@@ -51,6 +55,7 @@ export const ShowSetlistPanel: React.FC<ShowSetlistPanelProps> = ({
   projects,
   activeProject,
   busyProjectIds,
+  engine = null,
   isPlaying,
   stageLocked = false,
   onSelectSongItem,
@@ -61,6 +66,7 @@ export const ShowSetlistPanel: React.FC<ShowSetlistPanelProps> = ({
   onUndoShow,
   onRedoShow,
   onOpenStageSettings,
+  onOpenMasterRack,
   sidebarSide = "right",
   onToggleSidebarSide,
   backupActionsSlot = null,
@@ -297,21 +303,22 @@ export const ShowSetlistPanel: React.FC<ShowSetlistPanelProps> = ({
             <div className="show-settings-card">
               <div className="field">
                 <label>Nivelar volume do show</label>
-                <select
-                  className="select"
-                  value={activeShow.target_lufs ?? ""}
-                  onChange={(e) =>
-                    showMode.updateShowSettings(
-                      { target_lufs: e.target.value === "" ? null : Number(e.target.value) },
-                      "Alterar alvo de volume do show"
-                    )
-                  }
-                >
-                  <option value="">Desligado</option>
-                  <option value="-14">-14 LUFS (Equilibrado)</option>
-                  <option value="-12">-12 LUFS (Alto)</option>
-                  <option value="-10">-10 LUFS (Forte)</option>
-                </select>
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                  <span style={{ fontSize: 11.5, color: "#cbd5e1", fontFamily: "ui-monospace, monospace" }}>
+                    {activeShow.target_lufs !== null && activeShow.target_lufs !== undefined
+                      ? `${activeShow.target_lufs.toFixed(1).replace(".", ",")} LUFS`
+                      : "Desligado"}
+                  </span>
+                  {onOpenMasterRack && (
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      onClick={onOpenMasterRack}
+                    >
+                      Ajustar no Master
+                    </button>
+                  )}
+                </div>
               </div>
               <label className="checkbox-row">
                 <span>Avanço automático</span>
@@ -505,12 +512,25 @@ export const ShowSetlistPanel: React.FC<ShowSetlistPanelProps> = ({
             const bpm = proj ? (proj.regions[0]?.target_bpm ?? proj.average_bpm) : null;
             const itemHasOverride = Object.keys(item.mix_overrides || {}).length > 0;
             const itemIsUpdating = Boolean(busyProjectIds?.has(item.project_id));
+            const effLufs =
+              proj && !proj.processed_loudness_dirty && proj.processed_loudness_lufs !== null && proj.processed_loudness_lufs !== undefined
+                ? proj.processed_loudness_lufs
+                : proj?.loudness_lufs;
+            const effPeak =
+              proj && !proj.processed_loudness_dirty && proj.processed_true_peak_db !== null && proj.processed_true_peak_db !== undefined
+                ? proj.processed_true_peak_db
+                : proj?.true_peak_db;
+            const limiterActive = Boolean(activeShow.master_chain?.enabled && activeShow.master_chain.limiter_enabled);
+            const maxBoostDb = activeShow.master_chain?.max_boost_db ?? 6.0;
             const computedTrimDb = proj
               ? computeShowTrimDb(
-                  proj.loudness_lufs,
-                  proj.true_peak_db,
+                  effLufs,
+                  effPeak,
                   activeShow.target_lufs ?? null,
-                  item.manual_trim_db ?? 0
+                  item.manual_trim_db ?? 0,
+                  -1.0,
+                  limiterActive,
+                  maxBoostDb
                 )
               : 0;
 
@@ -549,7 +569,8 @@ export const ShowSetlistPanel: React.FC<ShowSetlistPanelProps> = ({
                               className="show-chip"
                               title="Volume analisado e ajuste automático aplicado"
                             >
-                              {formatLufsBadge(proj.loudness_lufs, computedTrimDb)}
+                              {formatLufsBadge(effLufs, computedTrimDb)}
+                              {proj.processed_loudness_dirty ? " · Atualizando..." : ""}
                             </span>
                           )}
                         </>
@@ -693,6 +714,20 @@ export const ShowSetlistPanel: React.FC<ShowSetlistPanelProps> = ({
             </button>
           </div>
         </div>
+      )}
+      {activeShow && (
+        <ShowMasterLauncher
+          show={activeShow}
+          engine={engine}
+          locked={stageLocked}
+          onToggleEnabled={(nextChain) =>
+            showMode.updateShowSettings(
+              { master_chain: nextChain },
+              nextChain.enabled ? "Ligar Master do Show" : "Desligar Master do Show"
+            )
+          }
+          onOpenRack={() => onOpenMasterRack?.()}
+        />
       )}
       {(activeShow || (!stageLocked && backupActionsSlot)) && (
         <div className="show-runtime-footer" style={{ display: "flex", flexDirection: "column", gap: 6 }}>

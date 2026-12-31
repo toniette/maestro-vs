@@ -230,14 +230,63 @@ def test_startup_cleanup_removes_orphans_and_preserves_valid_projects(tmp_path: 
     stale_staging = valid / "staging" / "resep_abc"
     stale_staging.mkdir(parents=True)
     (stale_staging / "tmp.wav").write_bytes(b"123")
+    stale_sep = valid / "staging" / "sep_xyz"
+    stale_sep.mkdir(parents=True)
+    (stale_sep / "tmp.wav").write_bytes(b"123")
 
     startup_cleanup(tmp_path)
 
     assert not q_up.exists()
     assert not orphan.exists()
     assert not stale_staging.exists()
+    assert not stale_sep.exists()
     assert valid.exists()
     assert (valid / "project.json").exists()
+
+
+def test_explicit_sub_stage_prevents_suspend_during_download():
+    suspended: list[str] = []
+    fake_proc = MagicMock(spec=subprocess.Popen)
+    fake_proc.poll.return_value = None
+
+    q = JobQueueManager(max_queue_depth=4, start_workers=False)
+    q.playback_guard._suspend_fn = lambda _p: (suspended.append("stop") or True)
+    q.playback_guard._resume_fn = lambda _p: True
+    try:
+        q.playback_guard.update_lease("c_dl", True, "playing")
+
+        def runner(_cancel, pcb, proccb):
+            # Explicit sub_stage='downloading_model' even though stage text says 'Separando instrumentos'
+            pcb(20.0, "Separando instrumentos", "etapa 1 de 3", "downloading_model")
+            proccb(fake_proc)
+            assert suspended == []
+            pcb(40.0, "Separando instrumentos", "etapa 1 de 3", "separating")
+            assert suspended == ["stop"]
+            proccb(None)
+
+        q.enqueue("j_dl", "p_dl", "Download Guard", "import", SeparationEngine.BS_ROFORMER_CASCADE, runner)
+        task = q._lanes["heavy"].popleft()
+        q._execute_task(task)
+    finally:
+        q.stop()
+
+
+def test_has_active_stage_or_playback_lease_covers_show_mode_and_playing():
+    ctrl = PlaybackGuardController(lease_ttl_sec=5.0, start_watchdog=False)
+    assert ctrl.has_active_show_lease() is False
+    assert ctrl.has_active_stage_or_playback_lease() is False
+
+    ctrl.update_lease("c1", True, "show_mode")
+    assert ctrl.has_active_show_lease() is False
+    assert ctrl.has_active_stage_or_playback_lease() is True
+
+    ctrl.update_lease("c1", True, "playing")
+    assert ctrl.has_active_show_lease() is True
+    assert ctrl.has_active_stage_or_playback_lease() is True
+
+    ctrl.update_lease("c1", False, "idle")
+    assert ctrl.has_active_show_lease() is False
+    assert ctrl.has_active_stage_or_playback_lease() is False
 
 
 def test_separation_engine_none_uses_fast_lane():

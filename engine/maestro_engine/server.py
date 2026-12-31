@@ -85,6 +85,9 @@ from .separation_backends import (
     detect_compute_device,
     get_backend_capabilities,
 )
+from .dsp_models import TrackDspSettings, compute_track_dsp_hash
+from .loudness import measure_project_processed_loudness
+from .stems_catalog import MUSICAL_TRACK_IDS
 from .show_backup import export_show_backup, import_show_backup
 from .show_plans import (
     ShowPlan,
@@ -140,6 +143,50 @@ SHOWS_BASE_DIR = Path(os.environ.get("MAESTRO_SHOWS_DIR", str(PROJECTS_BASE_DIR.
 SHOWS_BASE_DIR.mkdir(parents=True, exist_ok=True)
 SHOW_LOCKS: Dict[str, threading.Lock] = {}
 SHOW_LOCKS_GUARD = threading.Lock()
+_LOUDNESS_REFRESH_GUARD = threading.Lock()
+_LOUDNESS_REFRESH_INFLIGHT: Dict[str, str] = {}
+
+
+def _schedule_processed_loudness_refresh(
+    project_id: str, expected_hash: str, base_dir: Optional[Path] = None
+) -> None:
+    """Single-flight background post-DSP loudness refresh; commits only if hash still matches."""
+    target_base_dir = base_dir if base_dir is not None else PROJECTS_BASE_DIR
+    with _LOUDNESS_REFRESH_GUARD:
+        _LOUDNESS_REFRESH_INFLIGHT[project_id] = expected_hash
+
+    def _run() -> None:
+        try:
+            pdir = get_project_dir(project_id, target_base_dir)
+            proj = load_project_map(project_id, base_dir=target_base_dir)
+            if compute_track_dsp_hash(proj.track_dsp) != expected_hash:
+                return
+            lufs, peak = measure_project_processed_loudness(pdir, proj)
+            with _get_project_lock(project_id):
+                cur = load_project_map(project_id, base_dir=target_base_dir)
+                if compute_track_dsp_hash(cur.track_dsp) != expected_hash:
+                    return
+                cur.processed_loudness_lufs = lufs
+                cur.processed_true_peak_db = peak
+                cur.processed_loudness_hash = expected_hash
+                cur.processed_loudness_dirty = False
+                save_project_map(cur, base_dir=target_base_dir)
+        except Exception as exc:
+            logger.warning("processed loudness refresh failed project_id=%s: %s", project_id, exc)
+            try:
+                with _get_project_lock(project_id):
+                    cur = load_project_map(project_id, base_dir=target_base_dir)
+                    if compute_track_dsp_hash(cur.track_dsp) == expected_hash:
+                        cur.processed_loudness_dirty = False
+                        save_project_map(cur, base_dir=target_base_dir)
+            except Exception:
+                pass
+        finally:
+            with _LOUDNESS_REFRESH_GUARD:
+                if _LOUDNESS_REFRESH_INFLIGHT.get(project_id) == expected_hash:
+                    _LOUDNESS_REFRESH_INFLIGHT.pop(project_id, None)
+
+    threading.Thread(target=_run, name=f"dsp-loudness-{project_id}", daemon=True).start()
 
 
 def _cleanup_expired_show_backups() -> None:
@@ -274,6 +321,7 @@ def health():
         "device": caps["device"],
         "models_dir": caps["models_dir"],
         "cached_models": caps["cached_models"],
+        "cached_ready_engines": caps["cached_ready_engines"],
         "active_backend": caps["active_backend"],
         "voices": get_available_voices(),
     }
@@ -1320,6 +1368,35 @@ def api_preview_voice(payload: VoicePreviewPayload):
         save_audio_wav(tmp.name, clip, sr=44100, bit_depth=16)
         data = Path(tmp.name).read_bytes()
     return Response(content=data, media_type="audio/wav", headers={"Cache-Control": "no-store"})
+
+
+@app.put("/api/projects/{project_id}/dsp", response_model=ProjectMap)
+def api_update_project_dsp(project_id: str, track_dsp: Dict[str, TrackDspSettings]):
+    safe_id = _safe_pid(project_id)
+    bad_keys = [k for k in track_dsp.keys() if k not in MUSICAL_TRACK_IDS]
+    if bad_keys:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Chaves de tratamento inválidas: {bad_keys}. Permitido apenas em {list(MUSICAL_TRACK_IDS)}.",
+        )
+    if JOB_QUEUE.playback_guard.has_active_stage_or_playback_lease():
+        raise HTTPException(
+            status_code=409,
+            detail="Não é possível alterar o tratamento das faixas durante reprodução ou no modo Show.",
+        )
+    _ensure_project_not_busy(safe_id)
+    with _get_project_lock(safe_id):
+        _ensure_project_not_busy(safe_id)
+        try:
+            project = load_project_map(safe_id, base_dir=PROJECTS_BASE_DIR)
+        except FileNotFoundError:
+            raise HTTPException(status_code=404, detail="Projeto não encontrado.")
+        project.track_dsp = dict(track_dsp)
+        target_hash = compute_track_dsp_hash(project.track_dsp)
+        project.processed_loudness_dirty = True
+        save_project_map(project, base_dir=PROJECTS_BASE_DIR)
+    _schedule_processed_loudness_refresh(safe_id, target_hash, base_dir=PROJECTS_BASE_DIR)
+    return project
 
 
 @app.post("/api/projects/{project_id}/export")

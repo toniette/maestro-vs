@@ -58,6 +58,9 @@ export interface ProcessingTelemetry {
   residual_policy: string;
   harmonic_bed_snr_db?: number | null;
   alignment_lag_samples: number;
+  stage_alignment_lags_samples?: Record<string, number>;
+  stage_lag_confidences?: Record<string, number>;
+  stage_pre_residual_snr_db?: Record<string, number>;
   linked_gain_scale: number;
   linked_gain_db: number;
   quantization_mode: "bypass_identity" | "rubberband_r3" | "librosa_fallback" | string;
@@ -271,7 +274,137 @@ export interface ProjectMap {
   transpose_semitones?: number;
   transpose_drums?: boolean;
   cached_transpositions?: TranspositionCacheEntry[];
+  track_dsp?: Record<string, TrackDspSettings>;
+  processed_loudness_lufs?: number | null;
+  processed_true_peak_db?: number | null;
+  processed_loudness_dirty?: boolean;
+  processed_loudness_hash?: string | null;
 }
+
+export type TrackInsertId = "polish" | "eq" | "gate" | "comp";
+export type MasterInsertId = "tape" | "eq" | "buscomp" | "multiband";
+export type EqFilterSlope = "6db" | "12db" | "lr12" | "18db" | "24db" | "lr24";
+export type EqBandFilterType = "bell" | "low_shelf" | "high_shelf" | "notch";
+export type EqSatMode = "tube" | "transistor";
+
+export interface EqBandSettings {
+  hz: number;
+  gain_db: number;
+  q: number;
+  filter_type?: EqBandFilterType;
+}
+
+export interface PolimentoParams {
+  enabled: boolean;
+  amount: number;
+  reverb_send_override?: number;
+  auto_makeup?: boolean;
+}
+
+export interface EqParams {
+  enabled: boolean;
+  hpf_hz: number;
+  hpf_slope?: EqFilterSlope;
+  lpf_hz: number;
+  lpf_slope?: EqFilterSlope;
+  sat_drive?: number;
+  sat_mode?: EqSatMode;
+  auto_makeup?: boolean;
+  bands: EqBandSettings[];
+}
+
+export interface GateParams {
+  enabled: boolean;
+  threshold_db: number;
+  range_db: number;
+  attack_ms: number;
+  hold_ms: number;
+  release_ms: number;
+}
+
+export interface CompParams {
+  enabled: boolean;
+  threshold_db: number;
+  ratio: number;
+  knee_db: number;
+  attack_ms: number;
+  release_ms: number;
+  makeup_db: number;
+  peak_clamp: boolean;
+  auto_makeup?: boolean;
+}
+
+export interface TrackDspSettings {
+  enabled: boolean;
+  customized?: boolean;
+  insert_order?: TrackInsertId[];
+  polish: PolimentoParams;
+  eq: EqParams;
+  gate: GateParams;
+  comp: CompParams;
+}
+
+export interface MasterEqParams {
+  enabled: boolean;
+  hpf_hz: number;
+  hpf_slope?: EqFilterSlope;
+  lpf_hz: number;
+  lpf_slope?: EqFilterSlope;
+  sat_drive?: number;
+  sat_mode?: EqSatMode;
+  auto_makeup?: boolean;
+  bands: EqBandSettings[];
+}
+
+export interface MasterBandParams {
+  threshold_db: number;
+  ratio: number;
+  attack_ms: number;
+  release_ms: number;
+  makeup_db: number;
+}
+
+export interface MasterTapeParams {
+  enabled: boolean;
+  drive: number;
+  tone: number;
+  width: number;
+  mono_bass_hz: number;
+  auto_makeup?: boolean;
+}
+
+export interface MasterBusCompParams {
+  enabled: boolean;
+  threshold_db: number;
+  ratio: number;
+  attack_ms: number;
+  release_ms: number;
+  makeup_db: number;
+  sc_hpf_hz: number;
+  mix: number;
+  auto_makeup?: boolean;
+}
+
+export interface MasterChainSettings {
+  enabled: boolean;
+  customized?: boolean;
+  master_order?: MasterInsertId[];
+  tape?: MasterTapeParams;
+  eq: MasterEqParams;
+  bus_comp?: MasterBusCompParams;
+  mb_enabled: boolean;
+  mb_auto_makeup?: boolean;
+  mb_f_low_hz: number;
+  mb_f_high_hz: number;
+  band_low: MasterBandParams;
+  band_mid: MasterBandParams;
+  band_high: MasterBandParams;
+  limiter_enabled: boolean;
+  limiter_ceiling_dbtp: number;
+  max_boost_db: number;
+}
+
+export type StageOutputMode = "stereo" | "split_lr_guides_left" | "split_lr_guides_right";
 
 export interface TranspositionCacheEntry {
   semitones: number;
@@ -327,6 +460,7 @@ export interface HealthInfo {
   device?: string;
   models_dir?: string;
   cached_models?: string[];
+  cached_ready_engines?: Record<string, boolean>;
   active_backend?: string;
   voices: VoiceOption[];
 }
@@ -385,6 +519,8 @@ export interface ShowPlan {
   auto_advance?: boolean;
   auto_advance_countdown_sec?: number;
   keep_guides_on_panic?: boolean;
+  master_chain?: MasterChainSettings | null;
+  stage_output_mode?: StageOutputMode;
   default_mix: Record<string, ShowTrackMixDefaults>;
   items: ShowItem[];
 }
@@ -399,6 +535,9 @@ export interface ExportRequest {
   exclude_vocals_from_vs_mix: boolean;
   track_gains: Record<string, number>;
   vs_trim_db?: number;
+  global_trim_db?: number;
+  apply_track_dsp?: boolean;
+  show_master_chain?: MasterChainSettings | null;
   transpose_semitones?: number;
   transpose_drums?: boolean;
   as_zip: boolean;

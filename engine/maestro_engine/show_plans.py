@@ -11,7 +11,10 @@ from typing import Annotated, Any, Dict, List, Literal, Optional, Union
 
 from pydantic import BaseModel, Field, field_validator
 
+from .dsp_models import MasterChainSettings
 from .stems_catalog import ALL_KNOWN_TRACK_IDS
+
+StageOutputMode = Literal["stereo", "split_lr_guides_left", "split_lr_guides_right"]
 
 logger = logging.getLogger(__name__)
 
@@ -70,6 +73,8 @@ class ShowPlan(BaseModel):
     auto_advance: bool = False
     auto_advance_countdown_sec: int = Field(default=4, ge=0, le=30)
     keep_guides_on_panic: bool = True
+    master_chain: Optional[MasterChainSettings] = None
+    stage_output_mode: StageOutputMode = "stereo"
     default_mix: Dict[str, ShowTrackMixDefaults] = Field(default_factory=dict)
     items: List[ShowItem] = Field(default_factory=list)
 
@@ -122,6 +127,8 @@ def migrate_show_plan(raw: Dict[str, Any]) -> Dict[str, Any]:
     data.setdefault("auto_advance", False)
     data.setdefault("auto_advance_countdown_sec", 4)
     data.setdefault("keep_guides_on_panic", True)
+    data.setdefault("master_chain", None)
+    data.setdefault("stage_output_mode", "stereo")
     data.setdefault("default_mix", {})
     data.setdefault("items", [])
     for it in data["items"]:
@@ -179,32 +186,25 @@ def list_show_plans(base_dir: Path) -> List[ShowPlan]:
 
 def duplicate_show_plan(show_id: str, base_dir: Path) -> ShowPlan:
     orig = load_show_plan(show_id, base_dir)
-    new_items: List[ShowItem] = []
-    for item in orig.items:
-        dumped = item.model_dump()
-        dumped["id"] = f"item_{uuid.uuid4().hex[:8]}"
-        if dumped["type"] == "song":
-            new_items.append(ShowSongItem.model_validate(dumped))
-        else:
-            new_items.append(ShowDividerItem.model_validate(dumped))
+    new_items: List[ShowItem] = [
+        item.model_copy(deep=True, update={"id": f"item_{uuid.uuid4().hex[:8]}"})
+        for item in orig.items
+    ]
 
     base_name = orig.name.strip()
     suffix = " (Cópia)"
     new_name = (base_name[: max(1, 80 - len(suffix))] + suffix) if len(base_name) + len(suffix) > 80 else (base_name + suffix)
     now = datetime.now(timezone.utc).isoformat()
-    copy = ShowPlan(
-        schema_version=1,
-        show_id=f"show_{uuid.uuid4().hex[:10]}",
-        name=new_name,
-        created_at=now,
-        updated_at=now,
-        master_volume=orig.master_volume,
-        target_lufs=orig.target_lufs,
-        auto_advance=orig.auto_advance,
-        auto_advance_countdown_sec=orig.auto_advance_countdown_sec,
-        keep_guides_on_panic=orig.keep_guides_on_panic,
-        default_mix={k: v.model_copy(deep=True) for k, v in orig.default_mix.items()},
-        items=new_items,
+    copy = orig.model_copy(
+        deep=True,
+        update={
+            "schema_version": 1,
+            "show_id": f"show_{uuid.uuid4().hex[:10]}",
+            "name": new_name,
+            "created_at": now,
+            "updated_at": now,
+            "items": new_items,
+        },
     )
     save_show_plan(copy, base_dir)
     return copy

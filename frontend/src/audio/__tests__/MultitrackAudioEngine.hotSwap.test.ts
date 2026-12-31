@@ -240,7 +240,8 @@ describe("MultitrackAudioEngine hotSwapTrack & authKey", () => {
     const firstClipSrc = createdSources[1];
     expect(firstClipSrc.start).toHaveBeenCalledWith(expect.any(Number), 0.5, 0.5);
 
-    // Live reschedule moves clip to 8.0s — drums MUST keep running undisturbed
+    // Live reschedule moves clip to 8.0s — drums MUST keep running undisturbed,
+    // old active clip stops once, and 8.0s is NOT eagerly scheduled outside lookahead
     engine.setRegenciaSchedule(
       [{ phrase_key: "+10%|refrão", text: "Refrão", rate: "+10%", start_sec: 8.0, max_duration_sec: 5.0, gain: 1.0 }],
       0.9,
@@ -248,6 +249,15 @@ describe("MultitrackAudioEngine hotSwapTrack & authKey", () => {
     );
     expect(drumsSrc.stop).not.toHaveBeenCalled();
     expect(firstClipSrc.stop).toHaveBeenCalledTimes(1);
+    expect(createdSources.length).toBe(2);
+
+    // Moving a clip into the active lookahead window (5.08s) schedules it immediately
+    engine.setRegenciaSchedule(
+      [{ phrase_key: "+10%|refrão", text: "Refrão", rate: "+10%", start_sec: 5.08, max_duration_sec: 5.0, gain: 1.0 }],
+      0.9,
+      true
+    );
+    expect(drumsSrc.stop).not.toHaveBeenCalled();
     expect(createdSources.length).toBe(3);
     engine.dispose();
   });

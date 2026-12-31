@@ -181,3 +181,28 @@ def test_show_plan_preserves_simple_vs_music_track():
     assert "music" in migrated["default_mix"]
     assert migrated["default_mix"]["music"] == {"volume": 0.88, "pan": 0.0, "muted": False}
     assert migrated["items"][0]["mix_overrides"]["music"] == {"volume": 0.72}
+    assert migrated["master_chain"] is None
+    assert migrated["stage_output_mode"] == "stereo"
+
+
+def test_duplicate_show_preserves_master_chain_and_stage_output_mode(tmp_path: Path):
+    from maestro_engine.dsp_models import MasterChainSettings
+
+    shows_dir = tmp_path / "shows"
+    orig = ShowPlan(
+        name="Turnê 2026",
+        target_lufs=-14.0,
+        stage_output_mode="split_lr_guides_left",
+        master_chain=MasterChainSettings(enabled=True, mb_enabled=True, limiter_ceiling_dbtp=-1.2, max_boost_db=7.5),
+        items=[ShowSongItem(project_id="vs_1", cached_title="Faixa 1")],
+    )
+    show_plans.save_show_plan(orig, shows_dir)
+    dup = show_plans.duplicate_show_plan(orig.show_id, shows_dir)
+    assert dup.show_id != orig.show_id
+    assert dup.items[0].id != orig.items[0].id
+    assert dup.stage_output_mode == "split_lr_guides_left"
+    assert dup.master_chain is not None
+    assert dup.master_chain.enabled is True
+    assert dup.master_chain.mb_enabled is True
+    assert dup.master_chain.limiter_ceiling_dbtp == pytest.approx(-1.2)
+    assert dup.master_chain.max_boost_db == pytest.approx(7.5)

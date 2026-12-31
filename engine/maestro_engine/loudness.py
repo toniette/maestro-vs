@@ -102,18 +102,86 @@ def measure_project_vs_loudness(
     return measure_loudness_ebur128_files(wav_paths, timeout_sec=timeout_sec)
 
 
+def measure_project_processed_loudness(
+    pdir: Path,
+    project: ProjectMap,
+    timeout_sec: float = 60.0,
+) -> Tuple[Optional[float], Optional[float]]:
+    """
+    Measure integrated LUFS and true peak (dBTP) across MUSICAL_TRACK_IDS after applying
+    saved ProjectMap.track_dsp through NativeChannelStrip + deterministic shared room IR bus.
+    Strictly excludes click/regencia/regencia_original.
+    """
+    has_active_dsp = any(
+        tid in MUSICAL_TRACK_IDS and cfg.is_active()
+        for tid, cfg in (project.track_dsp or {}).items()
+    )
+    if not has_active_dsp:
+        return measure_project_vs_loudness(pdir, project, timeout_sec=timeout_sec)
+
+    import tempfile
+    import numpy as np
+    from .audio_io import load_audio_stereo, pad_or_trim, save_audio_wav
+    from .dsp_native import NativeChannelStrip, convolve_stereo_room_ir, generate_room_ir
+
+    tracks_dir = pdir / "tracks"
+    sr = int(project.sample_rate or 44100)
+    processed: dict[str, np.ndarray] = {}
+    room_send_sum: Optional[np.ndarray] = None
+    max_len = 0
+
+    for tr in project.tracks:
+        if tr.id not in MUSICAL_TRACK_IDS:
+            continue
+        wp = tracks_dir / tr.filename
+        if not wp.exists():
+            continue
+        audio, _ = load_audio_stereo(wp, sr=sr)
+        max_len = max(max_len, audio.shape[1])
+        cfg = project.track_dsp.get(tr.id)
+        if cfg is not None and cfg.is_active():
+            with NativeChannelStrip(sr) as strip:
+                strip.set_settings(cfg, tr.id)
+                out, rev_send = strip.process_stereo(audio)
+            processed[tr.id] = out
+            if rev_send > 1e-6:
+                if room_send_sum is None:
+                    room_send_sum = np.zeros((2, out.shape[1]), dtype=np.float32)
+                if room_send_sum.shape[1] < out.shape[1]:
+                    room_send_sum = pad_or_trim(room_send_sum, out.shape[1])
+                room_send_sum[:, : out.shape[1]] += out * float(rev_send)
+        else:
+            processed[tr.id] = audio
+
+    if not processed or max_len == 0:
+        return None, None
+
+    mix = np.zeros((2, max_len), dtype=np.float32)
+    for arr in processed.values():
+        mix += pad_or_trim(arr, max_len)
+    if room_send_sum is not None:
+        ir = generate_room_ir(sr)
+        mix += convolve_stereo_room_ir(pad_or_trim(room_send_sum, max_len), ir, target_len=max_len)
+
+    with tempfile.NamedTemporaryFile(suffix=".wav", delete=True) as tmp:
+        save_audio_wav(tmp.name, mix, sr=sr, bit_depth=32, peak_limit=False)
+        return measure_loudness_ebur128_files([Path(tmp.name)], timeout_sec=timeout_sec)
+
+
 def compute_show_trim_db(
     loudness_lufs: Optional[float],
     true_peak_db: Optional[float],
     target_lufs: Optional[float],
     manual_trim_db: float = 0.0,
     ceiling_dbtp: float = -1.0,
+    limiter_active: bool = False,
+    max_boost_db: float = 6.0,
 ) -> float:
     """
-    Unified 5-arg loudness trim calculation mirrored 1:1 in frontend/src/utils/loudness.ts.
-    - When target_lufs is None: returns manual_trim_db clamped to [-18, +12] and true-peak ceiling.
-    - When target_lufs is set and loudness_lufs is present: (target_lufs - loudness_lufs) + manual_trim_db,
-      clamped to [-18, +12] and bounded by (ceiling_dbtp - true_peak_db) so shows never clip.
+    Unified loudness trim calculation mirrored 1:1 in frontend/src/utils/loudness.ts.
+    - When target_lufs is None: returns manual_trim_db clamped to [-18, +12] and safety clamp.
+    - When limiter_active is False: bounds trim by (ceiling_dbtp - true_peak_db).
+    - When limiter_active is True: relaxes raw true-peak clamp to bounded boost guardrail max_boost_db.
     """
     manual = float(manual_trim_db or 0.0)
     if target_lufs is None or loudness_lufs is None:
@@ -122,7 +190,9 @@ def compute_show_trim_db(
         raw_db = (float(target_lufs) - float(loudness_lufs)) + manual
 
     clamped = max(-18.0, min(12.0, raw_db))
-    if true_peak_db is not None:
+    if limiter_active:
+        clamped = min(clamped, max(0.0, float(max_boost_db)))
+    elif true_peak_db is not None:
         max_safe = float(ceiling_dbtp) - float(true_peak_db)
         clamped = min(clamped, max_safe)
     return round(clamped, 2)

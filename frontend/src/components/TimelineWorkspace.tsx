@@ -45,6 +45,8 @@ interface TimelineWorkspaceProps {
   onChangeMix: (trackId: string, patch: Partial<TrackMixState>) => void;
   onMixGestureStart?: (key: string) => void;
   onMixGestureEnd?: (key: string, label: string) => void;
+  activeTreatmentTrackIds?: Set<string>;
+  onOpenTrackTreatment?: (trackId: string) => void;
   onApplyStageSplit: () => void;
   onResetStereoPan: () => void;
   currentTime: number;
@@ -163,6 +165,8 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
   onChangeMix,
   onMixGestureStart,
   onMixGestureEnd,
+  activeTreatmentTrackIds,
+  onOpenTrackTreatment,
   onApplyStageSplit,
   onResetStereoPan,
   currentTime,
@@ -1150,6 +1154,8 @@ export const TimelineWorkspace: React.FC<TimelineWorkspaceProps> = ({
               onChangeMix={onChangeMix}
               onMixGestureStart={onMixGestureStart}
               onMixGestureEnd={onMixGestureEnd}
+              hasTreatmentActive={Boolean(activeTreatmentTrackIds?.has(tr.id))}
+              onOpenTreatment={onOpenTrackTreatment}
             />
           ))}
         </div>

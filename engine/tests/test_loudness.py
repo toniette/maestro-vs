@@ -64,6 +64,11 @@ def test_compute_show_trim_db_parity_and_ceiling():
     assert compute_show_trim_db(-14.0, -2.0, None, 2.5, -1.0) == 1.0
     assert compute_show_trim_db(-40.0, -30.0, -10.0, 0.0, -1.0) == 12.0
     assert compute_show_trim_db(-2.0, -10.0, -24.0, 0.0, -1.0) == -18.0
+    # When limiter_active=True, raw true-peak ceiling relaxes to bounded max_boost_db guardrail
+    assert compute_show_trim_db(-20.0, -2.0, -14.0, 0.0, -1.0, limiter_active=False) == 1.0
+    assert compute_show_trim_db(-20.0, -2.0, -14.0, 0.0, -1.0, limiter_active=True, max_boost_db=6.0) == 6.0
+    assert compute_show_trim_db(-24.0, -2.0, -14.0, 0.0, -1.0, limiter_active=True, max_boost_db=6.0) == 6.0
+    assert compute_show_trim_db(-24.0, -2.0, -14.0, 0.0, -1.0, limiter_active=True, max_boost_db=9.0) == 9.0
 
 
 def test_security_project_id_and_track_id_traversal_return_400():

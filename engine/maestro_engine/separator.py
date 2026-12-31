@@ -39,6 +39,7 @@ def separate_stems_with_result(
     progress_cb: Optional[ProgressCb] = None,
     cancel_event: Optional[threading.Event] = None,
     process_cb: Optional[ProcessCb] = None,
+    work_dir: Optional[Path] = None,
 ) -> SeparationResult:
     """
     Execute stem separation via the configured SeparationBackend.
@@ -50,6 +51,7 @@ def separate_stems_with_result(
         sample_rate=sr,
         engine=engine,
         target_samples=target_samples,
+        work_dir=work_dir,
     )
     if process_cb is not None:
         return backend.separate(
@@ -72,14 +74,37 @@ def separate_stems(
     engine: SeparationEngine,
     progress_cb: Optional[Callable[[float, str], None]] = None,
     cancel_event: Optional[threading.Event] = None,
+    work_dir: Optional[Path] = None,
 ) -> Tuple[Dict[str, np.ndarray], str]:
     """
     Backward-compatible facade around separate_stems_with_result().
-    Materializes a canonical float32 WAV if needed and propagates neural errors explicitly.
+    Materializes a canonical float32 WAV in work_dir (or temp dir if omitted)
+    and propagates neural errors explicitly.
     """
     def _wrap_cb(pct: float, _sub: str, detail: str) -> None:
         if progress_cb:
             progress_cb(pct, detail)
+
+    if work_dir is not None:
+        work_dir.mkdir(parents=True, exist_ok=True)
+        canon_wav = work_dir / "canonical_input.wav"
+        try:
+            save_audio_wav(canon_wav, pad_or_trim(audio, audio.shape[1]), sr=sr, bit_depth=32, peak_limit=False)
+            res = separate_stems_with_result(
+                canonical_wav_path=canon_wav,
+                target_samples=audio.shape[1],
+                sr=sr,
+                engine=engine,
+                progress_cb=_wrap_cb if progress_cb else None,
+                cancel_event=cancel_event,
+                work_dir=work_dir,
+            )
+            return res.stems, res.engine_used
+        finally:
+            try:
+                canon_wav.unlink(missing_ok=True)
+            except Exception:
+                pass
 
     with tempfile.TemporaryDirectory(prefix="maestro_canon_") as td:
         canon_wav = Path(td) / "canonical_input.wav"

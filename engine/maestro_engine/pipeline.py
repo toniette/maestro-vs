@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import inspect
 import json
 import logging
 import os
@@ -79,7 +80,7 @@ from .multitrack_ingest import (
     extract_split_channel_audio,
     ingest_multitrack_pack,
 )
-from .separation_backends import SeparationCancelledError
+from .separation_backends import SeparationCancelledError, is_engine_cached
 from .separator import separate_stems_with_result
 from .stems_catalog import (
     CANONICAL_STEMS,
@@ -111,8 +112,31 @@ logger = logging.getLogger(__name__)
 
 WORKSPACE_PROJECTS_DIR = Path(__file__).resolve().parent.parent / "projects"
 MIN_FREE_DISK_BYTES = int(1.5 * 1024 * 1024 * 1024)  # 1.5 GiB safety margin for staging
+MIN_FREE_DISK_CACHED_NEURAL_BYTES = int(2.0 * 1024 * 1024 * 1024)
+MIN_FREE_DISK_UNCACHED_NEURAL_BYTES = int(4.0 * 1024 * 1024 * 1024)
 
-ProgressCb = Callable[[float, str, str], None]
+ProgressCb = Callable[..., None]
+
+
+def _required_free_disk_bytes(engine: SeparationEngine) -> Tuple[int, str]:
+    if engine in (SeparationEngine.BS_ROFORMER_CASCADE, SeparationEngine.BS_ROFORMER_SW):
+        if is_engine_cached(engine):
+            return MIN_FREE_DISK_CACHED_NEURAL_BYTES, "2,0 GiB"
+        return MIN_FREE_DISK_UNCACHED_NEURAL_BYTES, "4,0 GiB"
+    return MIN_FREE_DISK_BYTES, "1,5 GiB"
+
+
+def _progress_accepts_sub_stage(cb: Optional[ProgressCb]) -> bool:
+    if cb is None:
+        return False
+    try:
+        sig = inspect.signature(cb)
+        params = list(sig.parameters.values())
+        if any(p.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD) for p in params):
+            return True
+        return len(params) >= 4
+    except (TypeError, ValueError):
+        return False
 
 
 def validate_project_id(project_id: str, base_dir: Optional[Path] = None) -> str:
@@ -857,10 +881,11 @@ def run_full_pipeline(
     pid = project_id or f"vs_{uuid.uuid4().hex[:10]}"
     pdir = get_project_dir(pid, base_dir)
     base_dir.mkdir(parents=True, exist_ok=True)
+    req_disk, req_disk_label = _required_free_disk_bytes(config.separation_engine)
     free_bytes = shutil.disk_usage(base_dir).free
-    if free_bytes < MIN_FREE_DISK_BYTES:
+    if free_bytes < req_disk:
         raise RuntimeError(
-            f"Espaço livre insuficiente para importar com segurança ({free_bytes / (1024**3):.2f} GiB livres; mínimo 1,5 GiB)."
+            f"Espaço livre insuficiente para importar com segurança ({free_bytes / (1024**3):.2f} GiB livres; mínimo {req_disk_label})."
         )
 
     raw_stems_dir = pdir / "raw_stems"
@@ -869,10 +894,14 @@ def run_full_pipeline(
     raw_stems_dir.mkdir(parents=True, exist_ok=True)
     tracks_dir.mkdir(parents=True, exist_ok=True)
     committed = False
+    cb_supports_sub = _progress_accepts_sub_stage(progress_cb)
 
-    def emit(pct: float, stage: str, detail: str = "") -> None:
+    def emit(pct: float, stage: str, detail: str = "", sub_stage: Optional[str] = None) -> None:
         if progress_cb:
-            progress_cb(pct, stage, detail)
+            if cb_supports_sub:
+                progress_cb(pct, stage, detail, sub_stage)
+            else:
+                progress_cb(pct, stage, detail)
 
     def check_cancel() -> None:
         if cancel_event is not None and cancel_event.is_set():
@@ -937,14 +966,20 @@ def run_full_pipeline(
             sep_lag_samples = 0
             sep_separate_sec = 0.0
             sep_engine_used = SeparationEngine.NONE.value
+            sep_stage_lags: Dict[str, int] = {}
+            sep_stage_confs: Dict[str, float] = {}
+            sep_stage_snrs: Dict[str, float] = {}
+            sep_warnings: List[str] = []
         else:
-            emit(10.0, "Separando instrumentos", "Isolando voz, bateria, baixo, guitarra e teclado...")
+            emit(10.0, "Separando instrumentos", "Isolando voz, bateria, baixo, guitarra e teclado...", sub_stage="loading_model")
 
-            def sep_cb(frac: float, _sub: str, msg: str) -> None:
-                emit(10.0 + frac * 45.0, "Separando instrumentos", msg)
+            def sep_cb(frac: float, sub: str, msg: str) -> None:
+                emit(10.0 + frac * 45.0, "Separando instrumentos", msg, sub_stage=sub)
 
-            with tempfile.TemporaryDirectory(prefix="maestro_canon_") as td:
-                canon_wav = Path(td) / "canonical_44k1_f32.wav"
+            staging_sep = pdir / "staging" / f"sep_{uuid.uuid4().hex[:8]}"
+            staging_sep.mkdir(parents=True, exist_ok=True)
+            try:
+                canon_wav = staging_sep / "canonical_44k1_f32.wav"
                 save_audio_wav(canon_wav, full_audio, sr=sr, bit_depth=32, peak_limit=False)
                 sep_kwargs = dict(
                     canonical_wav_path=canon_wav,
@@ -953,10 +988,16 @@ def run_full_pipeline(
                     engine=config.separation_engine,
                     progress_cb=sep_cb,
                     cancel_event=cancel_event,
+                    work_dir=staging_sep,
                 )
                 if process_cb is not None:
                     sep_kwargs["process_cb"] = process_cb
                 sep_res = separate_stems_with_result(**sep_kwargs)
+            finally:
+                shutil.rmtree(staging_sep, ignore_errors=True)
+                staging_parent = pdir / "staging"
+                if staging_parent.exists() and not any(staging_parent.iterdir()):
+                    staging_parent.rmdir()
 
             check_cancel()
             raw_stems = sep_res.stems
@@ -968,6 +1009,10 @@ def run_full_pipeline(
             sep_lag_samples = sep_res.alignment_lag_samples
             sep_separate_sec = sep_res.separate_sec
             sep_engine_used = sep_res.engine_used
+            sep_stage_lags = dict(getattr(sep_res, "stage_alignment_lags_samples", {}) or {})
+            sep_stage_confs = dict(getattr(sep_res, "stage_lag_confidences", {}) or {})
+            sep_stage_snrs = dict(getattr(sep_res, "stage_pre_residual_snr_db", {}) or {})
+            sep_warnings = list(getattr(sep_res, "warnings", []) or [])
 
         for key, arr in raw_stems.items():
             save_audio_wav(raw_stems_dir / f"{key}.wav", arr, sr=sr, bit_depth=32, peak_limit=False)
@@ -1089,7 +1134,7 @@ def run_full_pipeline(
         )
 
         check_cancel()
-        warnings: List[str] = list(lead_in_plan.warnings)
+        warnings: List[str] = list(lead_in_plan.warnings) + sep_warnings
         if trim_analysis.bailout_reason:
             warnings.append(f"Auto-trim ignorado com segurança ({trim_analysis.bailout_reason}).")
 
@@ -1102,6 +1147,9 @@ def run_full_pipeline(
             residual_policy=sep_residual_policy,
             harmonic_bed_snr_db=sep_harmonic_snr,
             alignment_lag_samples=sep_lag_samples,
+            stage_alignment_lags_samples=sep_stage_lags,
+            stage_lag_confidences=sep_stage_confs,
+            stage_pre_residual_snr_db=sep_stage_snrs,
             linked_gain_scale=round(float(rendered["linked_gain"]), 6),
             linked_gain_db=float(rendered["linked_gain_db"]),
             quantization_mode=str(rendered["quant_mode"]),
@@ -1234,10 +1282,11 @@ def run_multitrack_pipeline(
     pid = project_id or f"vs_{uuid.uuid4().hex[:10]}"
     pdir = get_project_dir(pid, base_dir)
     base_dir.mkdir(parents=True, exist_ok=True)
+    req_disk, req_disk_label = _required_free_disk_bytes(config.separation_engine)
     free_bytes = shutil.disk_usage(base_dir).free
-    if free_bytes < MIN_FREE_DISK_BYTES:
+    if free_bytes < req_disk:
         raise RuntimeError(
-            f"Espaço livre insuficiente para importar com segurança ({free_bytes / (1024**3):.2f} GiB livres; mínimo 1,5 GiB)."
+            f"Espaço livre insuficiente para importar com segurança ({free_bytes / (1024**3):.2f} GiB livres; mínimo {req_disk_label})."
         )
 
     raw_stems_dir = pdir / "raw_stems"
@@ -1246,10 +1295,14 @@ def run_multitrack_pipeline(
     raw_stems_dir.mkdir(parents=True, exist_ok=True)
     tracks_dir.mkdir(parents=True, exist_ok=True)
     committed = False
+    cb_supports_sub = _progress_accepts_sub_stage(progress_cb)
 
-    def emit(pct: float, stage: str, detail: str = "") -> None:
+    def emit(pct: float, stage: str, detail: str = "", sub_stage: Optional[str] = None) -> None:
         if progress_cb:
-            progress_cb(pct, stage, detail)
+            if cb_supports_sub:
+                progress_cb(pct, stage, detail, sub_stage)
+            else:
+                progress_cb(pct, stage, detail)
 
     def check_cancel() -> None:
         if cancel_event is not None and cancel_event.is_set():
@@ -1912,15 +1965,21 @@ def reseparate_project(
     source_path = _find_source_file(pdir, project)
 
     # Disk safety check before creating staging copies
+    req_disk, req_disk_label = _required_free_disk_bytes(engine)
     free_bytes = shutil.disk_usage(pdir).free
-    if free_bytes < MIN_FREE_DISK_BYTES:
+    if free_bytes < req_disk:
         raise RuntimeError(
-            f"Espaço livre insuficiente para re-separação segura ({free_bytes / (1024**3):.2f} GiB livres; mínimo 1,5 GiB)."
+            f"Espaço livre insuficiente para re-separação segura ({free_bytes / (1024**3):.2f} GiB livres; mínimo {req_disk_label})."
         )
 
-    def emit(pct: float, stage: str, detail: str = "") -> None:
+    cb_supports_sub = _progress_accepts_sub_stage(progress_cb)
+
+    def emit(pct: float, stage: str, detail: str = "", sub_stage: Optional[str] = None) -> None:
         if progress_cb:
-            progress_cb(pct, stage, detail)
+            if cb_supports_sub:
+                progress_cb(pct, stage, detail, sub_stage)
+            else:
+                progress_cb(pct, stage, detail)
 
     staging_root = pdir / "staging" / f"resep_{uuid.uuid4().hex[:8]}"
     staging_raw = staging_root / "raw_stems"
@@ -1929,15 +1988,15 @@ def reseparate_project(
     staging_tracks.mkdir(parents=True, exist_ok=True)
 
     try:
-        emit(5.0, "Preparando nova separação", f"Lendo {source_path.name}...")
+        emit(5.0, "Preparando nova separação", f"Lendo {source_path.name}...", sub_stage="loading_model")
         full_audio, sr = load_audio_stereo(source_path, sr=sr)
         target_len = int(full_audio.shape[1])
 
         canon_wav = staging_root / "canonical_44k1_f32.wav"
         save_audio_wav(canon_wav, full_audio, sr=sr, bit_depth=32, peak_limit=False)
 
-        def sep_cb(frac: float, _sub: str, msg: str) -> None:
-            emit(8.0 + frac * 68.0, "Separando instrumentos novamente", msg)
+        def sep_cb(frac: float, sub: str, msg: str) -> None:
+            emit(8.0 + frac * 68.0, "Separando instrumentos novamente", msg, sub_stage=sub)
 
         sep_kwargs = dict(
             canonical_wav_path=canon_wav,
@@ -1946,6 +2005,7 @@ def reseparate_project(
             engine=engine,
             progress_cb=sep_cb,
             cancel_event=cancel_event,
+            work_dir=staging_root,
         )
         if process_cb is not None:
             sep_kwargs["process_cb"] = process_cb
@@ -2025,11 +2085,14 @@ def reseparate_project(
                 residual_policy=sep_res.residual_policy,
                 harmonic_bed_snr_db=sep_res.harmonic_bed_snr_db,
                 alignment_lag_samples=sep_res.alignment_lag_samples,
+                stage_alignment_lags_samples=dict(getattr(sep_res, "stage_alignment_lags_samples", {}) or {}),
+                stage_lag_confidences=dict(getattr(sep_res, "stage_lag_confidences", {}) or {}),
+                stage_pre_residual_snr_db=dict(getattr(sep_res, "stage_pre_residual_snr_db", {}) or {}),
                 stage_timings_sec={
                     "separate_sec": sep_res.separate_sec,
                     "total_sec": round(time.monotonic() - t_total, 2),
                 },
-                warnings=[],
+                warnings=list(getattr(sep_res, "warnings", []) or []),
             )
             _apply_render_metadata(project, tempo_res, updated_cues, rendered, eff_trim_start, eff_trim_end, sr)
             clear_project_transpositions(pdir, project)
@@ -2037,7 +2100,7 @@ def reseparate_project(
             project.loudness_lufs = lufs_rs
             project.true_peak_db = peak_rs
             try:
-                key_res_rs = detect_key_from_stems_dict(raw_stems, sr=sr, start_sample=eff_trim_start, end_sample=eff_trim_end)
+                key_res_rs = detect_key_from_stems_dict(sep_res.stems, sr=sr, start_sample=eff_trim_start, end_sample=eff_trim_end)
                 _apply_detected_key(project, key_res_rs, force=False)
             except Exception as exc:
                 logger.warning("Key detection failed on reseparate project_id=%s: %s", project_id, exc)

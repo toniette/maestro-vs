@@ -3,6 +3,7 @@ import type {
   CueEvent,
   RegenciaSettings,
   TempoRegion,
+  TrackDspSettings,
   TrackMixState,
   TrimSettings,
 } from "../types";
@@ -14,7 +15,8 @@ export type StudioHistoryState =
   | { domain: "regions"; regions: TempoRegion[] }
   | { domain: "click"; click: ClickSettings }
   | { domain: "trim"; trim: TrimSettings }
-  | { domain: "mix"; mixStates: Record<string, TrackMixState>; masterVolume: number };
+  | { domain: "mix"; mixStates: Record<string, TrackMixState>; masterVolume: number }
+  | { domain: "track_dsp"; trackDsp: Record<string, TrackDspSettings> };
 
 export function cloneStudioValue<T>(val: T): T {
   return JSON.parse(JSON.stringify(val)) as T;
@@ -201,6 +203,51 @@ export function useStudioHistory(activeProjectId: string | null) {
           domain: "mix",
           mixStates: cloneStudioValue(after.mixStates),
           masterVolume: after.masterVolume,
+        },
+        label
+      );
+    },
+    pushTrackDsp: (
+      label: string,
+      before: Record<string, TrackDspSettings>,
+      after: Record<string, TrackDspSettings>
+    ) => {
+      stack.push({
+        label,
+        before: { domain: "track_dsp", trackDsp: cloneStudioValue(before) },
+        after: { domain: "track_dsp", trackDsp: cloneStudioValue(after) },
+      });
+    },
+    recordTrackDspCoalesced: (
+      bucketKey: string,
+      label: string,
+      before: Record<string, TrackDspSettings>,
+      after: Record<string, TrackDspSettings>
+    ) => {
+      stack.recordCoalesced(
+        bucketKey,
+        { domain: "track_dsp", trackDsp: cloneStudioValue(before) },
+        { domain: "track_dsp", trackDsp: cloneStudioValue(after) },
+        label,
+        400
+      );
+    },
+    beginTrackDspGesture: (key: string, before: Record<string, TrackDspSettings>) => {
+      stack.beginGesture(key, {
+        domain: "track_dsp",
+        trackDsp: cloneStudioValue(before),
+      });
+    },
+    commitTrackDspGesture: (
+      key: string,
+      label: string,
+      after: Record<string, TrackDspSettings>
+    ) => {
+      return stack.commitGesture(
+        key,
+        {
+          domain: "track_dsp",
+          trackDsp: cloneStudioValue(after),
         },
         label
       );

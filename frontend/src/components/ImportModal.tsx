@@ -306,6 +306,9 @@ export const ImportModal: React.FC<ImportModalProps> = ({
 
   const roformerOk = Boolean(health?.audio_separator_available);
   const cachedCount = health?.cached_models?.length ?? 0;
+  const isEngineReady =
+    health?.cached_ready_engines?.[engine] ??
+    cachedCount >= (engine === "bs_roformer_cascade" ? 3 : 1);
   const isQualitySelected =
     autoSeparate && (engine === "bs_roformer_cascade" || engine === "bs_roformer_sw");
 
@@ -375,10 +378,18 @@ export const ImportModal: React.FC<ImportModalProps> = ({
         </span>
         {importTab === "single" && autoSeparate && roformerOk && (
           <span
-            className={`status-pill ${cachedCount >= 2 ? "ok" : "warn"}`}
+            className={`status-pill ${
+              (isQualitySelected
+                ? isEngineReady
+                : (health?.cached_ready_engines?.bs_roformer_cascade ?? cachedCount >= 3))
+                ? "ok"
+                : "warn"
+            }`}
             style={{ whiteSpace: "nowrap", flexShrink: 0 }}
           >
-            {cachedCount >= 2
+            {(isQualitySelected
+              ? isEngineReady
+              : (health?.cached_ready_engines?.bs_roformer_cascade ?? cachedCount >= 3))
               ? "Uso sem internet pronto"
               : "1ª vez: usa internet"}
           </span>
@@ -680,9 +691,10 @@ export const ImportModal: React.FC<ImportModalProps> = ({
 
       {importTab === "single" && isQualitySelected && (
         <div style={{ fontSize: 11.5, color: "var(--text-secondary)", lineHeight: 1.45 }}>
-          Esta opção prioriza máxima fidelidade dos instrumentos e pode levar mais tempo para
-          concluir (você pode cancelar quando quiser).
-          {cachedCount < (engine === "bs_roformer_cascade" ? 2 : 1) &&
+          {engine === "bs_roformer_cascade"
+            ? "Modo local: esta opção prioriza máxima fidelidade dos instrumentos em 3 etapas e pode levar vários minutos para concluir (você pode cancelar quando quiser)."
+            : "Esta opção prioriza alta fidelidade dos instrumentos e pode levar mais tempo para concluir (você pode cancelar quando quiser)."}
+          {!isEngineReady &&
             " Na primeira vez, mantenha conexão com a internet para preparar os recursos."}
         </div>
       )}

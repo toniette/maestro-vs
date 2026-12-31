@@ -70,7 +70,7 @@ def test_simple_vs_skip_separation_mono_export_and_upgrade(tmp_path: Path, monke
         base_dir=projects_dir,
     )
 
-    assert proj.schema_version == 4
+    assert proj.schema_version == 5
     assert proj.import_mode == "single_unseparated"
     assert proj.source_channel_mode == "mono"
     assert [t.id for t in proj.tracks] == ["click", "regencia", "music"]
