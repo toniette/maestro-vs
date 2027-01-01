@@ -76,6 +76,8 @@ const HOLD_DURATION_MS = 1200;
 const HOLD_FALL_DB_PER_SEC = 18;
 const IDLE_FLOOR_DB = -59.8;
 const ANALYSER_FFT_SIZE = 256;
+export const RTA_FFT_SIZE = 4096;
+export type RtaTarget = "master" | string;
 
 interface MeterTap {
   sourceNode: AudioNode;
@@ -377,6 +379,10 @@ export class MultitrackAudioEngine {
   private meterRafId: number | null = null;
   private meterLastTickMs = 0;
 
+  private rtaTarget: RtaTarget | null = null;
+  private rtaAnalyser: AnalyserNode | null = null;
+  private rtaSourceNode: AudioNode | null = null;
+
   private tracks: Map<string, LoadedTrack> = new Map();
   private mixStates: Record<string, TrackMixState> = {};
 
@@ -540,6 +546,7 @@ export class MultitrackAudioEngine {
         // ignore storage errors
       }
       this.attachOutputDeviceListeners(this.ctx as SinkableAudioContext);
+      this.reconnectRtaTap();
     }
     return this.ctx;
   }
@@ -2169,6 +2176,7 @@ export class MultitrackAudioEngine {
     this.currentTimeSec = 0;
     this.startOffsetSec = 0;
     this.applyAllMixStates();
+    this.reconnectRtaTap();
     this.onTimeUpdate?.(0, false);
   }
 
@@ -2451,6 +2459,7 @@ export class MultitrackAudioEngine {
     }
     this.invalidateCache(projectId);
     this.applyAllMixStates();
+    this.reconnectRtaTap();
 
     if (!this.isPlaying) return;
     if (trackId === "regencia" && (this.regenciaSourceMode === "original" || this.regenciaSparseEnabled)) {
@@ -2547,6 +2556,7 @@ export class MultitrackAudioEngine {
     this.activeTransposeSemitones = semitones;
     this.invalidateCache(this.activeProjectId ?? undefined);
     this.applyAllMixStates();
+    this.reconnectRtaTap();
     return true;
   }
 
@@ -2894,6 +2904,67 @@ export class MultitrackAudioEngine {
 
   getSongLoudnessTrimDb(): number {
     return this.songLoudnessTrimDb;
+  }
+
+  private disconnectRtaTap(): void {
+    if (this.rtaSourceNode && this.rtaAnalyser) {
+      try {
+        this.rtaSourceNode.disconnect(this.rtaAnalyser);
+      } catch {
+        // ignore if already disconnected
+      }
+    }
+    this.rtaSourceNode = null;
+  }
+
+  private reconnectRtaTap(): void {
+    this.disconnectRtaTap();
+    if (!this.rtaTarget || !this.ctx || typeof this.ctx.createAnalyser !== "function") {
+      return;
+    }
+    const sourceNode: AudioNode | null =
+      this.rtaTarget === "master"
+        ? this.musicGlobalTrimGain
+        : (this.tracks.get(this.rtaTarget)?.gainNode ?? null);
+    if (!sourceNode) return;
+
+    if (!this.rtaAnalyser) {
+      const analyser = this.ctx.createAnalyser();
+      analyser.fftSize = RTA_FFT_SIZE;
+      analyser.smoothingTimeConstant = 0.68;
+      analyser.minDecibels = -96;
+      analyser.maxDecibels = -6;
+      this.rtaAnalyser = analyser;
+    }
+    sourceNode.connect(this.rtaAnalyser);
+    this.rtaSourceNode = sourceNode;
+  }
+
+  attachRta(target: RtaTarget): () => void {
+    this.rtaTarget = target;
+    this.reconnectRtaTap();
+    return () => {
+      if (this.rtaTarget === target) {
+        this.rtaTarget = null;
+        this.disconnectRtaTap();
+      }
+    };
+  }
+
+  readRtaSpectrum(outDb: Float32Array): { active: boolean; sampleRate: number; binCount: number } {
+    if (!this.rtaAnalyser || !this.rtaSourceNode || !this.ctx || !this.isPlaying) {
+      return { active: false, sampleRate: 0, binCount: 0 };
+    }
+    const binCount = this.rtaAnalyser.frequencyBinCount;
+    if (outDb.length < binCount) {
+      return { active: false, sampleRate: 0, binCount: 0 };
+    }
+    this.rtaAnalyser.getFloatFrequencyData(outDb as Float32Array<ArrayBuffer>);
+    return {
+      active: true,
+      sampleRate: this.ctx.sampleRate || 44100,
+      binCount,
+    };
   }
 
   private applyAllMixStates(): void {
@@ -3299,6 +3370,16 @@ export class MultitrackAudioEngine {
     this.meterWorkletReady = false;
     this.meterSubscribers.clear();
     this.meterStates.clear();
+    this.disconnectRtaTap();
+    this.rtaTarget = null;
+    if (this.rtaAnalyser) {
+      try {
+        this.rtaAnalyser.disconnect();
+      } catch {
+        // ignore
+      }
+      this.rtaAnalyser = null;
+    }
     if (
       this.deviceChangeHandler &&
       typeof navigator !== "undefined" &&

@@ -132,9 +132,26 @@ class MockAudioContext {
     return new MockNode();
   }
   createAnalyser() {
-    const n = new MockNode() as MockNode & { fftSize: number; getFloatTimeDomainData: (b: Float32Array) => void };
+    const n = new MockNode() as MockNode & {
+      fftSize: number;
+      frequencyBinCount: number;
+      smoothingTimeConstant: number;
+      minDecibels: number;
+      maxDecibels: number;
+      getFloatTimeDomainData: (b: Float32Array) => void;
+      getFloatFrequencyData: (b: Float32Array) => void;
+    };
     n.fftSize = 256;
+    Object.defineProperty(n, "frequencyBinCount", {
+      get: () => n.fftSize / 2,
+    });
+    n.smoothingTimeConstant = 0.8;
+    n.minDecibels = -100;
+    n.maxDecibels = -30;
     n.getFloatTimeDomainData = () => {};
+    n.getFloatFrequencyData = (b: Float32Array) => {
+      b.fill(-36);
+    };
     return n;
   }
   createBuffer(channels: number, length: number, sampleRate: number) {
@@ -788,6 +805,46 @@ describe("MultitrackAudioEngine live safety & memory hygiene", () => {
     lastCtx!.onstatechange?.();
     expect(engine.getPlaying()).toBe(false);
     expect(states[states.length - 1]).toBe("suspended");
+
+    engine.dispose();
+  });
+
+  it("attaches and detaches lazy RTA analyser for master and individual tracks without affecting gain staging", async () => {
+    const engine = new MultitrackAudioEngine();
+    await engine.loadProjectTracks(
+      "vs_rta",
+      [makeTrack("drums"), makeTrack("bass")],
+      {
+        drums: { volume: 0.8, pan: 0, muted: false, solo: false },
+        bass: { volume: 1.0, pan: 0, muted: false, solo: false },
+      },
+      "v1",
+      undefined,
+      "v1"
+    );
+
+    const out = new Float32Array(2048);
+    expect(engine.readRtaSpectrum(out).active).toBe(false);
+
+    const detachDrums = engine.attachRta("drums");
+    expect(engine.readRtaSpectrum(out).active).toBe(false); // paused
+
+    await engine.play(0);
+    const drumRead = engine.readRtaSpectrum(out);
+    expect(drumRead.active).toBe(true);
+    expect(drumRead.binCount).toBe(2048);
+    expect(out[10]).toBeCloseTo(-36, 4);
+
+    // Switch to master while playing
+    const detachMaster = engine.attachRta("master");
+    // Stale drums cleanup must not detach active master tap
+    detachDrums();
+    const masterRead = engine.readRtaSpectrum(out);
+    expect(masterRead.active).toBe(true);
+    expect(masterRead.binCount).toBe(2048);
+
+    detachMaster();
+    expect(engine.readRtaSpectrum(out).active).toBe(false);
 
     engine.dispose();
   });

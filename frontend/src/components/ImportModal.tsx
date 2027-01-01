@@ -297,23 +297,7 @@ export const ImportModal: React.FC<ImportModalProps> = ({
     };
   }, [mtEntries]);
 
-  const edgeOk = health ? (health.edge_tts_available ?? true) : false;
-  const espeakOk = health ? (health.espeak_available ?? false) : false;
-  const regenciaStatus = !health
-    ? { cls: "warn", label: "Regência: Verificando..." }
-    : edgeOk
-      ? { cls: "ok", label: "Regência: Pronta" }
-      : espeakOk
-        ? { cls: "warn", label: "Regência: Modo local" }
-        : { cls: "warn", label: "Regência: Indisponível" };
-
   const roformerOk = Boolean(health?.audio_separator_available);
-  const cachedCount = health?.cached_models?.length ?? 0;
-  const isEngineReady =
-    health?.cached_ready_engines?.[engine] ??
-    cachedCount >= (engine === "bs_roformer_cascade" ? 3 : 1);
-  const isQualitySelected =
-    autoSeparate && (engine === "bs_roformer_cascade" || engine === "bs_roformer_sw");
 
   const content = (
     <div
@@ -394,49 +378,6 @@ export const ImportModal: React.FC<ImportModalProps> = ({
         >
           <Layers size={14} /> VS Multipista
         </button>
-      </div>
-
-      {/* Status strip (no technical names) */}
-      <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
-        {importTab === "single" && autoSeparate && (
-          <span
-            className={`status-pill ${roformerOk || health?.demucs_available ? "ok" : "warn"}`}
-            style={{ whiteSpace: "nowrap", flexShrink: 0 }}
-          >
-            {roformerOk
-              ? "Separação: Estúdio"
-              : health?.demucs_available
-                ? "Separação: Padrão"
-                : "Separação: Rápida"}
-          </span>
-        )}
-        <span
-          className={`status-pill ${health?.rubberband_available ? "ok" : "warn"}`}
-          style={{ whiteSpace: "nowrap", flexShrink: 0 }}
-        >
-          Andamento: {health?.rubberband_available ? "Alta precisão" : "Padrão"}
-        </span>
-        <span className={`status-pill ${regenciaStatus.cls}`} style={{ whiteSpace: "nowrap", flexShrink: 0 }}>
-          {regenciaStatus.label}
-        </span>
-        {importTab === "single" && autoSeparate && roformerOk && (
-          <span
-            className={`status-pill ${
-              (isQualitySelected
-                ? isEngineReady
-                : (health?.cached_ready_engines?.bs_roformer_cascade ?? cachedCount >= 3))
-                ? "ok"
-                : "warn"
-            }`}
-            style={{ whiteSpace: "nowrap", flexShrink: 0 }}
-          >
-            {(isQualitySelected
-              ? isEngineReady
-              : (health?.cached_ready_engines?.bs_roformer_cascade ?? cachedCount >= 3))
-              ? "Uso sem internet pronto"
-              : "1ª vez: usa internet"}
-          </span>
-        )}
       </div>
 
       {importTab === "single" ? (
@@ -744,16 +685,6 @@ export const ImportModal: React.FC<ImportModalProps> = ({
           </div>
         </div>
       </div>
-
-      {importTab === "single" && isQualitySelected && (
-        <div style={{ fontSize: 11.5, color: "var(--text-secondary)", lineHeight: 1.45 }}>
-          {engine === "bs_roformer_cascade"
-            ? "Modo local: esta opção prioriza máxima fidelidade dos instrumentos em 3 etapas e pode levar vários minutos para concluir (você pode cancelar quando quiser)."
-            : "Esta opção prioriza alta fidelidade dos instrumentos e pode levar mais tempo para concluir (você pode cancelar quando quiser)."}
-          {!isEngineReady &&
-            " Na primeira vez, mantenha conexão com a internet para preparar os recursos."}
-        </div>
-      )}
 
       <div className="field">
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>

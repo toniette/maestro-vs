@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { RotateCcw, X } from "lucide-react";
 import type { EqBandFilterType, EqParams, MasterEqParams } from "../../types";
+import type { MultitrackAudioEngine, RtaTarget } from "../../audio/MultitrackAudioEngine";
 import {
   EQ_BAND_META,
   canonicalEqSlope,
@@ -16,6 +17,7 @@ import {
 import { computeEqResponse } from "../../utils/eqResponse";
 import { withShortcut } from "../../utils/shortcuts";
 import type { EqPatchOptions } from "./EqualizerRackModule";
+import { EqRtaCanvas } from "./EqRtaCanvas";
 import { FilterCurveIcon } from "./FilterCurveIcon";
 import { SteppedSwitchButton, type SteppedSwitchOption } from "./SteppedSwitchButton";
 import {
@@ -145,6 +147,8 @@ export interface EqGraphModalProps {
   disabled: boolean;
   scopeLabel: string;
   ariaScope?: "suffix" | "prefix";
+  engine?: MultitrackAudioEngine | null;
+  rtaTarget?: RtaTarget;
   presetOptions: readonly SteppedSwitchOption<string>[];
   activePresetId: string | null;
   onSelectPreset: (presetId: string) => void;
@@ -169,6 +173,8 @@ export const EqGraphModal: React.FC<EqGraphModalProps> = ({
   disabled,
   scopeLabel,
   ariaScope = "suffix",
+  engine = null,
+  rtaTarget,
   presetOptions,
   activePresetId,
   onSelectPreset,
@@ -184,6 +190,8 @@ export const EqGraphModal: React.FC<EqGraphModalProps> = ({
   const plotRef = useRef<HTMLDivElement | null>(null);
 
   const [selectedNode, setSelectedNode] = useState<EqNodeId>("b2");
+  const [rtaEnabled, setRtaEnabled] = useState(true);
+  const canRta = Boolean(engine && rtaTarget);
   const [hoveredNode, setHoveredNode] = useState<EqNodeId | null>(null);
   const [draggingNode, setDraggingNode] = useState<EqNodeId | null>(null);
   const [scrollingQBand, setScrollingQBand] = useState<BandIndex | null>(null);
@@ -1097,6 +1105,19 @@ export const EqGraphModal: React.FC<EqGraphModalProps> = ({
           </div>
 
           <div className="eq-graph-header-controls">
+            {canRta && (
+              <button
+                type="button"
+                className={`rack-auto-btn eq-graph-rta-btn ${rtaEnabled ? "on" : ""}`}
+                aria-pressed={rtaEnabled}
+                title="Analisador de espectro em tempo real (RTA)"
+                onClick={() => setRtaEnabled((prev) => !prev)}
+              >
+                <span className={`rack-led mini ${rtaEnabled ? "on" : ""}`} />
+                <span>RTA</span>
+              </button>
+            )}
+
             <SteppedSwitchButton
               variant="preset"
               prefix="Preset"
@@ -1167,6 +1188,11 @@ export const EqGraphModal: React.FC<EqGraphModalProps> = ({
           </div>
 
           <div ref={plotRef} className="eq-graph-plot">
+            <EqRtaCanvas
+              engine={engine}
+              rtaTarget={rtaTarget}
+              enabled={canRta && rtaEnabled}
+            />
             <svg
               className="eq-graph-svg"
               viewBox={`0 0 ${SVG_W} ${SVG_H}`}

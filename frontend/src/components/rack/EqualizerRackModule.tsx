@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import type { EqBandFilterType, EqParams, EqSatMode, MasterEqParams } from "../../types";
+import type { MultitrackAudioEngine, RtaTarget } from "../../audio/MultitrackAudioEngine";
 import {
   EQ_BAND_META,
   canonicalEqSlope,
@@ -79,6 +80,8 @@ export interface EqualizerRackModuleProps {
   viewMode: RackViewMode;
   scopeLabel: string;
   ariaScope?: "suffix" | "prefix";
+  engine?: MultitrackAudioEngine | null;
+  rtaTarget?: RtaTarget;
   defaultSatMode: EqSatMode;
   presetOptions: readonly SteppedSwitchOption<string>[];
   activePresetId: string | null;
@@ -102,6 +105,8 @@ const EqualizerRackModuleInner: React.FC<EqualizerRackModuleProps> = ({
   viewMode,
   scopeLabel,
   ariaScope = "suffix",
+  engine = null,
+  rtaTarget,
   defaultSatMode,
   presetOptions,
   activePresetId,
@@ -329,6 +334,8 @@ const EqualizerRackModuleInner: React.FC<EqualizerRackModuleProps> = ({
           disabled={disabled}
           scopeLabel={scopeLabel}
           ariaScope={ariaScope}
+          engine={engine}
+          rtaTarget={rtaTarget}
           presetOptions={presetOptions}
           activePresetId={activePresetId}
           onSelectPreset={onSelectPreset}
