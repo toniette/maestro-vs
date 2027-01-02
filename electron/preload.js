@@ -11,6 +11,8 @@ contextBridge.exposeInMainWorld("maestroDesktop", {
   saveBackupZip: (defaultName) => ipcRenderer.invoke("maestro:saveBackupZip", defaultName),
   pickBackupZip: () => ipcRenderer.invoke("maestro:pickBackupZip"),
   getEngineUrl: () => ipcRenderer.invoke("maestro:getEngineUrl"),
+  getLocalToken: () => ipcRenderer.invoke("maestro:getLocalToken"),
+  openExternal: (url) => ipcRenderer.invoke("maestro:openExternal", url),
   onFlushState: (cb) => {
     const handler = () => cb();
     ipcRenderer.on("maestro:flushState", handler);

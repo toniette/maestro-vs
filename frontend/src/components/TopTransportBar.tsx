@@ -1,5 +1,6 @@
 import React from "react";
 import {
+  Cloud,
   Download,
   FolderPlus,
   Keyboard,
@@ -19,7 +20,7 @@ import {
   Waves,
 } from "lucide-react";
 import type { MultitrackAudioEngine } from "../audio/MultitrackAudioEngine";
-import type { AppMode, CueEvent, ProjectMap, TempoRegion } from "../types";
+import type { AppMode, CloudHealthInfo, CueEvent, ProjectMap, TempoRegion } from "../types";
 import { getShortcutKeys, withShortcut } from "../utils/shortcuts";
 import { EditableSlider, parsePercentInput } from "./EditableSlider";
 import { MasterLevelMeter } from "./LevelMeter";
@@ -42,6 +43,8 @@ interface TopTransportBarProps {
   audioLoadProgress?: { loaded: number; total: number } | null;
   isActiveProjectLocked?: boolean;
   jobsPopoverSlot?: React.ReactNode;
+  cloudStatus?: CloudHealthInfo | null;
+  onOpenCloudModal?: () => void;
   currentTime: number;
   currentBarBeat: { bar: number; beat: number; isCountIn: boolean };
   activeRegion: TempoRegion | null;
@@ -92,6 +95,8 @@ const TopTransportBarInner: React.FC<TopTransportBarProps> = ({
   audioLoadProgress = null,
   isActiveProjectLocked = false,
   jobsPopoverSlot = null,
+  cloudStatus = null,
+  onOpenCloudModal,
   currentTime,
   currentBarBeat,
   activeRegion,
@@ -400,6 +405,34 @@ const TopTransportBarInner: React.FC<TopTransportBarProps> = ({
             aria-label="Atalhos de teclado"
           >
             <Keyboard size={14} />
+          </button>
+        )}
+        {onOpenCloudModal && (
+          <button
+            id="btn-cloud-accelerator"
+            type="button"
+            className={`btn btn-secondary btn-sm cloud-nav-btn ${
+              cloudStatus?.worker_status === "ready"
+                ? "is-ready"
+                : cloudStatus?.connected
+                  ? "is-waiting"
+                  : ""
+            }`}
+            onClick={(e) => {
+              if (e.detail > 0) e.currentTarget.blur();
+              onOpenCloudModal();
+            }}
+            aria-label="Acelerador na Nuvem"
+            title={
+              cloudStatus?.worker_status === "ready"
+                ? "Acelerador na Nuvem pronto"
+                : cloudStatus?.connected
+                  ? "Acelerador na Nuvem conectado — clique para gerenciar"
+                  : "Configurar Acelerador na Nuvem"
+            }
+          >
+            <Cloud size={14} />
+            <span className="btn-label-md">Nuvem</span>
           </button>
         )}
         {jobsPopoverSlot}

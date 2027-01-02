@@ -1,5 +1,6 @@
 const { app, BrowserWindow, dialog, ipcMain, session, shell } = require("electron");
 const { spawn } = require("child_process");
+const crypto = require("crypto");
 const path = require("path");
 const fs = require("fs");
 const http = require("http");
@@ -7,6 +8,8 @@ const http = require("http");
 const ENGINE_PORT = Number(process.env.MAESTRO_PORT || 8765);
 const ENGINE_URL = `http://127.0.0.1:${ENGINE_PORT}`;
 const DEV_URL = process.env.MAESTRO_DEV_URL || "";
+const LOCAL_TOKEN = process.env.MAESTRO_LOCAL_TOKEN || crypto.randomBytes(32).toString("hex");
+const ALLOWED_EXTERNAL_HOSTS = new Set(["accounts.google.com", "colab.research.google.com"]);
 
 let mainWindow = null;
 let engineProc = null;
@@ -60,6 +63,7 @@ async function ensurePythonEngine() {
       PYTHONPATH: engineDir,
       MAESTRO_PORT: String(ENGINE_PORT),
       MAESTRO_PROJECTS_DIR: projectsDir,
+      MAESTRO_LOCAL_TOKEN: LOCAL_TOKEN,
     },
     stdio: "pipe",
   });
@@ -311,6 +315,19 @@ ipcMain.handle("maestro:pickBackupZip", async () => {
 });
 
 ipcMain.handle("maestro:getEngineUrl", () => ENGINE_URL);
+ipcMain.handle("maestro:getLocalToken", () => LOCAL_TOKEN);
+ipcMain.handle("maestro:openExternal", async (_evt, rawUrl) => {
+  if (typeof rawUrl !== "string" || !rawUrl.trim()) return false;
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== "https:") return false;
+    if (!ALLOWED_EXTERNAL_HOSTS.has(parsed.hostname.toLowerCase())) return false;
+    await shell.openExternal(parsed.toString());
+    return true;
+  } catch {
+    return false;
+  }
+});
 
 app.whenReady().then(async () => {
   if (session && session.defaultSession) {
@@ -333,37 +350,67 @@ app.whenReady().then(async () => {
 });
 
 app.on("window-all-closed", () => {
-  if (engineProc) {
-    engineProc.kill();
-    engineProc = null;
-  }
   if (process.platform !== "darwin") {
     app.quit();
   }
 });
 
-let flushCompleted = false;
-app.on("before-quit", (e) => {
-  if (!flushCompleted && mainWindow && !mainWindow.isDestroyed()) {
-    e.preventDefault();
-    flushCompleted = true;
-    const done = () => {
-      if (engineProc) {
-        engineProc.kill();
-        engineProc = null;
+function requestEngineShutdown() {
+  return new Promise((resolve) => {
+    const req = http.request(
+      `${ENGINE_URL}/api/shutdown`,
+      {
+        method: "POST",
+        headers: {
+          "X-Maestro-Local-Token": LOCAL_TOKEN,
+          "Content-Length": "0",
+        },
+        timeout: 1500,
+      },
+      (res) => {
+        res.resume();
+        resolve();
       }
-      app.quit();
+    );
+    req.on("error", () => resolve());
+    req.on("timeout", () => {
+      req.destroy();
+      resolve();
+    });
+    req.end();
+  });
+}
+
+let shutdownCompleted = false;
+app.on("before-quit", (e) => {
+  if (shutdownCompleted) return;
+  e.preventDefault();
+  shutdownCompleted = true;
+
+  const finishShutdown = async () => {
+    await requestEngineShutdown();
+    if (engineProc) {
+      engineProc.kill();
+      engineProc = null;
+    }
+    app.quit();
+  };
+
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    let finished = false;
+    const onceFinish = () => {
+      if (finished) return;
+      finished = true;
+      void finishShutdown();
     };
-    const timer = setTimeout(done, 500);
+    const timer = setTimeout(onceFinish, 500);
     ipcMain.once("maestro:flushStateDone", () => {
       clearTimeout(timer);
-      done();
+      onceFinish();
     });
     mainWindow.webContents.send("maestro:flushState");
     return;
   }
-  if (engineProc) {
-    engineProc.kill();
-    engineProc = null;
-  }
+
+  void finishShutdown();
 });

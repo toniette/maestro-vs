@@ -64,7 +64,47 @@ export function detectTerminalTransitions(
   return freshlyTerminal;
 }
 
-export function pruneNotifiedIds(notifiedIds: Set<string>, currentJobs: JobProgress[], max = 50): Set<string> {
+export const MAX_NOTIFIED_JOB_IDS = 150;
+
+export const BATCH_AUDIO_EXT_RE = /\.(wav|mp3|flac|m4a|ogg|aiff|aif)$/i;
+
+export function stripAudioExtension(filename: string): string {
+  const base = filename.split(/[/\\]/).pop() ?? filename;
+  const stripped = base.replace(/\.[^.]+$/, "").trim();
+  return stripped || "Nova Música VS";
+}
+
+export function disambiguateBatchTitles(filenames: string[]): string[] {
+  const seen = new Map<string, number>();
+  return filenames.map((name) => {
+    const stem = stripAudioExtension(name);
+    const key = stem.toLowerCase();
+    const count = (seen.get(key) ?? 0) + 1;
+    seen.set(key, count);
+    return count === 1 ? stem : `${stem} (${count})`;
+  });
+}
+
+export function filterBatchAudioFiles<T extends { name: string }>(
+  files: T[]
+): { accepted: T[]; ignoredCount: number } {
+  const accepted: T[] = [];
+  let ignoredCount = 0;
+  for (const f of files) {
+    if (BATCH_AUDIO_EXT_RE.test(f.name)) {
+      accepted.push(f);
+    } else {
+      ignoredCount += 1;
+    }
+  }
+  return { accepted, ignoredCount };
+}
+
+export function pruneNotifiedIds(
+  notifiedIds: Set<string>,
+  currentJobs: JobProgress[],
+  max = MAX_NOTIFIED_JOB_IDS
+): Set<string> {
   const validIds = new Set(currentJobs.map((j) => j.job_id));
   const kept = [...notifiedIds].filter((id) => validIds.has(id)).slice(-max);
   return new Set(kept);

@@ -61,6 +61,15 @@ class _JsonLogHandler(logging.Handler):
             _emit({"event": "stage", "sub_stage": "separating", "detail": msg[:220]})
 
 
+def _is_oom_error(exc: BaseException) -> bool:
+    if isinstance(exc, MemoryError):
+        return True
+    if type(exc).__name__ == "OutOfMemoryError":
+        return True
+    msg = str(exc).lower()
+    return "out of memory" in msg or "cuda error: out of memory" in msg
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Isolated MaestroVS audio-separator worker subprocess")
     parser.add_argument("--input", required=False, default="", help="Canonical input WAV path")
@@ -117,7 +126,7 @@ def main() -> int:
     sep_logger.addHandler(handler)
 
     try:
-        from maestro_engine.separation_backends import is_model_cached
+        from maestro_engine.separation import is_model_cached
 
         model_cached = is_model_cached(args.model, models_dir)
         _emit({
@@ -167,10 +176,14 @@ def main() -> int:
         ]
         _emit({"event": "done", "device": device, "files": resolved})
         return 0
-    except MemoryError as exc:
-        _emit({"event": "error", "code": "oom", "message": f"Memória RAM insuficiente no worker: {exc}"})
-        return 137
     except Exception as exc:
+        if _is_oom_error(exc):
+            _emit({
+                "event": "error",
+                "code": "oom",
+                "message": f"Memória insuficiente durante separação neural: {exc}",
+            })
+            return 137
         msg = str(exc)
         code = "download_error" if ("download" in msg.lower() or "connection" in msg.lower() or "http" in msg.lower()) else "runtime_error"
         _emit({"event": "error", "code": code, "message": msg})

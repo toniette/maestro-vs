@@ -1,5 +1,7 @@
 import type {
+  BatchPreflightResponse,
   ClickSettings,
+  CloudHealthInfo,
   CueEvent,
   ExportRequest,
   ExportResponse,
@@ -19,6 +21,7 @@ import type {
 import { getFriendlyErrorMessage } from "./uiLabels";
 
 let baseApiUrl = "";
+let localAuthToken = "";
 
 export async function initApiBase(): Promise<void> {
   if (window.maestroDesktop) {
@@ -30,7 +33,73 @@ export async function initApiBase(): Promise<void> {
     } catch {
       // keep relative /api
     }
+    try {
+      if (window.maestroDesktop.getLocalToken) {
+        const tok = await window.maestroDesktop.getLocalToken();
+        if (tok) localAuthToken = tok;
+      }
+    } catch {
+      // keep empty token in non-desktop browser mode
+    }
   }
+}
+
+export function localAuthHeaders(extra?: Record<string, string>): Record<string, string> {
+  const headers: Record<string, string> = { ...(extra ?? {}) };
+  if (localAuthToken) {
+    headers["X-Maestro-Local-Token"] = localAuthToken;
+  }
+  return headers;
+}
+
+export async function fetchCloudStatus(): Promise<CloudHealthInfo> {
+  return handleJson<CloudHealthInfo>(
+    await fetch(apiUrl("/api/cloud/google/status"), {
+      headers: localAuthHeaders(),
+    })
+  );
+}
+
+export async function startGoogleAuth(): Promise<{ auth_url: string }> {
+  return handleJson<{ auth_url: string }>(
+    await fetch(apiUrl("/api/cloud/google/auth-url"), {
+      method: "POST",
+      headers: localAuthHeaders(),
+    })
+  );
+}
+
+export async function disconnectGoogle(): Promise<{ disconnected: boolean }> {
+  return handleJson<{ disconnected: boolean }>(
+    await fetch(apiUrl("/api/cloud/google/disconnect"), {
+      method: "POST",
+      headers: localAuthHeaders(),
+    })
+  );
+}
+
+export async function clearCloudCache(): Promise<{
+  deleted_count: number;
+  reclaimed_bytes: number;
+}> {
+  return handleJson<{ deleted_count: number; reclaimed_bytes: number }>(
+    await fetch(apiUrl("/api/cloud/google/clear-cache"), {
+      method: "POST",
+      headers: localAuthHeaders(),
+    })
+  );
+}
+
+export async function fetchColabNotebookUrl(): Promise<{
+  url: string;
+  pipeline_fingerprint: string;
+  protocol_version: number;
+}> {
+  return handleJson(
+    await fetch(apiUrl("/api/cloud/google/notebook-url"), {
+      headers: localAuthHeaders(),
+    })
+  );
 }
 
 export function apiUrl(path: string): string {
@@ -97,6 +166,24 @@ export async function deleteProject(projectId: string): Promise<void> {
   await handleJson(await fetch(apiUrl(`/api/projects/${encodeURIComponent(projectId)}`), { method: "DELETE" }));
 }
 
+export async function preflightBatchImport(
+  fileCount: number,
+  totalBytes: number,
+  separationEngine: SeparationEngine
+): Promise<BatchPreflightResponse> {
+  return handleJson<BatchPreflightResponse>(
+    await fetch(apiUrl("/api/projects/batch-preflight"), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        file_count: fileCount,
+        total_bytes: totalBytes,
+        separation_engine: separationEngine,
+      }),
+    })
+  );
+}
+
 export async function uploadSongProject(
   file: File,
   title: string,
@@ -104,6 +191,8 @@ export async function uploadSongProject(
   options?: {
     skipSeparation?: boolean;
     splitChannelMusicSide?: SplitChannelSide | null;
+    batchId?: string;
+    maxAttempts?: number;
   }
 ): Promise<{ job_id: string; project_id: string; job?: JobProgress }> {
   const fd = new FormData();
@@ -115,6 +204,12 @@ export async function uploadSongProject(
   }
   if (options?.splitChannelMusicSide) {
     fd.append("split_channel_music_side", options.splitChannelMusicSide);
+  }
+  if (options?.batchId) {
+    fd.append("batch_id", options.batchId);
+  }
+  if (typeof options?.maxAttempts === "number") {
+    fd.append("max_attempts", String(options.maxAttempts));
   }
   return handleJson(
     await fetch(apiUrl("/api/projects/upload"), {
@@ -227,6 +322,28 @@ export async function deleteJob(jobId: string): Promise<{ deleted: boolean; job_
 export async function clearFinishedJobs(): Promise<{ cleared: number }> {
   return handleJson(
     await fetch(apiUrl("/api/jobs/clear-finished"), { method: "POST" })
+  );
+}
+
+export async function cancelAllJobs(
+  batchId?: string
+): Promise<{ cancelled_ids: string[]; count: number }> {
+  return handleJson(
+    await fetch(apiUrl("/api/jobs/cancel-all"), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(batchId ? { batch_id: batchId } : {}),
+    })
+  );
+}
+
+export async function retryJob(
+  jobId: string
+): Promise<{ job_id: string; project_id: string; job?: JobProgress }> {
+  return handleJson(
+    await fetch(apiUrl(`/api/jobs/${encodeURIComponent(jobId)}/retry`), {
+      method: "POST",
+    })
   );
 }
 

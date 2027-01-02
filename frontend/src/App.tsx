@@ -16,6 +16,7 @@ import {
   importMultitrackLocal,
   importShowBackupFile,
   initApiBase,
+  preflightBatchImport,
   previewVoiceCue,
   reseparateProject,
   sendPlaybackGuard,
@@ -54,6 +55,7 @@ import {
 import { resolveCommittedStartSample } from "./utils/trimHandleMath";
 import { buildFallbackAnchors, origSampleToQuantSec } from "./utils/trimCoords";
 import { BootScreen, EmptyWaitingWorkspace } from "./components/BootScreen";
+import { CloudSettingsCard } from "./components/CloudSettingsCard";
 import { CueInspector, type CueEditMeta } from "./components/CueInspector";
 import { StageHud } from "./components/StageHud";
 import { computeShowTrimDb, resolveProjectEffectiveLoudness } from "./utils/loudness";
@@ -96,6 +98,7 @@ import type {
   AppMode,
   BootStatus,
   ClickSettings,
+  CloudHealthInfo,
   CueEvent,
   ExportRequest,
   ExportResponse,
@@ -239,6 +242,7 @@ export const App: React.FC = () => {
   const [activeProject, setActiveProject] = useState<ProjectMap | null>(null);
   const [pendingUpdatedProjectId, setPendingUpdatedProjectId] = useState<string | null>(null);
   const [showImportModal, setShowImportModal] = useState(false);
+  const [showCloudModal, setShowCloudModal] = useState(false);
   const [pendingGuardAction, setPendingGuardAction] = useState<PendingGuardAction | null>(null);
   const [isSavingGuardAll, setIsSavingGuardAll] = useState(false);
 
@@ -1140,7 +1144,7 @@ export const App: React.FC = () => {
           setHealth(h);
           setProjects(projs);
           projs.forEach((p) => projectCacheRef.current.set(p.project_id, p));
-          if (h.audio_separator_available) {
+          if (h.audio_separator_available || h.cloud?.worker_status === "ready") {
             setResepEngine("bs_roformer_cascade");
           } else if (h.demucs_available) {
             setResepEngine("htdemucs_6s");
@@ -2971,11 +2975,20 @@ export const App: React.FC = () => {
     }
   }, [activeProject, isActiveProjectLocked, showToast]);
 
+  const handleCloudUpdated = useCallback((next: CloudHealthInfo) => {
+    setHealth((prev) => (prev ? { ...prev, cloud: next } : prev));
+  }, []);
+
   const handleUploadFile = async (
     file: File,
     title: string,
     config: ProcessingConfig,
-    options?: { skipSeparation?: boolean; splitChannelMusicSide?: "left" | "right" | null }
+    options?: {
+      skipSeparation?: boolean;
+      splitChannelMusicSide?: "left" | "right" | null;
+      batchId?: string;
+      maxAttempts?: number;
+    }
   ): Promise<boolean> => {
     try {
       const res = await uploadSongProject(file, title, config, options);
@@ -2997,6 +3010,7 @@ export const App: React.FC = () => {
           detail: "",
           cancellable: true,
           queued_at: new Date().toISOString(),
+          batch_id: options?.batchId ?? null,
         }
       );
       showToast(`"${title}" adicionada à fila de preparo!`);
@@ -3005,6 +3019,89 @@ export const App: React.FC = () => {
       showToast(getFriendlyErrorMessage(err), true);
       return false;
     }
+  };
+
+  const handleSubmitBatch = async (
+    items: Array<{ file: File; title: string }>,
+    config: ProcessingConfig,
+    options: {
+      skipSeparation?: boolean;
+      splitChannelMusicSide?: "left" | "right" | null;
+      onProgress?: (current: number, total: number) => void;
+    }
+  ): Promise<{
+    submittedCount: number;
+    failedIndexes: Record<number, string>;
+    errorMessage?: string | null;
+  }> => {
+    const totalBytes = items.reduce((acc, it) => acc + it.file.size, 0);
+    try {
+      const pf = await preflightBatchImport(items.length, totalBytes, config.separation_engine);
+      if (!pf.ok) {
+        return {
+          submittedCount: 0,
+          failedIndexes: {},
+          errorMessage:
+            pf.reason || "Não há espaço suficiente para enviar todas as músicas agora.",
+        };
+      }
+    } catch (err) {
+      return {
+        submittedCount: 0,
+        failedIndexes: {},
+        errorMessage: getFriendlyErrorMessage(err),
+      };
+    }
+
+    const batchId = `batch_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+    const failedIndexes: Record<number, string> = {};
+    let submittedCount = 0;
+
+    for (let i = 0; i < items.length; i += 1) {
+      options.onProgress?.(i + 1, items.length);
+      const item = items[i];
+      try {
+        const res = await uploadSongProject(item.file, item.title, config, {
+          skipSeparation: options.skipSeparation,
+          splitChannelMusicSide: options.splitChannelMusicSide,
+          batchId,
+          maxAttempts: 3,
+        });
+        backgroundJobs.registerEnqueuedJob(
+          res.job ?? {
+            job_id: res.job_id,
+            project_id: res.project_id,
+            title: item.title,
+            kind: "import",
+            lane:
+              config.separation_engine === "fast_dsp" || config.separation_engine === "none"
+                ? "fast"
+                : "heavy",
+            separation_engine: config.separation_engine,
+            status: "queued",
+            stage: "Aguardando na fila...",
+            sub_stage: "queued",
+            progress: 0,
+            detail: "",
+            cancellable: true,
+            queued_at: new Date().toISOString(),
+            batch_id: batchId,
+          }
+        );
+        submittedCount += 1;
+      } catch (err) {
+        failedIndexes[i] = getFriendlyErrorMessage(err);
+      }
+    }
+
+    if (submittedCount > 0) {
+      showToast(
+        submittedCount === 1
+          ? "1 música adicionada à fila de preparo!"
+          : `${submittedCount} músicas adicionadas à fila de preparo!`
+      );
+    }
+    return { submittedCount, failedIndexes };
   };
 
   const handleImportMultitrack = async (payload: {
@@ -4059,6 +4156,8 @@ export const App: React.FC = () => {
         audioLoadProgress={audioLoadProgress}
         isActiveProjectLocked={isActiveProjectLocked}
         jobsPopoverSlot={jobsPopoverNode}
+        cloudStatus={health?.cloud ?? null}
+        onOpenCloudModal={() => setShowCloudModal(true)}
         currentTime={currentTime}
         currentBarBeat={currentBarBeat}
         activeRegion={activeRegion}
@@ -4105,6 +4204,8 @@ export const App: React.FC = () => {
           <EmptyWaitingWorkspace
             jobs={backgroundJobs.jobs}
             onCancel={(id) => void backgroundJobs.cancel(id)}
+            onCancelAll={() => void backgroundJobs.cancelAll()}
+            onRetry={(id) => void backgroundJobs.retry(id)}
             onOpenSong={(j) => void handleOpenJobResult(j)}
             onAddAnother={() => setShowImportModal(true)}
           />
@@ -4115,8 +4216,11 @@ export const App: React.FC = () => {
               canClose={false}
               onClose={() => setShowImportModal(false)}
               onSubmitFile={handleUploadFile}
+              onSubmitBatch={handleSubmitBatch}
               onSubmitMultitrack={handleImportMultitrack}
               onSubmitDemo={handleCreateDemo}
+              onCloudUpdated={handleCloudUpdated}
+              onNotify={showToast}
             />
           </Suspense>
         )
@@ -4699,10 +4803,28 @@ export const App: React.FC = () => {
             canClose={true}
             onClose={() => setShowImportModal(false)}
             onSubmitFile={handleUploadFile}
+            onSubmitBatch={handleSubmitBatch}
             onSubmitMultitrack={handleImportMultitrack}
             onSubmitDemo={handleCreateDemo}
+            onCloudUpdated={handleCloudUpdated}
+            onNotify={showToast}
           />
         </Suspense>
+      )}
+
+      {showCloudModal && (
+        <ModalDialog
+          title="Acelerador na Nuvem"
+          titleId="cloud-modal-title"
+          closeVariant="compact"
+          onClose={() => setShowCloudModal(false)}
+        >
+          <CloudSettingsCard
+            cloud={health?.cloud ?? null}
+            onCloudUpdated={handleCloudUpdated}
+            onNotify={showToast}
+          />
+        </ModalDialog>
       )}
 
       {showReseparateModal && activeProject && (
@@ -4754,13 +4876,31 @@ export const App: React.FC = () => {
               value={resepEngine}
               onChange={(e) => setResepEngine(e.target.value as SeparationEngine)}
             >
-              <option value="bs_roformer_cascade" disabled={!health?.audio_separator_available}>
+              <option
+                value="bs_roformer_cascade"
+                disabled={
+                  !health?.audio_separator_available &&
+                  health?.cloud?.worker_status !== "ready"
+                }
+              >
                 {getEngineLabel("bs_roformer_cascade")} (mais demorado)
               </option>
-              <option value="bs_roformer_sw" disabled={!health?.audio_separator_available}>
+              <option
+                value="bs_roformer_sw"
+                disabled={
+                  !health?.audio_separator_available &&
+                  health?.cloud?.worker_status !== "ready"
+                }
+              >
                 {getEngineLabel("bs_roformer_sw")}
               </option>
-              <option value="htdemucs_6s" disabled={!health?.demucs_available}>
+              <option
+                value="htdemucs_6s"
+                disabled={
+                  !health?.demucs_available &&
+                  health?.cloud?.worker_status !== "ready"
+                }
+              >
                 {getEngineLabel("htdemucs_6s")}
               </option>
               <option value="fast_dsp">{getEngineLabel("fast_dsp")}</option>

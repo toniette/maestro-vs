@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { AlertCircle, FileAudio, FolderOpen, Layers, Sparkles, Upload, X } from "lucide-react";
 import type {
   ClickPreset,
+  CloudHealthInfo,
   HealthInfo,
   MultitrackFileEntry,
   MultitrackRole,
@@ -11,8 +12,14 @@ import type {
 } from "../types";
 import { getEngineLabel, getFriendlyErrorMessage, getVoiceLabel, MULTITRACK_ROLE_LABELS } from "../uiLabels";
 import { classifyMultitrackFilename } from "../utils/multitrackClassifier";
+import {
+  disambiguateBatchTitles,
+  filterBatchAudioFiles,
+  stripAudioExtension,
+} from "../utils/jobHelpers";
 import { inspectZipFileInBrowser } from "../utils/zipCentralDir";
 import { withShortcut } from "../utils/shortcuts";
+import { CloudSettingsCard } from "./CloudSettingsCard";
 import { EditableSlider, parsePercentInput } from "./EditableSlider";
 
 const AUDIO_EXT_RE = /\.(wav|mp3|flac|m4a|ogg|aiff|aif)$/i;
@@ -27,6 +34,17 @@ const ROLE_ORDER: MultitrackRole[] = [
   "discard_click",
 ];
 
+export interface BatchUploadItem {
+  file: File;
+  title: string;
+}
+
+export interface BatchUploadResult {
+  submittedCount: number;
+  failedIndexes: Record<number, string>;
+  errorMessage?: string | null;
+}
+
 interface ImportModalProps {
   health: HealthInfo | null;
   canClose: boolean;
@@ -35,8 +53,22 @@ interface ImportModalProps {
     file: File,
     title: string,
     config: ProcessingConfig,
-    options?: { skipSeparation?: boolean; splitChannelMusicSide?: SplitChannelSide | null }
+    options?: {
+      skipSeparation?: boolean;
+      splitChannelMusicSide?: SplitChannelSide | null;
+      batchId?: string;
+      maxAttempts?: number;
+    }
   ) => Promise<boolean>;
+  onSubmitBatch?: (
+    items: BatchUploadItem[],
+    config: ProcessingConfig,
+    options: {
+      skipSeparation?: boolean;
+      splitChannelMusicSide?: SplitChannelSide | null;
+      onProgress?: (current: number, total: number) => void;
+    }
+  ) => Promise<BatchUploadResult>;
   onSubmitMultitrack?: (payload: {
     title: string;
     config: ProcessingConfig;
@@ -45,10 +77,13 @@ interface ImportModalProps {
     files?: File[];
   }) => Promise<boolean>;
   onSubmitDemo: (title: string, config: ProcessingConfig) => Promise<boolean>;
+  onCloudUpdated?: (next: CloudHealthInfo) => void;
+  onNotify?: (msg: string, isError?: boolean) => void;
 }
 
 function pickDefaultEngine(health: HealthInfo | null): SeparationEngine {
-  if (health?.audio_separator_available) return "bs_roformer_cascade";
+  const cloudReady = health?.cloud?.worker_status === "ready";
+  if (health?.audio_separator_available || cloudReady) return "bs_roformer_cascade";
   if (health?.demucs_available) return "htdemucs_6s";
   return "fast_dsp";
 }
@@ -66,15 +101,24 @@ export const ImportModal: React.FC<ImportModalProps> = ({
   canClose,
   onClose,
   onSubmitFile,
+  onSubmitBatch,
   onSubmitMultitrack,
   onSubmitDemo,
+  onCloudUpdated,
+  onNotify,
 }) => {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const mtFilesInputRef = useRef<HTMLInputElement | null>(null);
   const mtFolderInputRef = useRef<HTMLInputElement | null>(null);
 
   const [importTab, setImportTab] = useState<"single" | "multitrack">("single");
-  const [selectedFile, setSelectedFile] = useState<File | null>(null);
+  const [selectedFiles, setSelectedFiles] = useState<File[]>([]);
+  const [ignoredSingleCount, setIgnoredSingleCount] = useState<number>(0);
+  const [batchError, setBatchError] = useState<string | null>(null);
+  const [fileErrors, setFileErrors] = useState<Record<number, string>>({});
+  const [uploadProgress, setUploadProgress] = useState<{ current: number; total: number } | null>(
+    null
+  );
   const [title, setTitle] = useState<string>("");
   const [dragOver, setDragOver] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -144,18 +188,47 @@ export const ImportModal: React.FC<ImportModalProps> = ({
     },
   });
 
-  const handleFilePick = (file: File | undefined) => {
-    if (!file) return;
-    setSelectedFile(file);
-    if (!title.trim()) {
-      setTitle(file.name.replace(/\.[^.]+$/, ""));
+  const selectedFile = selectedFiles.length === 1 ? selectedFiles[0] : null;
+  const isBatchMode = selectedFiles.length >= 2;
+  const batchTitles = useMemo(
+    () => disambiguateBatchTitles(selectedFiles.map((f) => f.name)),
+    [selectedFiles]
+  );
+
+  const handleFilesPick = (fileList: FileList | File[] | null | undefined) => {
+    if (!fileList) return;
+    const raw = Array.from(fileList);
+    if (!raw.length) return;
+    const { accepted, ignoredCount } = filterBatchAudioFiles(raw);
+    setIgnoredSingleCount(ignoredCount);
+    setBatchError(null);
+    setFileErrors({});
+    if (!accepted.length) {
+      setBatchError("Nenhum arquivo de áudio suportado foi encontrado na seleção.");
+      return;
+    }
+    setSelectedFiles(accepted);
+    if (accepted.length === 1 && !title.trim()) {
+      setTitle(stripAudioExtension(accepted[0].name));
     }
   };
 
   const handleDropSingle = (e: React.DragEvent<HTMLDivElement>) => {
     e.preventDefault();
     setDragOver(false);
-    handleFilePick(e.dataTransfer.files?.[0]);
+    handleFilesPick(e.dataTransfer.files);
+  };
+
+  const handleRemoveSingleFile = (idx: number) => {
+    setSelectedFiles((prev) => {
+      const next = prev.filter((_, i) => i !== idx);
+      if (next.length === 1 && !title.trim()) {
+        setTitle(stripAudioExtension(next[0].name));
+      }
+      return next;
+    });
+    setFileErrors({});
+    setBatchError(null);
   };
 
   const ingestBrowserFiles = async (fileList: FileList | File[]) => {
@@ -297,7 +370,9 @@ export const ImportModal: React.FC<ImportModalProps> = ({
     };
   }, [mtEntries]);
 
-  const roformerOk = Boolean(health?.audio_separator_available);
+  const cloudReady = health?.cloud?.worker_status === "ready";
+  const roformerOk = Boolean(health?.audio_separator_available || cloudReady);
+  const demucsOk = Boolean(health?.demucs_available || cloudReady);
 
   const content = (
     <div
@@ -366,7 +441,7 @@ export const ImportModal: React.FC<ImportModalProps> = ({
           className={`import-mode-tab ${importTab === "single" ? "active" : ""}`}
           onClick={() => setImportTab("single")}
         >
-          <FileAudio size={14} /> Música única
+          <FileAudio size={14} /> Música(s) completa(s)
         </button>
         <button
           id="tab-import-multitrack"
@@ -406,14 +481,28 @@ export const ImportModal: React.FC<ImportModalProps> = ({
             <input
               ref={fileInputRef}
               type="file"
+              multiple
               accept=".mp3,.wav,.flac,.m4a,.ogg,.aiff,.aif,audio/*"
               style={{ display: "none" }}
-              onChange={(e) => handleFilePick(e.target.files?.[0])}
+              onChange={(e) => {
+                handleFilesPick(e.target.files);
+                e.currentTarget.value = "";
+              }}
             />
             <div className="dropzone-icon">
-              {selectedFile ? <FileAudio size={22} /> : <Upload size={22} />}
+              {selectedFiles.length > 0 ? <FileAudio size={22} /> : <Upload size={22} />}
             </div>
-            {selectedFile ? (
+            {isBatchMode ? (
+              <>
+                <strong style={{ fontSize: 14, color: "#fbbf24" }}>
+                  {selectedFiles.length} músicas selecionadas
+                </strong>
+                <span style={{ fontSize: 12, color: "var(--text-muted)" }}>
+                  {formatMb(selectedFiles.reduce((acc, f) => acc + f.size, 0))} · Clique para
+                  trocar seleção
+                </span>
+              </>
+            ) : selectedFile ? (
               <>
                 <strong style={{ fontSize: 14, color: "#fbbf24" }}>{selectedFile.name}</strong>
                 <span style={{ fontSize: 12, color: "var(--text-muted)" }}>
@@ -423,7 +512,7 @@ export const ImportModal: React.FC<ImportModalProps> = ({
             ) : (
               <>
                 <strong style={{ fontSize: 14 }}>
-                  Arraste sua música aqui ou clique para escolher
+                  Arraste uma ou mais músicas aqui ou clique para escolher
                 </strong>
                 <span style={{ fontSize: 12, color: "var(--text-muted)" }}>
                   Suporta MP3, WAV, FLAC, M4A, OGG e AIFF (estéreo ou mono)
@@ -431,6 +520,50 @@ export const ImportModal: React.FC<ImportModalProps> = ({
               </>
             )}
           </div>
+
+          {ignoredSingleCount > 0 && (
+            <div className="batch-cue-note">
+              {ignoredSingleCount} arquivo(s) com formato não suportado foram ignorados.
+            </div>
+          )}
+
+          {batchError && (
+            <div className="regions-lock-banner" role="alert">
+              <AlertCircle size={14} style={{ flexShrink: 0, marginTop: 1 }} />
+              <span>{batchError}</span>
+            </div>
+          )}
+
+          {isBatchMode && (
+            <div className="mt-review-box">
+              <div className="batch-cue-note">
+                Para faixas já separadas de uma mesma música, use a aba VS Multipista.
+              </div>
+              <div className="batch-file-list">
+                {selectedFiles.map((file, idx) => (
+                  <div key={`${file.name}-${file.size}-${idx}`} className="batch-file-row">
+                    <div className="mt-review-name" title={file.name}>
+                      <span>{batchTitles[idx]}</span>
+                      <small>{formatMb(file.size)}</small>
+                      {fileErrors[idx] && (
+                        <span className="batch-file-error">{fileErrors[idx]}</span>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      className="btn-ghost-icon"
+                      disabled={isSubmitting}
+                      aria-label={`Remover ${batchTitles[idx]}`}
+                      title="Remover da lista"
+                      onClick={() => handleRemoveSingleFile(idx)}
+                    >
+                      <X size={13} />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
 
           <div className="import-options-box">
             <label className="checkbox-row">
@@ -452,27 +585,34 @@ export const ImportModal: React.FC<ImportModalProps> = ({
               />
             </label>
             {splitChannelEnabled && (
-              <div className="split-side-row">
-                <span style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
-                  Em qual lado está a música?
-                </span>
-                <div className="split-side-btns">
-                  <button
-                    type="button"
-                    className={`btn btn-sm ${splitMusicSide === "right" ? "btn-primary" : "btn-secondary"}`}
-                    onClick={() => setSplitMusicSide("right")}
-                  >
-                    Música na Direita
-                  </button>
-                  <button
-                    type="button"
-                    className={`btn btn-sm ${splitMusicSide === "left" ? "btn-primary" : "btn-secondary"}`}
-                    onClick={() => setSplitMusicSide("left")}
-                  >
-                    Música na Esquerda
-                  </button>
+              <>
+                <div className="split-side-row">
+                  <span style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
+                    Em qual lado está a música?
+                  </span>
+                  <div className="split-side-btns">
+                    <button
+                      type="button"
+                      className={`btn btn-sm ${splitMusicSide === "right" ? "btn-primary" : "btn-secondary"}`}
+                      onClick={() => setSplitMusicSide("right")}
+                    >
+                      Música na Direita
+                    </button>
+                    <button
+                      type="button"
+                      className={`btn btn-sm ${splitMusicSide === "left" ? "btn-primary" : "btn-secondary"}`}
+                      onClick={() => setSplitMusicSide("left")}
+                    >
+                      Música na Esquerda
+                    </button>
+                  </div>
                 </div>
-              </div>
+                {isBatchMode && (
+                  <div className="batch-warning-note">
+                    A opção VS já dividido será aplicada a todas as músicas deste lote.
+                  </div>
+                )}
+              </>
             )}
           </div>
         </>
@@ -597,16 +737,18 @@ export const ImportModal: React.FC<ImportModalProps> = ({
       )}
 
       {/* Song Title + Processing Options */}
-      <div className="field">
-        <label htmlFor="input-project-title">Nome do Projeto VS</label>
-        <input
-          id="input-project-title"
-          className="input"
-          placeholder="Ex.: Minha Música (Ao Vivo · VS)"
-          value={title}
-          onChange={(e) => setTitle(e.target.value)}
-        />
-      </div>
+      {!(importTab === "single" && isBatchMode) && (
+        <div className="field">
+          <label htmlFor="input-project-title">Nome do Projeto VS</label>
+          <input
+            id="input-project-title"
+            className="input"
+            placeholder="Ex.: Minha Música (Ao Vivo · VS)"
+            value={title}
+            onChange={(e) => setTitle(e.target.value)}
+          />
+        </div>
+      )}
 
       <div className="config-grid-3">
         {importTab === "single" && autoSeparate && (
@@ -627,10 +769,10 @@ export const ImportModal: React.FC<ImportModalProps> = ({
               <option value="bs_roformer_sw" disabled={!roformerOk}>
                 {getEngineLabel("bs_roformer_sw")}
               </option>
-              <option value="htdemucs_6s" disabled={!health?.demucs_available}>
+              <option value="htdemucs_6s" disabled={!demucsOk}>
                 {getEngineLabel("htdemucs_6s")}
               </option>
-              <option value="htdemucs" disabled={!health?.demucs_available}>
+              <option value="htdemucs" disabled={!demucsOk}>
                 {getEngineLabel("htdemucs")}
               </option>
               <option value="fast_dsp">{getEngineLabel("fast_dsp")}</option>
@@ -714,6 +856,15 @@ export const ImportModal: React.FC<ImportModalProps> = ({
           onChange={setSensitivity}
         />
       </div>
+
+      {importTab === "single" && (
+        <CloudSettingsCard
+          compact
+          cloud={health?.cloud ?? null}
+          onCloudUpdated={onCloudUpdated}
+          onNotify={onNotify}
+        />
+      )}
       </div>
 
       <div
@@ -738,7 +889,10 @@ export const ImportModal: React.FC<ImportModalProps> = ({
             try {
               const ok = await onSubmitDemo("Demo · Novo Dia", buildConfig("fast_dsp"));
               if (ok) {
-                setSelectedFile(null);
+                setSelectedFiles([]);
+                setIgnoredSingleCount(0);
+                setBatchError(null);
+                setFileErrors({});
                 setTitle("");
                 if (canClose) onClose();
               }
@@ -757,36 +911,87 @@ export const ImportModal: React.FC<ImportModalProps> = ({
             id="btn-start-processing"
             type="button"
             className="btn btn-primary"
-            disabled={!selectedFile || isSubmitting}
+            disabled={selectedFiles.length === 0 || isSubmitting}
             onClick={async () => {
-              if (!selectedFile || isSubmitting) return;
+              if (selectedFiles.length === 0 || isSubmitting) return;
               setIsSubmitting(true);
+              setBatchError(null);
+              setFileErrors({});
               try {
                 const effEngine = autoSeparate ? engine : "none";
-                const ok = await onSubmitFile(
-                  selectedFile,
-                  title.trim() || selectedFile.name,
-                  buildConfig(effEngine),
-                  {
-                    skipSeparation: !autoSeparate,
-                    splitChannelMusicSide: splitChannelEnabled ? splitMusicSide : null,
+                const cfg = buildConfig(effEngine);
+                const opts = {
+                  skipSeparation: !autoSeparate,
+                  splitChannelMusicSide: splitChannelEnabled ? splitMusicSide : null,
+                };
+                if (isBatchMode && onSubmitBatch) {
+                  const items = selectedFiles.map((file, idx) => ({
+                    file,
+                    title: batchTitles[idx] || stripAudioExtension(file.name),
+                  }));
+                  setUploadProgress({ current: 1, total: items.length });
+                  const result = await onSubmitBatch(items, cfg, {
+                    ...opts,
+                    onProgress: (current, total) => setUploadProgress({ current, total }),
+                  });
+                  const failedEntries = Object.entries(result.failedIndexes);
+                  if (result.errorMessage) {
+                    setBatchError(result.errorMessage);
+                    return;
                   }
+                  if (failedEntries.length > 0) {
+                    const remainingFiles: File[] = [];
+                    const remappedErrors: Record<number, string> = {};
+                    for (let i = 0; i < selectedFiles.length; i += 1) {
+                      if (result.failedIndexes[i]) {
+                        remappedErrors[remainingFiles.length] = result.failedIndexes[i];
+                        remainingFiles.push(selectedFiles[i]);
+                      }
+                    }
+                    setSelectedFiles(remainingFiles);
+                    setFileErrors(remappedErrors);
+                    setBatchError(
+                      `${failedEntries.length} música(s) não puderam ser enviadas. Revise os itens abaixo.`
+                    );
+                    return;
+                  }
+                  setSelectedFiles([]);
+                  setIgnoredSingleCount(0);
+                  setTitle("");
+                  if (canClose) onClose();
+                  return;
+                }
+
+                const targetFile = selectedFiles[0];
+                const ok = await onSubmitFile(
+                  targetFile,
+                  title.trim() || stripAudioExtension(targetFile.name),
+                  cfg,
+                  opts
                 );
                 if (ok) {
-                  setSelectedFile(null);
+                  setSelectedFiles([]);
+                  setIgnoredSingleCount(0);
                   setTitle("");
                   if (canClose) onClose();
                 }
               } finally {
+                setUploadProgress(null);
                 setIsSubmitting(false);
               }
             }}
           >
             {isSubmitting
-              ? "Adicionando..."
-              : autoSeparate
-                ? "Processar Música e Gerar VS"
-                : "Importar VS Direto"}
+              ? uploadProgress
+                ? `Enviando ${uploadProgress.current} de ${uploadProgress.total}...`
+                : "Adicionando..."
+              : isBatchMode
+                ? autoSeparate
+                  ? `Processar ${selectedFiles.length} Músicas e Gerar VS`
+                  : `Importar ${selectedFiles.length} VS Direto`
+                : autoSeparate
+                  ? "Processar Música e Gerar VS"
+                  : "Importar VS Direto"}
           </button>
         ) : (
           <button

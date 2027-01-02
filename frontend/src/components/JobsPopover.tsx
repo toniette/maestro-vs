@@ -5,6 +5,7 @@ import {
   Clock,
   Loader2,
   PauseCircle,
+  RefreshCw,
   Trash2,
   X,
   XCircle,
@@ -13,6 +14,7 @@ import type { AppMode, JobProgress } from "../types";
 import type { UseBackgroundJobsResult } from "../hooks/useBackgroundJobs";
 import {
   getEngineLabel,
+  getExecutionModeLabel,
   getFriendlyErrorMessage,
   getSubStageLabel,
 } from "../uiLabels";
@@ -41,9 +43,20 @@ export const JobsPopover: React.FC<JobsPopoverProps> = ({
 }) => {
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const [, setTick] = useState(0);
+  const [confirmCancelAll, setConfirmCancelAll] = useState(false);
 
   const { jobs, isOpen, activeCount, runningJob, hasUnreadError, hasUnreadReady, isReconnecting } =
     controller;
+
+  useEffect(() => {
+    if (!confirmCancelAll) return;
+    const t = window.setTimeout(() => setConfirmCancelAll(false), 4000);
+    return () => window.clearTimeout(t);
+  }, [confirmCancelAll]);
+
+  useEffect(() => {
+    if (!isOpen) setConfirmCancelAll(false);
+  }, [isOpen]);
 
   // Tick elapsed timer once per second only while popover is open and something is running
   useEffect(() => {
@@ -129,10 +142,27 @@ export const JobsPopover: React.FC<JobsPopoverProps> = ({
           <div className="jobs-popover-header">
             <span>Preparo de músicas</span>
             <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
+              {activeCount >= 2 && (
+                <button
+                  type="button"
+                  className={confirmCancelAll ? "btn-cancel-all-confirm" : "btn-ghost"}
+                  onClick={() => {
+                    if (!confirmCancelAll) {
+                      setConfirmCancelAll(true);
+                      return;
+                    }
+                    setConfirmCancelAll(false);
+                    void controller.cancelAll();
+                  }}
+                >
+                  <XCircle size={11} /> {confirmCancelAll ? "Confirmar?" : "Cancelar fila"}
+                </button>
+              )}
               {hasTerminal && (
                 <button
                   type="button"
                   className="btn-ghost"
+                  title="Limpa apenas a lista de atividades; suas músicas salvas não são apagadas"
                   onClick={() => void controller.clearFinished()}
                 >
                   <Trash2 size={11} /> Limpar concluídas
@@ -171,6 +201,7 @@ export const JobsPopover: React.FC<JobsPopoverProps> = ({
                 const subText = item.paused_for_audio
                   ? "Em espera para manter o som fluindo sem interrupções"
                   : getSubStageLabel(item.sub_stage);
+                const execLabel = getExecutionModeLabel(item.execution_mode);
                 return (
                   <div key={item.job_id} className="job-card active">
                     <div className="job-card-top">
@@ -179,6 +210,7 @@ export const JobsPopover: React.FC<JobsPopoverProps> = ({
                         <div className="job-card-meta">
                           {kindLabel}
                           {engineLabel ? ` · ${engineLabel}` : ""}
+                          {execLabel && <span className="job-exec-badge">{execLabel}</span>}
                         </div>
                       </div>
                       <div className="job-card-stats">
@@ -186,6 +218,9 @@ export const JobsPopover: React.FC<JobsPopoverProps> = ({
                         <span className="job-card-time">{formatJobElapsed(item.started_at)}</span>
                       </div>
                     </div>
+                    {item.cloud_notice && (
+                      <div className="job-cloud-notice">{item.cloud_notice}</div>
+                    )}
                     <div className="progress-track">
                       <div
                         className="progress-fill"
@@ -209,8 +244,10 @@ export const JobsPopover: React.FC<JobsPopoverProps> = ({
               }
 
               if (item.status === "queued") {
-                const posLabel =
-                  item.queue_position && item.queue_position > 1
+                const isRetrying = (item.attempt ?? 1) > 1;
+                const posLabel = isRetrying
+                  ? `Nova tentativa (${item.attempt} de ${item.max_attempts ?? 3}) · aguardando no final da fila`
+                  : item.queue_position && item.queue_position > 1
                     ? `Aguardando na fila (posição ${item.queue_position})`
                     : "Iniciando...";
                 return (
@@ -218,7 +255,7 @@ export const JobsPopover: React.FC<JobsPopoverProps> = ({
                     <div className="job-card-top queued-align">
                       <div style={{ minWidth: 0, flex: 1 }}>
                         <div className="job-card-title">{title}</div>
-                        <div className="job-card-meta">
+                        <div className={`job-card-meta ${isRetrying ? "job-retry-badge" : ""}`}>
                           {kindLabel} · {posLabel}
                         </div>
                       </div>
@@ -305,6 +342,17 @@ export const JobsPopover: React.FC<JobsPopoverProps> = ({
                       ? getFriendlyErrorMessage(item.error)
                       : "Operação cancelada. A versão anterior permanece intacta."}
                   </div>
+                  {isErr && item.can_retry && (
+                    <div className="job-card-actions">
+                      <button
+                        type="button"
+                        className="btn-retry-pill"
+                        onClick={() => void controller.retry(item.job_id)}
+                      >
+                        <RefreshCw size={11} /> Tentar novamente
+                      </button>
+                    </div>
+                  )}
                 </div>
               );
             })}

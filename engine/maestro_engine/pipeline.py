@@ -80,7 +80,12 @@ from .multitrack_ingest import (
     extract_split_channel_audio,
     ingest_multitrack_pack,
 )
-from .separation_backends import SeparationCancelledError, is_engine_cached
+from .separation import (
+    SeparationCancelledError,
+    get_cloud_runtime_registry,
+    is_audio_separator_available,
+    is_engine_cached,
+)
 from .separator import separate_stems_with_result
 from .stems_catalog import (
     CANONICAL_STEMS,
@@ -120,6 +125,11 @@ ProgressCb = Callable[..., None]
 
 def _required_free_disk_bytes(engine: SeparationEngine) -> Tuple[int, str]:
     if engine in (SeparationEngine.BS_ROFORMER_CASCADE, SeparationEngine.BS_ROFORMER_SW):
+        if (
+            not is_audio_separator_available()
+            and get_cloud_runtime_registry().remote_backend is not None
+        ):
+            return MIN_FREE_DISK_BYTES, "1,5 GiB"
         if is_engine_cached(engine):
             return MIN_FREE_DISK_CACHED_NEURAL_BYTES, "2,0 GiB"
         return MIN_FREE_DISK_UNCACHED_NEURAL_BYTES, "4,0 GiB"
@@ -881,6 +891,12 @@ def run_full_pipeline(
     process_cb: Optional[Callable[[object], None]] = None,
     skip_separation: bool = False,
     split_channel_music_side: Optional[Literal["left", "right"]] = None,
+    local_sub_stage_cb: Optional[Callable[[str], None]] = None,
+    job_meta_cb: Optional[Callable[[dict], None]] = None,
+    job_id: Optional[str] = None,
+    attempt: int = 1,
+    retry_hint: Optional[dict] = None,
+    has_queued_peers: Optional[Callable[[], bool]] = None,
 ) -> ProjectMap:
     """
     Execute the complete MaestroVS audio pipeline:
@@ -985,6 +1001,7 @@ def run_full_pipeline(
             sep_stage_confs: Dict[str, float] = {}
             sep_stage_snrs: Dict[str, float] = {}
             sep_warnings: List[str] = []
+            sep_extra_timings: Dict[str, float] = {}
         else:
             emit(10.0, "Separando instrumentos", "Isolando voz, bateria, baixo, guitarra e teclado...", sub_stage="loading_model")
 
@@ -1007,6 +1024,18 @@ def run_full_pipeline(
                 )
                 if process_cb is not None:
                     sep_kwargs["process_cb"] = process_cb
+                if local_sub_stage_cb is not None:
+                    sep_kwargs["local_sub_stage_cb"] = local_sub_stage_cb
+                if job_meta_cb is not None:
+                    sep_kwargs["job_meta_cb"] = job_meta_cb
+                if job_id is not None:
+                    sep_kwargs["job_id"] = job_id
+                if attempt != 1:
+                    sep_kwargs["attempt"] = attempt
+                if retry_hint is not None:
+                    sep_kwargs["retry_hint"] = retry_hint
+                if has_queued_peers is not None:
+                    sep_kwargs["has_queued_peers"] = has_queued_peers
                 sep_res = separate_stems_with_result(**sep_kwargs)
             finally:
                 shutil.rmtree(staging_sep, ignore_errors=True)
@@ -1028,6 +1057,10 @@ def run_full_pipeline(
             sep_stage_confs = dict(getattr(sep_res, "stage_lag_confidences", {}) or {})
             sep_stage_snrs = dict(getattr(sep_res, "stage_pre_residual_snr_db", {}) or {})
             sep_warnings = list(getattr(sep_res, "warnings", []) or [])
+            sep_extra_timings = dict(getattr(sep_res, "stage_timings_sec", {}) or {})
+            race_meta = getattr(sep_res, "race_log_meta", None)
+            if race_meta:
+                logger.info("separation_race_meta job_id=%s attempt=%d meta=%s", job_id, attempt, race_meta)
 
         for key, arr in raw_stems.items():
             save_audio_wav(raw_stems_dir / f"{key}.wav", arr, sr=sr, bit_depth=32, peak_limit=False)
@@ -1192,6 +1225,7 @@ def run_full_pipeline(
             count_in_start_sec=lead_in_plan.count_in_start_sec,
             total_num_samples=total_samples,
             stage_timings_sec={
+                **sep_extra_timings,
                 "trim_sec": trim_sec,
                 "separate_sec": sep_separate_sec,
                 "quantize_sec": float(rendered["quant_sec"]),
@@ -1967,6 +2001,12 @@ def reseparate_project(
     cancel_event: Optional[threading.Event] = None,
     process_cb: Optional[Callable[[object], None]] = None,
     project_lock: Optional[threading.Lock] = None,
+    local_sub_stage_cb: Optional[Callable[[str], None]] = None,
+    job_meta_cb: Optional[Callable[[dict], None]] = None,
+    job_id: Optional[str] = None,
+    attempt: int = 1,
+    retry_hint: Optional[dict] = None,
+    has_queued_peers: Optional[Callable[[], bool]] = None,
 ) -> ProjectMap:
     """
     Atomically re-separate an existing project from its immutable source.* file while preserving
@@ -2026,7 +2066,22 @@ def reseparate_project(
         )
         if process_cb is not None:
             sep_kwargs["process_cb"] = process_cb
+        if local_sub_stage_cb is not None:
+            sep_kwargs["local_sub_stage_cb"] = local_sub_stage_cb
+        if job_meta_cb is not None:
+            sep_kwargs["job_meta_cb"] = job_meta_cb
+        if job_id is not None:
+            sep_kwargs["job_id"] = job_id
+        if attempt != 1:
+            sep_kwargs["attempt"] = attempt
+        if retry_hint is not None:
+            sep_kwargs["retry_hint"] = retry_hint
+        if has_queued_peers is not None:
+            sep_kwargs["has_queued_peers"] = has_queued_peers
         sep_res = separate_stems_with_result(**sep_kwargs)
+        rs_race_meta = getattr(sep_res, "race_log_meta", None)
+        if rs_race_meta:
+            logger.info("separation_race_meta job_id=%s attempt=%d meta=%s", job_id, attempt, rs_race_meta)
 
         if cancel_event is not None and cancel_event.is_set():
             raise SeparationCancelledError("Re-separação cancelada pelo usuário.")
@@ -2107,6 +2162,7 @@ def reseparate_project(
                 stage_lag_confidences=dict(getattr(sep_res, "stage_lag_confidences", {}) or {}),
                 stage_pre_residual_snr_db=dict(getattr(sep_res, "stage_pre_residual_snr_db", {}) or {}),
                 stage_timings_sec={
+                    **dict(getattr(sep_res, "stage_timings_sec", {}) or {}),
                     "separate_sec": sep_res.separate_sec,
                     "total_sec": round(time.monotonic() - t_total, 2),
                 },

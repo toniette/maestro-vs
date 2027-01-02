@@ -15,6 +15,7 @@ from typing import Dict, List, Literal, Optional
 
 from .archive_utils import STREAM_CHUNK_BYTES, inspect_show_backup_archive, validate_zip_member_safety
 from .models import ProjectMap, migrate_project_map
+from .separation.spec import compute_file_sha256
 from .pipeline import (
     ensure_regencia_wav_materialized,
     get_project_dir,
@@ -47,14 +48,7 @@ class BackupImportResult:
 
 
 def _sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with open(path, "rb") as f:
-        while True:
-            chunk = f.read(STREAM_CHUNK_BYTES)
-            if not chunk:
-                break
-            h.update(chunk)
-    return h.hexdigest()
+    return compute_file_sha256(path, chunk_bytes=STREAM_CHUNK_BYTES)
 
 
 def _sha256_bytes(data: bytes) -> str:

@@ -9,7 +9,8 @@ import pytest
 import soundfile as sf
 from fastapi.testclient import TestClient
 
-from maestro_engine import audio_io, pipeline, separation_backends, server, tempo_quantizer
+from maestro_engine import audio_io, pipeline, separation_backends, separation_worker, server, tempo_quantizer
+from maestro_engine.separation import local_backend
 from maestro_engine.models import (
     ClickSettings,
     ProcessingConfig,
@@ -418,10 +419,10 @@ def test_worker_stderr_flood_no_deadlock_and_parses_tqdm(tmp_path: Path, monkeyp
     def _fake_popen(cmd, **kwargs):
         return real_popen([sys.executable, "-c", flood_script], **kwargs)
 
-    monkeypatch.setattr(separation_backends.subprocess, "Popen", _fake_popen)
+    monkeypatch.setattr(local_backend.subprocess, "Popen", _fake_popen)
 
     events = []
-    res = separation_backends._run_audio_separator_stage(
+    res = local_backend._run_audio_separator_stage(
         input_wav=tmp_path / "in.wav",
         output_dir=out_dir,
         model_name="mock.ckpt",
@@ -516,8 +517,8 @@ def test_3stage_cascade_independent_lags_conservation_and_stage_cleanup(tmp_path
     canon_wav = work_dir / "canonical.wav"
     audio_io.save_audio_wav(canon_wav, full_audio, sr=sr, bit_depth=32, peak_limit=False)
 
-    monkeypatch.setattr(separation_backends, "is_audio_separator_available", lambda: True)
-    monkeypatch.setattr(separation_backends, "prefetch_model_if_needed", lambda **kwargs: None)
+    monkeypatch.setattr(local_backend, "is_audio_separator_available", lambda: True)
+    monkeypatch.setattr(local_backend, "prefetch_model_if_needed", lambda **kwargs: None)
 
     seen_calls: list[dict] = []
 
@@ -533,14 +534,14 @@ def test_3stage_cascade_independent_lags_conservation_and_stage_cleanup(tmp_path
             "stage2_exists": (out_dir.parent / "stage2").exists(),
         })
         assert "(" not in in_wav.name and ")" not in in_wav.name
-        if model_name == separation_backends.BS_ROFORMER_RESURRECTION_MODEL:
+        if model_name == local_backend.BS_ROFORMER_RESURRECTION_MODEL:
             # Stage 1 delayed by 120 samples
             v_p = out_dir / "s1_(Vocals).wav"
             i_p = out_dir / "s1_(Instrumental).wav"
             audio_io.save_audio_wav(v_p, audio_io.shift_audio_samples(vocals, -120), sr=sr, bit_depth=32, peak_limit=False)
             audio_io.save_audio_wav(i_p, audio_io.shift_audio_samples(inst, -120), sr=sr, bit_depth=32, peak_limit=False)
             return {"vocals": v_p, "instrumental": i_p}
-        if model_name == separation_backends.HTDEMUCS_FT_MODEL:
+        if model_name == local_backend.HTDEMUCS_FT_MODEL:
             # Stage 1 temp dir must already be deleted before Stage 2 runs
             assert not (out_dir.parent / "stage1").exists()
             # Stage 2 has its OWN lag of 45 samples (NOT 120!)
@@ -564,9 +565,9 @@ def test_3stage_cascade_independent_lags_conservation_and_stage_cleanup(tmp_path
         audio_io.save_audio_wav(o_p, audio_io.shift_audio_samples(noisy_other, -15), sr=sr, bit_depth=32, peak_limit=False)
         return {"guitar": g_p, "piano": p_p, "other": o_p}
 
-    monkeypatch.setattr(separation_backends, "_run_audio_separator_stage", _fake_stage)
+    monkeypatch.setattr(local_backend, "_run_audio_separator_stage", _fake_stage)
 
-    backend = separation_backends.LocalAudioSeparatorBackend()
+    backend = local_backend.LocalAudioSeparatorBackend()
     res = backend.separate(
         separation_backends.SeparationRequest(
             canonical_wav_path=canon_wav,
@@ -615,18 +616,18 @@ def test_3stage_cascade_stage3_low_conf_fallback(tmp_path: Path, monkeypatch):
     audio_io.save_audio_wav(canon_wav, full_audio, sr=sr, bit_depth=32, peak_limit=False)
     sw_other_uncorr = (0.20 * rng.standard_normal((2, n))).astype(np.float32)
 
-    monkeypatch.setattr(separation_backends, "is_audio_separator_available", lambda: True)
-    monkeypatch.setattr(separation_backends, "prefetch_model_if_needed", lambda **kwargs: None)
+    monkeypatch.setattr(local_backend, "is_audio_separator_available", lambda: True)
+    monkeypatch.setattr(local_backend, "prefetch_model_if_needed", lambda **kwargs: None)
 
     def _fake_stage(**kwargs):
         out_dir: Path = kwargs["output_dir"]
         model_name: str = kwargs["model_name"]
-        if model_name == separation_backends.BS_ROFORMER_RESURRECTION_MODEL:
+        if model_name == local_backend.BS_ROFORMER_RESURRECTION_MODEL:
             v_p, i_p = out_dir / "a_(Vocals).wav", out_dir / "a_(Instrumental).wav"
             audio_io.save_audio_wav(v_p, vocals, sr=sr, bit_depth=32, peak_limit=False)
             audio_io.save_audio_wav(i_p, drums + bass + harm, sr=sr, bit_depth=32, peak_limit=False)
             return {"vocals": v_p, "instrumental": i_p}
-        if model_name == separation_backends.HTDEMUCS_FT_MODEL:
+        if model_name == local_backend.HTDEMUCS_FT_MODEL:
             d_p, b_p, o_p = out_dir / "b_(Drums).wav", out_dir / "b_(Bass).wav", out_dir / "b_(Other).wav"
             audio_io.save_audio_wav(d_p, drums, sr=sr, bit_depth=32, peak_limit=False)
             audio_io.save_audio_wav(b_p, bass, sr=sr, bit_depth=32, peak_limit=False)
@@ -637,8 +638,8 @@ def test_3stage_cascade_stage3_low_conf_fallback(tmp_path: Path, monkeypatch):
         audio_io.save_audio_wav(o_p, sw_other_uncorr, sr=sr, bit_depth=32, peak_limit=False)
         return {"other": o_p}
 
-    monkeypatch.setattr(separation_backends, "_run_audio_separator_stage", _fake_stage)
-    res = separation_backends.LocalAudioSeparatorBackend().separate(
+    monkeypatch.setattr(local_backend, "_run_audio_separator_stage", _fake_stage)
+    res = local_backend.LocalAudioSeparatorBackend().separate(
         separation_backends.SeparationRequest(
             canonical_wav_path=canon_wav,
             sample_rate=sr,
@@ -655,37 +656,38 @@ def test_3stage_cascade_stage3_low_conf_fallback(tmp_path: Path, monkeypatch):
 
 
 def test_multishard_htdemucs_ft_cache_validation(tmp_path: Path, monkeypatch):
-    monkeypatch.setattr(separation_backends, "_min_valid_model_file_bytes", lambda p: 16)
+    monkeypatch.setattr(local_backend, "_min_valid_model_file_bytes", lambda p: 16)
+    monkeypatch.setattr(local_backend, "MODEL_SHA256", {})
     mdir = tmp_path / "models"
     mdir.mkdir()
 
     # Empty dir -> not cached
-    assert separation_backends.is_model_cached(separation_backends.HTDEMUCS_FT_MODEL, mdir) is False
-    assert separation_backends.is_engine_cached(SeparationEngine.BS_ROFORMER_CASCADE, mdir) is False
+    assert local_backend.is_model_cached(local_backend.HTDEMUCS_FT_MODEL, mdir) is False
+    assert local_backend.is_engine_cached(SeparationEngine.BS_ROFORMER_CASCADE, mdir) is False
 
     # Write yaml + 3 of 4 shards -> still False
-    (mdir / separation_backends.HTDEMUCS_FT_MODEL).write_bytes(b"models: ['f7e0c4bc']")
-    for shard in separation_backends.HTDEMUCS_FT_SHARDS[:3]:
+    (mdir / local_backend.HTDEMUCS_FT_MODEL).write_bytes(b"models: ['f7e0c4bc']")
+    for shard in local_backend.HTDEMUCS_FT_SHARDS[:3]:
         (mdir / shard).write_bytes(b"x" * 32)
-    assert separation_backends.is_model_cached(separation_backends.HTDEMUCS_FT_MODEL, mdir) is False
+    assert local_backend.is_model_cached(local_backend.HTDEMUCS_FT_MODEL, mdir) is False
 
     # 4th shard truncated -> still False
-    (mdir / separation_backends.HTDEMUCS_FT_SHARDS[3]).write_bytes(b"x" * 4)
-    assert separation_backends.is_model_cached(separation_backends.HTDEMUCS_FT_MODEL, mdir) is False
+    (mdir / local_backend.HTDEMUCS_FT_SHARDS[3]).write_bytes(b"x" * 4)
+    assert local_backend.is_model_cached(local_backend.HTDEMUCS_FT_MODEL, mdir) is False
 
     # 4th shard valid -> True
-    (mdir / separation_backends.HTDEMUCS_FT_SHARDS[3]).write_bytes(b"x" * 32)
-    assert separation_backends.is_model_cached(separation_backends.HTDEMUCS_FT_MODEL, mdir) is True
+    (mdir / local_backend.HTDEMUCS_FT_SHARDS[3]).write_bytes(b"x" * 32)
+    assert local_backend.is_model_cached(local_backend.HTDEMUCS_FT_MODEL, mdir) is True
 
     # Populate RoFormer files -> cascade engine ready
     for f in (
-        separation_backends.BS_ROFORMER_RESURRECTION_MODEL,
-        separation_backends.BS_ROFORMER_RESURRECTION_CONFIG,
-        separation_backends.BS_ROFORMER_6S_MODEL,
-        separation_backends.BS_ROFORMER_6S_CONFIG,
+        local_backend.BS_ROFORMER_RESURRECTION_MODEL,
+        local_backend.BS_ROFORMER_RESURRECTION_CONFIG,
+        local_backend.BS_ROFORMER_6S_MODEL,
+        local_backend.BS_ROFORMER_6S_CONFIG,
     ):
         (mdir / f).write_bytes(b"x" * 32)
-    assert separation_backends.is_engine_cached(SeparationEngine.BS_ROFORMER_CASCADE, mdir) is True
+    assert local_backend.is_engine_cached(SeparationEngine.BS_ROFORMER_CASCADE, mdir) is True
 
 
 def test_multibar_tqdm_rollover_is_monotonic(tmp_path: Path, monkeypatch):
@@ -707,10 +709,10 @@ def test_multibar_tqdm_rollover_is_monotonic(tmp_path: Path, monkeypatch):
         f"print(json.dumps({{'event': 'done', 'files': [{str(fake_stem)!r}]}}), flush=True)"
     )
     real_popen = subprocess.Popen
-    monkeypatch.setattr(separation_backends.subprocess, "Popen", lambda cmd, **kw: real_popen([sys.executable, "-c", bars_script], **kw))
+    monkeypatch.setattr(local_backend.subprocess, "Popen", lambda cmd, **kw: real_popen([sys.executable, "-c", bars_script], **kw))
 
     pcts: list[float] = []
-    res = separation_backends._run_audio_separator_stage(
+    res = local_backend._run_audio_separator_stage(
         input_wav=tmp_path / "in.wav",
         output_dir=out_dir,
         model_name="htdemucs_ft.yaml",
@@ -739,8 +741,8 @@ def test_inter_stage_cancellation_cleans_staging(tmp_path: Path, monkeypatch):
     audio_io.save_audio_wav(canon_wav, full_audio, sr=sr, bit_depth=32, peak_limit=False)
 
     cancel_evt = threading.Event()
-    monkeypatch.setattr(separation_backends, "is_audio_separator_available", lambda: True)
-    monkeypatch.setattr(separation_backends, "prefetch_model_if_needed", lambda **kwargs: None)
+    monkeypatch.setattr(local_backend, "is_audio_separator_available", lambda: True)
+    monkeypatch.setattr(local_backend, "prefetch_model_if_needed", lambda **kwargs: None)
 
     def _cancel_after_stage1(**kwargs):
         out_dir: Path = kwargs["output_dir"]
@@ -750,11 +752,11 @@ def test_inter_stage_cancellation_cleans_staging(tmp_path: Path, monkeypatch):
         cancel_evt.set()
         return {"vocals": v_p, "instrumental": i_p}
 
-    monkeypatch.setattr(separation_backends, "_run_audio_separator_stage", _cancel_after_stage1)
+    monkeypatch.setattr(local_backend, "_run_audio_separator_stage", _cancel_after_stage1)
 
     with pytest.raises(SeparationCancelledError):
-        separation_backends.LocalAudioSeparatorBackend().separate(
-            separation_backends.SeparationRequest(
+        local_backend.LocalAudioSeparatorBackend().separate(
+            local_backend.SeparationRequest(
                 canonical_wav_path=canon_wav,
                 sample_rate=sr,
                 engine=SeparationEngine.BS_ROFORMER_CASCADE,
@@ -764,3 +766,23 @@ def test_inter_stage_cancellation_cleans_staging(tmp_path: Path, monkeypatch):
             cancel_event=cancel_evt,
         )
     assert not list(work_dir.glob("sep_work_*"))
+
+
+def test_corrupt_model_sha256_evicted(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(local_backend, "_min_valid_model_file_bytes", lambda p: 8)
+    fake_file = tmp_path / "dummy.ckpt"
+    fake_file.write_bytes(b"corrupt-model-bytes")
+    monkeypatch.setattr(local_backend, "MODEL_SHA256", {"dummy.ckpt": "0" * 64})
+
+    assert local_backend.is_model_file_valid(fake_file) is False
+    assert not fake_file.exists()
+
+
+def test_separation_worker_cuda_oom_emits_oom_code():
+    class OutOfMemoryError(RuntimeError):
+        pass
+
+    assert separation_worker._is_oom_error(MemoryError("ram")) is True
+    assert separation_worker._is_oom_error(OutOfMemoryError("vram")) is True
+    assert separation_worker._is_oom_error(RuntimeError("CUDA out of memory. Tried to allocate 2.00 GiB")) is True
+    assert separation_worker._is_oom_error(RuntimeError("unexpected shape mismatch")) is False

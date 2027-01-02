@@ -1,7 +1,11 @@
 import React, { useEffect, useRef, useState } from "react";
 import { AlertTriangle, CheckCircle2, FolderPlus, Loader2, RefreshCw, Waves, X } from "lucide-react";
 import type { JobProgress } from "../types";
-import { getFriendlyErrorMessage, getSubStageLabel } from "../uiLabels";
+import {
+  getExecutionModeLabel,
+  getFriendlyErrorMessage,
+  getSubStageLabel,
+} from "../uiLabels";
 import { formatJobElapsed } from "../utils/jobHelpers";
 
 interface BootScreenProps {
@@ -58,6 +62,8 @@ export const BootScreen: React.FC<BootScreenProps> = ({ status, onRetry }) => {
 interface EmptyWaitingWorkspaceProps {
   jobs: JobProgress[];
   onCancel: (jobId: string) => void;
+  onCancelAll?: () => void;
+  onRetry?: (jobId: string) => void;
   onOpenSong: (job: JobProgress) => void;
   onAddAnother: () => void;
 }
@@ -65,11 +71,21 @@ interface EmptyWaitingWorkspaceProps {
 export const EmptyWaitingWorkspace: React.FC<EmptyWaitingWorkspaceProps> = ({
   jobs,
   onCancel,
+  onCancelAll,
+  onRetry,
   onOpenSong,
   onAddAnother,
 }) => {
   const [, setTick] = useState(0);
+  const [confirmCancelAll, setConfirmCancelAll] = useState(false);
   const hasRunning = jobs.some((j) => j.status === "running");
+  const activeCount = jobs.filter((j) => j.status === "queued" || j.status === "running").length;
+
+  useEffect(() => {
+    if (!confirmCancelAll) return;
+    const t = window.setTimeout(() => setConfirmCancelAll(false), 4000);
+    return () => window.clearTimeout(t);
+  }, [confirmCancelAll]);
 
   useEffect(() => {
     if (!hasRunning) return;
@@ -126,11 +142,29 @@ export const EmptyWaitingWorkspace: React.FC<EmptyWaitingWorkspaceProps> = ({
               <h1 style={{ fontSize: firstCompleted ? 15 : 18, fontWeight: 700, margin: 0 }}>
                 {firstCompleted ? "Outras músicas na fila" : "Preparando suas músicas"}
               </h1>
-              {!firstCompleted && (
-                <button type="button" className="btn btn-secondary btn-sm" onClick={onAddAnother}>
-                  <FolderPlus size={13} /> Adicionar outra música
-                </button>
-              )}
+              <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                {onCancelAll && activeCount >= 1 && (
+                  <button
+                    type="button"
+                    className={confirmCancelAll ? "btn-cancel-all-confirm" : "btn btn-secondary btn-sm"}
+                    onClick={() => {
+                      if (!confirmCancelAll) {
+                        setConfirmCancelAll(true);
+                        return;
+                      }
+                      setConfirmCancelAll(false);
+                      onCancelAll();
+                    }}
+                  >
+                    <X size={13} /> {confirmCancelAll ? "Confirmar?" : "Cancelar fila"}
+                  </button>
+                )}
+                {!firstCompleted && (
+                  <button type="button" className="btn btn-secondary btn-sm" onClick={onAddAnother}>
+                    <FolderPlus size={13} /> Adicionar outra música
+                  </button>
+                )}
+              </div>
             </div>
             <div className="jobs-popover-list">
               {remainingJobs.map((item) => {
@@ -139,15 +173,22 @@ export const EmptyWaitingWorkspace: React.FC<EmptyWaitingWorkspaceProps> = ({
                   const subText = item.paused_for_audio
                     ? "Em espera para manter o som fluindo sem interrupções"
                     : getSubStageLabel(item.sub_stage);
+                  const execLabel = getExecutionModeLabel(item.execution_mode);
                   return (
                     <div key={item.job_id} className="job-card active">
                       <div className="job-card-top">
-                        <span className="job-card-title" style={{ flex: 1 }}>{title}</span>
+                        <div style={{ minWidth: 0, flex: 1 }}>
+                          <span className="job-card-title">{title}</span>
+                          {execLabel && <span className="job-exec-badge">{execLabel}</span>}
+                        </div>
                         <div className="job-card-stats">
                           <span className="job-card-pct">{Math.round(item.progress)}%</span>
                           <span className="job-card-time">{formatJobElapsed(item.started_at)}</span>
                         </div>
                       </div>
+                      {item.cloud_notice && (
+                        <div className="job-cloud-notice">{item.cloud_notice}</div>
+                      )}
                       <div className="progress-track">
                         <div
                           className="progress-fill"
@@ -170,15 +211,18 @@ export const EmptyWaitingWorkspace: React.FC<EmptyWaitingWorkspaceProps> = ({
                   );
                 }
                 if (item.status === "queued") {
+                  const isRetrying = (item.attempt ?? 1) > 1;
                   return (
                     <div key={item.job_id} className="job-card queued">
                       <div className="job-card-top queued-align">
                         <div style={{ minWidth: 0, flex: 1 }}>
                           <div className="job-card-title">{title}</div>
-                          <div className="job-card-meta">
-                            {item.queue_position && item.queue_position > 1
-                              ? `Aguardando na fila (posição ${item.queue_position})`
-                              : "Iniciando..."}
+                          <div className={`job-card-meta ${isRetrying ? "job-retry-badge" : ""}`}>
+                            {isRetrying
+                              ? `Nova tentativa (${item.attempt} de ${item.max_attempts ?? 3}) · aguardando no final da fila`
+                              : item.queue_position && item.queue_position > 1
+                                ? `Aguardando na fila (posição ${item.queue_position})`
+                                : "Iniciando..."}
                           </div>
                         </div>
                         <button
@@ -220,6 +264,17 @@ export const EmptyWaitingWorkspace: React.FC<EmptyWaitingWorkspaceProps> = ({
                         ? getFriendlyErrorMessage(item.error)
                         : "Operação cancelada."}
                     </div>
+                    {isErr && item.can_retry && onRetry && (
+                      <div className="job-card-actions">
+                        <button
+                          type="button"
+                          className="btn-retry-pill"
+                          onClick={() => onRetry(item.job_id)}
+                        >
+                          <RefreshCw size={11} /> Tentar novamente
+                        </button>
+                      </div>
+                    )}
                   </div>
                 );
               })}

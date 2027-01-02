@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import hmac
 import json
 import logging
 import os
 import shutil
+import subprocess
 import tempfile
 import threading
 import uuid
@@ -12,11 +14,14 @@ import zlib
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, List, Literal, Optional
+from urllib.parse import urlparse
 
-from fastapi import Body, FastAPI, File, Form, HTTPException, UploadFile
+import soundfile as sf
+
+from fastapi import Body, Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -29,9 +34,12 @@ from .job_queue import (
     JobQueueManager,
     ProjectBusyError,
     QueueFullError,
+    UploadEvictedError,
     startup_cleanup,
 )
 from .models import (
+    BatchPreflightRequest,
+    BatchPreflightResponse,
     ClickSettings,
     CueEvent,
     ExportRequest,
@@ -83,10 +91,20 @@ from .regencia_generator import (
     prewarm_regencia_phrases,
     synthesize_cue_phrase,
 )
-from .separation_backends import (
+from .separation import (
+    PIPELINE_FINGERPRINT,
+    PROTOCOL_VERSION,
+    CloudCircuitBreaker,
+    ColabDriveSeparationBackend,
+    GoogleAuthError,
+    GoogleAuthService,
+    GoogleReauthRequiredError,
+    HttpxDriveTransport,
+    PhaseAwareHedgePolicy,
     SeparationCancelledError,
     detect_compute_device,
     get_backend_capabilities,
+    get_cloud_runtime_registry,
 )
 from .dsp_models import TrackDspSettings, compute_track_dsp_hash
 from .loudness import measure_project_processed_loudness
@@ -259,11 +277,84 @@ def _sanitize_upload_filename(filename: Optional[str], fallback: str) -> str:
     return name or fallback
 
 
+DEFAULT_COLAB_NOTEBOOK_URL = (
+    "https://colab.research.google.com/github/toniette/maestro-vs/blob/v1.1.0/notebooks/maestro_colab_worker.ipynb"
+)
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "testclient"})
+_LOOPBACK_ORIGIN_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def _is_loopback_client(request: Request) -> bool:
+    host = request.client.host if request.client else ""
+    return host in _LOOPBACK_HOSTS
+
+
+def require_local_token(request: Request) -> None:
+    if not _is_loopback_client(request):
+        raise HTTPException(status_code=403, detail="Acesso permitido apenas localmente.")
+    sec_fetch = (request.headers.get("sec-fetch-site") or "").strip().lower()
+    if sec_fetch == "cross-site":
+        raise HTTPException(status_code=403, detail="Requisição entre sites bloqueada.")
+    origin = (request.headers.get("origin") or "").strip()
+    if origin:
+        parsed_origin = urlparse(origin)
+        if (parsed_origin.hostname or "").lower() not in _LOOPBACK_ORIGIN_HOSTS:
+            raise HTTPException(status_code=403, detail="Origem não autorizada.")
+    expected = os.environ.get("MAESTRO_LOCAL_TOKEN", "").strip()
+    if expected:
+        provided = (request.headers.get("x-maestro-local-token") or "").strip()
+        if not provided or not hmac.compare_digest(provided, expected):
+            raise HTTPException(status_code=403, detail="Token local inválido.")
+
+
+GOOGLE_AUTH = GoogleAuthService()
+CLOUD_CIRCUIT_BREAKER = CloudCircuitBreaker()
+DRIVE_TRANSPORT = HttpxDriveTransport(token_provider=GOOGLE_AUTH.get_access_token)
+COLAB_BACKEND = ColabDriveSeparationBackend(
+    auth_service=GOOGLE_AUTH,
+    transport=DRIVE_TRANSPORT,
+    circuit_breaker=CLOUD_CIRCUIT_BREAKER,
+)
+
+
+def _init_cloud_runtime_registry() -> None:
+    reg = get_cloud_runtime_registry()
+    reg.register_remote(
+        remote_backend=COLAB_BACKEND,
+        circuit_breaker=CLOUD_CIRCUIT_BREAKER,
+        hedge_policy=PhaseAwareHedgePolicy(
+            is_live_playback_active=JOB_QUEUE.playback_guard.has_active_stage_or_playback_lease,
+        ),
+        auth_service=GOOGLE_AUTH,
+        transport=DRIVE_TRANSPORT,
+        heartbeat_provider=COLAB_BACKEND.get_heartbeat_snapshot,
+    )
+
+
+_init_cloud_runtime_registry()
+
+
+def _spawn_startup_cloud_janitor() -> None:
+    if os.environ.get("MAESTRO_DISABLE_CLOUD_COLAB") == "1":
+        return
+    if not GOOGLE_AUTH.is_connected():
+        return
+
+    def _run() -> None:
+        try:
+            COLAB_BACKEND.sweep_expired_slots()
+        except Exception as exc:
+            logger.debug("startup cloud janitor failed: %s", exc)
+
+    threading.Thread(target=_run, name="maestro-cloud-janitor", daemon=True).start()
+
+
 @app.on_event("startup")
 def _on_startup() -> None:
     try:
         startup_cleanup(PROJECTS_BASE_DIR)
         _cleanup_expired_show_backups()
+        _spawn_startup_cloud_janitor()
     except Exception as exc:
         logger.warning("startup_cleanup failed: %s", exc)
 
@@ -346,6 +437,86 @@ class ReseparatePayload(BaseModel):
     separation_engine: SeparationEngine = SeparationEngine.BS_ROFORMER_CASCADE
 
 
+class CancelAllPayload(BaseModel):
+    batch_id: Optional[str] = None
+
+
+_LIBSNDFILE_NATIVE_EXTS = frozenset({".wav", ".flac", ".ogg", ".aiff", ".aif"})
+
+
+def _probe_uploaded_audio_header(path: Path) -> None:
+    """Validate uploaded audio header before enqueueing. Raises HTTPException(400) on corrupt audio."""
+    try:
+        info = sf.info(str(path))
+        if info.frames <= 0 or info.channels <= 0 or info.samplerate <= 0:
+            raise HTTPException(status_code=400, detail="Arquivo de áudio inválido ou vazio.")
+        return
+    except HTTPException:
+        raise
+    except sf.LibsndfileError:
+        pass
+    except Exception:
+        pass
+
+    ffprobe = shutil.which("ffprobe")
+    if ffprobe:
+        try:
+            proc = subprocess.run(
+                [
+                    ffprobe,
+                    "-v", "error",
+                    "-select_streams", "a:0",
+                    "-show_entries", "stream=channels,duration",
+                    "-of", "json",
+                    str(path),
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=10,
+            )
+        except Exception:
+            raise HTTPException(status_code=400, detail="Não foi possível validar o arquivo de áudio enviado.")
+        if proc.returncode != 0:
+            raise HTTPException(status_code=400, detail="Arquivo de áudio corrompido ou ilegível.")
+        try:
+            parsed = json.loads(proc.stdout or "{}")
+            streams = parsed.get("streams") or []
+            if not streams:
+                raise HTTPException(status_code=400, detail="Arquivo não contém faixa de áudio válida.")
+            s0 = streams[0]
+            if int(s0.get("channels") or 0) <= 0:
+                raise HTTPException(status_code=400, detail="Arquivo de áudio sem canais válidos.")
+            raw_dur = s0.get("duration")
+            if raw_dur is not None and raw_dur != "N/A":
+                if float(raw_dur) <= 0.0:
+                    raise HTTPException(status_code=400, detail="Arquivo de áudio com duração inválida.")
+        except HTTPException:
+            raise
+        except Exception:
+            raise HTTPException(status_code=400, detail="Arquivo de áudio corrompido ou ilegível.")
+        return
+
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg:
+        try:
+            proc = subprocess.run(
+                [ffmpeg, "-v", "error", "-i", str(path), "-f", "null", "-t", "0.1", "-"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=10,
+            )
+        except Exception:
+            raise HTTPException(status_code=400, detail="Não foi possível validar o arquivo de áudio enviado.")
+        if proc.returncode != 0:
+            raise HTTPException(status_code=400, detail="Arquivo de áudio corrompido ou ilegível.")
+        return
+
+    if path.suffix.lower() in _LIBSNDFILE_NATIVE_EXTS:
+        raise HTTPException(status_code=400, detail="Arquivo de áudio corrompido ou ilegível.")
+
+
 def _ensure_project_not_busy(project_id: str) -> None:
     try:
         JOB_QUEUE.ensure_project_not_busy(project_id)
@@ -366,6 +537,21 @@ def api_playback_guard(payload: PlaybackGuardPayload):
 @app.get("/api/health")
 def health():
     caps = get_backend_capabilities()
+    snap = JOB_QUEUE.get_capacity_snapshot()
+    try:
+        cloud_info = COLAB_BACKEND.get_cloud_health_info().model_dump()
+    except Exception as exc:
+        logger.debug("cloud health probe failed: %s", exc)
+        cloud_info = {
+            "configured": GOOGLE_AUTH.is_configured(),
+            "connected": False,
+            "email": None,
+            "worker_status": "disconnected",
+            "colab_gpu_name": None,
+            "cache_size_bytes": 0,
+            "circuit_open_reason": CLOUD_CIRCUIT_BREAKER.reason,
+            "headless_token_warning": GOOGLE_AUTH.headless_token_warning,
+        }
     return {
         "status": "ok",
         "version": "1.1.0",
@@ -381,7 +567,105 @@ def health():
         "cached_ready_engines": caps["cached_ready_engines"],
         "active_backend": caps["active_backend"],
         "voices": get_available_voices(),
+        "queue_depth": snap["active_count"],
+        "max_queue_depth": snap["max_queue_depth"],
+        "cloud": cloud_info,
     }
+
+
+@app.post("/api/cloud/google/auth-url", dependencies=[Depends(require_local_token)])
+def api_cloud_google_auth_url(request: Request):
+    if not GOOGLE_AUTH.is_configured():
+        raise HTTPException(
+            status_code=503,
+            detail="Conexão Google não está configurada neste ambiente.",
+        )
+    redirect_uri = str(request.base_url).rstrip("/") + "/api/cloud/google/callback"
+    try:
+        data = GOOGLE_AUTH.create_auth_url(redirect_uri=redirect_uri)
+        return {"auth_url": data["auth_url"]}
+    except GoogleAuthError as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
+
+
+@app.get("/api/cloud/google/callback", response_class=HTMLResponse)
+def api_cloud_google_callback(request: Request, code: str = "", state: str = ""):
+    if not _is_loopback_client(request):
+        raise HTTPException(status_code=403, detail="Acesso permitido apenas localmente.")
+    try:
+        result = GOOGLE_AUTH.handle_callback(code=code, state=state)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except GoogleAuthError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    try:
+        COLAB_BACKEND.ensure_provisioned()
+        CLOUD_CIRCUIT_BREAKER.reset()
+        _spawn_startup_cloud_janitor()
+    except Exception as exc:
+        logger.warning("Drive workspace provisioning after OAuth failed: %s", exc)
+
+    email = result.get("email") or "sua conta"
+    html = (
+        "<!doctype html><html lang='pt-BR'><head><meta charset='utf-8'>"
+        "<title>MaestroVS — Conta conectada</title>"
+        "<style>body{font-family:system-ui,sans-serif;background:#0f1115;color:#f3f4f6;"
+        "display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;}"
+        ".card{max-width:440px;padding:28px;border-radius:12px;background:#181c24;"
+        "border:1px solid #2b3240;text-align:center;}h1{font-size:20px;margin:0 0 10px;color:#34d399;}"
+        "p{font-size:14px;color:#cbd5e1;line-height:1.5;}</style></head><body>"
+        f"<div class='card'><h1>Conta Google conectada!</h1>"
+        f"<p>Conectado como <strong>{email}</strong>. Você já pode fechar esta aba e voltar ao MaestroVS.</p>"
+        "</div></body></html>"
+    )
+    return HTMLResponse(content=html, status_code=200)
+
+
+@app.get("/api/cloud/google/status", dependencies=[Depends(require_local_token)])
+def api_cloud_google_status():
+    return COLAB_BACKEND.get_cloud_health_info().model_dump()
+
+
+@app.post("/api/cloud/google/disconnect", dependencies=[Depends(require_local_token)])
+def api_cloud_google_disconnect():
+    GOOGLE_AUTH.disconnect()
+    CLOUD_CIRCUIT_BREAKER.reset()
+    return {"disconnected": True}
+
+
+@app.post("/api/cloud/google/clear-cache", dependencies=[Depends(require_local_token)])
+def api_cloud_google_clear_cache():
+    try:
+        return COLAB_BACKEND.clear_model_cache()
+    except GoogleReauthRequiredError as exc:
+        raise HTTPException(status_code=401, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Não foi possível limpar o espaço na nuvem: {exc}")
+
+
+@app.get("/api/cloud/google/notebook-url", dependencies=[Depends(require_local_token)])
+def api_cloud_google_notebook_url():
+    url = os.environ.get("MAESTRO_COLAB_NOTEBOOK_URL", "").strip() or DEFAULT_COLAB_NOTEBOOK_URL
+    return {
+        "url": url,
+        "pipeline_fingerprint": PIPELINE_FINGERPRINT,
+        "protocol_version": PROTOCOL_VERSION,
+    }
+
+
+@app.post("/api/shutdown", dependencies=[Depends(require_local_token)])
+def api_shutdown():
+    cancelled = JOB_QUEUE.cancel_all()
+    if GOOGLE_AUTH.is_connected():
+        t = threading.Thread(
+            target=COLAB_BACKEND.signal_active_job_cancel,
+            kwargs={"timeout_sec": 1.0},
+            daemon=True,
+        )
+        t.start()
+        t.join(timeout=1.1)
+    return {"cancelled_jobs": len(cancelled)}
 
 
 @app.get("/api/jobs", response_model=List[JobProgress])
@@ -393,6 +677,28 @@ def api_list_jobs():
 def api_clear_finished_jobs():
     removed = JOB_QUEUE.clear_finished()
     return {"cleared": removed}
+
+
+@app.post("/api/jobs/cancel-all")
+def api_cancel_all_jobs(payload: Optional[CancelAllPayload] = Body(default=None)):
+    batch_id = payload.batch_id if payload is not None else None
+    cancelled_ids = JOB_QUEUE.cancel_all(batch_id=batch_id)
+    return {"cancelled_ids": cancelled_ids, "count": len(cancelled_ids)}
+
+
+@app.post("/api/jobs/{job_id}/retry")
+def api_retry_job(job_id: str):
+    try:
+        new_job = JOB_QUEUE.retry_job(job_id)
+        return {"job_id": new_job.job_id, "project_id": new_job.project_id, "job": new_job.model_dump()}
+    except JobNotFoundError:
+        raise HTTPException(status_code=404, detail="Job não encontrado.")
+    except UploadEvictedError as exc:
+        raise HTTPException(status_code=410, detail=str(exc))
+    except QueueFullError as exc:
+        raise HTTPException(status_code=429, detail=str(exc))
+    except ProjectBusyError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
 
 
 @app.post("/api/jobs/{job_id}/cancel", response_model=JobProgress)
@@ -462,6 +768,42 @@ class MultitrackLocalImportPayload(BaseModel):
     config: ProcessingConfig = ProcessingConfig(separation_engine=SeparationEngine.NONE)
 
 
+BATCH_PER_FILE_DISK_MARGIN_BYTES = 700 * 1024 * 1024  # 700 MiB working margin per song
+
+
+@app.post("/api/projects/batch-preflight", response_model=BatchPreflightResponse)
+def api_batch_preflight(payload: BatchPreflightRequest):
+    snap = JOB_QUEUE.get_capacity_snapshot()
+    available = snap["available_slots"]
+    required_disk = int(payload.total_bytes) + (int(payload.file_count) * BATCH_PER_FILE_DISK_MARGIN_BYTES)
+    PROJECTS_BASE_DIR.mkdir(parents=True, exist_ok=True)
+    free_disk = shutil.disk_usage(PROJECTS_BASE_DIR).free
+
+    if payload.file_count > available:
+        return BatchPreflightResponse(
+            ok=False,
+            available_slots=available,
+            required_disk_bytes=required_disk,
+            free_disk_bytes=free_disk,
+            reason=f"A fila aceita até {available} música(s) adicionais no momento.",
+        )
+    if free_disk < required_disk:
+        return BatchPreflightResponse(
+            ok=False,
+            available_slots=available,
+            required_disk_bytes=required_disk,
+            free_disk_bytes=free_disk,
+            reason="Espaço livre insuficiente no disco para importar todo o lote com segurança.",
+        )
+    return BatchPreflightResponse(
+        ok=True,
+        available_slots=available,
+        required_disk_bytes=required_disk,
+        free_disk_bytes=free_disk,
+        reason=None,
+    )
+
+
 @app.post("/api/projects/upload")
 async def api_upload_project(
     file: UploadFile = File(...),
@@ -469,6 +811,8 @@ async def api_upload_project(
     config_json: Optional[str] = Form(default=None),
     skip_separation: bool = Form(default=False),
     split_channel_music_side: Optional[str] = Form(default=None),
+    batch_id: Optional[str] = Form(default=None),
+    max_attempts: int = Form(default=3, ge=1, le=5),
 ):
     if not file.filename:
         raise HTTPException(status_code=400, detail="Nenhum arquivo enviado.")
@@ -526,14 +870,31 @@ async def api_upload_project(
                 await run_in_threadpool(out.write, chunk)
         finally:
             await run_in_threadpool(out.close)
+
+        await run_in_threadpool(_probe_uploaded_audio_header, tmp_file)
     except Exception:
         shutil.rmtree(upload_dir, ignore_errors=True)
         raise
 
-    def _cleanup() -> None:
+    def _attempt_cleanup() -> None:
+        pdir = get_project_dir(project_id, base_dir=PROJECTS_BASE_DIR)
+        if pdir.exists() and not (pdir / "project.json").exists():
+            shutil.rmtree(pdir, ignore_errors=True)
+
+    def _terminal_cleanup() -> None:
         shutil.rmtree(upload_dir, ignore_errors=True)
 
-    def _runner(cancel_evt, progress_cb, process_cb) -> None:
+    def _runner(
+        cancel_evt,
+        progress_cb,
+        process_cb,
+        *,
+        local_sub_stage_cb=None,
+        job_meta_cb=None,
+        retry_hint=None,
+        has_queued_peers=None,
+        attempt: int = 1,
+    ) -> None:
         run_full_pipeline(
             source_audio_path=tmp_file,
             title=song_title,
@@ -545,6 +906,12 @@ async def api_upload_project(
             process_cb=process_cb,
             skip_separation=skip_separation,
             split_channel_music_side=side_norm,
+            local_sub_stage_cb=local_sub_stage_cb,
+            job_meta_cb=job_meta_cb,
+            job_id=job_id,
+            attempt=attempt,
+            retry_hint=retry_hint,
+            has_queued_peers=has_queued_peers,
         )
 
     try:
@@ -555,13 +922,17 @@ async def api_upload_project(
             kind="import",
             separation_engine=config.separation_engine,
             runner=_runner,
-            cleanup_cb=_cleanup,
+            batch_id=batch_id,
+            max_attempts=max_attempts,
+            upload_bytes=total_written,
+            attempt_cleanup_cb=_attempt_cleanup,
+            terminal_cleanup_cb=_terminal_cleanup,
         )
     except QueueFullError as exc:
-        _cleanup()
+        _terminal_cleanup()
         raise HTTPException(status_code=429, detail=str(exc))
     except ProjectBusyError as exc:
-        _cleanup()
+        _terminal_cleanup()
         raise HTTPException(status_code=409, detail=str(exc))
 
     return {"job_id": job_id, "project_id": project_id, "job": job.model_dump()}
@@ -799,7 +1170,23 @@ def api_reseparate_project(project_id: str, payload: ReseparatePayload = Body(de
     job_id = f"job_{uuid.uuid4().hex[:10]}"
     project_lock = _get_project_lock(project_id)
 
-    def _runner(cancel_evt, progress_cb, process_cb) -> None:
+    def _resep_attempt_cleanup() -> None:
+        staging = get_project_dir(project_id, base_dir=PROJECTS_BASE_DIR) / "staging"
+        if staging.exists():
+            for st in staging.glob("resep_*"):
+                shutil.rmtree(st, ignore_errors=True)
+
+    def _runner(
+        cancel_evt,
+        progress_cb,
+        process_cb,
+        *,
+        local_sub_stage_cb=None,
+        job_meta_cb=None,
+        retry_hint=None,
+        has_queued_peers=None,
+        attempt: int = 1,
+    ) -> None:
         reseparate_project(
             project_id=project_id,
             engine=payload.separation_engine,
@@ -808,6 +1195,12 @@ def api_reseparate_project(project_id: str, payload: ReseparatePayload = Body(de
             cancel_event=cancel_evt,
             process_cb=process_cb,
             project_lock=project_lock,
+            local_sub_stage_cb=local_sub_stage_cb,
+            job_meta_cb=job_meta_cb,
+            job_id=job_id,
+            attempt=attempt,
+            retry_hint=retry_hint,
+            has_queued_peers=has_queued_peers,
         )
 
     try:
@@ -818,6 +1211,8 @@ def api_reseparate_project(project_id: str, payload: ReseparatePayload = Body(de
             kind="reseparate",
             separation_engine=payload.separation_engine,
             runner=_runner,
+            max_attempts=3,
+            attempt_cleanup_cb=_resep_attempt_cleanup,
         )
     except QueueFullError as exc:
         raise HTTPException(status_code=429, detail=str(exc))

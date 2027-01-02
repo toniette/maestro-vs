@@ -453,6 +453,21 @@ export interface JobProgress {
   started_at?: string | null;
   finished_at?: string | null;
   error?: string | null;
+  batch_id?: string | null;
+  attempt?: number;
+  max_attempts?: number;
+  last_error?: string | null;
+  execution_mode?: "local" | "cloud" | "racing" | null;
+  cloud_notice?: string | null;
+  can_retry?: boolean;
+}
+
+export interface BatchPreflightResponse {
+  ok: boolean;
+  available_slots: number;
+  required_disk_bytes: number;
+  free_disk_bytes: number;
+  reason?: string | null;
 }
 
 export interface VoiceOption {
@@ -460,6 +475,27 @@ export interface VoiceOption {
   name: string;
   engine: string;
   available?: boolean;
+}
+
+export type CloudWorkerStatus =
+  | "disconnected"
+  | "waiting_worker"
+  | "warming_up"
+  | "ready"
+  | "version_mismatch"
+  | "reauth_required"
+  | "gpu_unavailable"
+  | "quota_full";
+
+export interface CloudHealthInfo {
+  configured: boolean;
+  connected: boolean;
+  email?: string | null;
+  worker_status: CloudWorkerStatus;
+  colab_gpu_name?: string | null;
+  cache_size_bytes: number;
+  circuit_open_reason?: string | null;
+  headless_token_warning?: boolean;
 }
 
 export interface HealthInfo {
@@ -476,6 +512,9 @@ export interface HealthInfo {
   cached_models?: string[];
   cached_ready_engines?: Record<string, boolean>;
   active_backend?: string;
+  queue_depth?: number;
+  max_queue_depth?: number;
+  cloud?: CloudHealthInfo;
   voices: VoiceOption[];
 }
 
@@ -587,6 +626,8 @@ declare global {
       saveBackupZip?: (defaultName: string) => Promise<string | null>;
       pickBackupZip?: () => Promise<string | null>;
       getEngineUrl: () => Promise<string>;
+      getLocalToken?: () => Promise<string>;
+      openExternal?: (url: string) => Promise<boolean>;
       onFlushState?: (cb: () => void) => () => void;
       notifyFlushStateDone?: () => void;
     };

@@ -51,6 +51,15 @@ export const FORBIDDEN_UI_TERMS: string[] = [
   "reload",
   "sigstop",
   "sigcont",
+  "gpu",
+  "oauth",
+  "notebook",
+  "runtime",
+  "token",
+  "heartbeat",
+  "retry",
+  "requeue",
+  "re-enfileirar",
 ];
 
 const ENGINE_LABELS: Record<string, string> = {
@@ -105,6 +114,11 @@ const SUB_STAGE_LABELS: Record<string, string> = {
   downloading_model: "Preparando recursos",
   loading_model: "Analisando música",
   separating: "Separando instrumentos",
+  uploading_cloud: "Enviando para a nuvem",
+  separating_cloud: "Separando na nuvem",
+  downloading_cloud: "Baixando instrumentos",
+  cloud_handoff: "Recebendo resultado da nuvem",
+  retrying_queued: "Aguardando nova tentativa",
   quantizing: "Ajustando andamento",
   transposing: "Ajustando tom",
   rendering_guides: "Gerando Click e Regência",
@@ -134,6 +148,15 @@ export function getQuantizationLabel(mode?: string | null): string {
 export function getSubStageLabel(subStage?: string | null): string {
   if (!subStage) return "Processando";
   return SUB_STAGE_LABELS[subStage] ?? "Processando";
+}
+
+export function getExecutionModeLabel(
+  mode?: "local" | "cloud" | "racing" | null
+): string | null {
+  if (mode === "racing") return "Nuvem + Computador";
+  if (mode === "cloud") return "Nuvem";
+  if (mode === "local") return "Computador";
+  return null;
 }
 
 export function getVoiceLabel(voiceId: string, fallbackName?: string): string {
@@ -183,6 +206,24 @@ export function getFriendlyErrorMessage(raw: unknown): string {
   }
   if (low.includes("memória") || low.includes("ram") || low.includes("oom")) {
     return "Memória insuficiente para concluir a separação. Feche outros programas ou tente uma opção mais leve.";
+  }
+  if (low.includes("410") || low.includes("temporário") || low.includes("não está mais disponível")) {
+    return "O arquivo temporário desta música expirou. Envie o arquivo novamente.";
+  }
+  if (low.includes("corrompido") || low.includes("ilegível") || low.includes("sem canais")) {
+    return "Este arquivo de áudio parece corrompido ou ilegível. Escolha outro arquivo.";
+  }
+  if (low.includes("cota") || low.includes("storagequota") || low.includes("drive")) {
+    return "Espaço insuficiente no seu armazenamento na nuvem. Libere espaço ou limpe os arquivos de separação.";
+  }
+  if (low.includes("revogada") || low.includes("sessão google") || low.includes("reauth")) {
+    return "Sua conexão com a conta foi encerrada. Conecte novamente para continuar usando a nuvem.";
+  }
+  if (low.includes("atualize o acelerador") || low.includes("versão incompatível")) {
+    return "A página da nuvem está desatualizada. Reabra a página pelo aplicativo para continuar.";
+  }
+  if (low.includes("não está configurada")) {
+    return "A conexão na nuvem não está disponível neste ambiente.";
   }
   if (low.includes("conexão") || low.includes("download") || low.includes("internet")) {
     return "Verifique sua conexão com a internet para baixar os recursos necessários na primeira vez.";

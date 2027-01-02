@@ -16,7 +16,7 @@ import numpy as np
 from .audio_io import compute_linked_gain, load_audio_stereo, pad_or_trim, save_audio_wav
 from .loudness import measure_loudness_ebur128_files
 from .models import ProjectMap, TranspositionCacheEntry
-from .separation_backends import SeparationCancelledError
+from .separation import SeparationCancelledError
 from .stems_catalog import MUSICAL_TRACK_IDS
 from .tempo_quantizer import run_rubberband_cli
 

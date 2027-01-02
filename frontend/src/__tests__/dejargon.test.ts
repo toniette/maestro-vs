@@ -114,10 +114,15 @@ describe("UI de-jargonization audit", () => {
     const violations: string[] = [];
     const srcRoot = path.resolve(__dirname, "..");
 
-    // 1. Check all exported display strings inside uiLabels.ts (excluding FORBIDDEN_UI_TERMS itself)
+    // 1. Check all exported display strings AND return "..." statements inside uiLabels.ts
+    //    (excluding FORBIDDEN_UI_TERMS itself). Note: "Google", "Google Drive", and "Google Colab"
+    //    are explicitly allowlisted strictly inside CloudSettingsCard.tsx onboarding/disclosure copy.
     const uiLabelsRaw = fs.readFileSync(path.join(srcRoot, "uiLabels.ts"), "utf8");
     const afterForbidden = uiLabelsRaw.slice(uiLabelsRaw.indexOf("const ENGINE_LABELS"));
-    const labelStrings = [...afterForbidden.matchAll(/:\s*"([^"]+)"/g)].map((m) => m[1]);
+    const labelStrings = [
+      ...[...afterForbidden.matchAll(/:\s*"([^"]+)"/g)].map((m) => m[1]),
+      ...[...afterForbidden.matchAll(/return\s+"([^"]+)"/g)].map((m) => m[1]),
+    ];
     for (const val of labelStrings) {
       const low = val.toLowerCase();
       for (const term of FORBIDDEN_UI_TERMS) {

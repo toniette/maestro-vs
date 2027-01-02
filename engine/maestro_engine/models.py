@@ -543,6 +543,13 @@ class JobProgress(BaseModel):
     started_at: Optional[str] = None
     finished_at: Optional[str] = None
     error: Optional[str] = None
+    batch_id: Optional[str] = None
+    attempt: int = 1
+    max_attempts: int = 1
+    last_error: Optional[str] = None
+    execution_mode: Optional[Literal["local", "cloud", "racing"]] = None
+    cloud_notice: Optional[str] = None
+    can_retry: bool = False
 
 
 class PlaybackGuardPayload(BaseModel):
@@ -593,3 +600,28 @@ class ExportRequest(BaseModel):
                 raise ValueError(f"Pan inválido para '{k}': {val} (esperado -1.0..1.0).")
             out[k] = fv
         return out
+
+
+class BatchPreflightRequest(BaseModel):
+    file_count: int = Field(ge=1, le=500)
+    total_bytes: int = Field(ge=0)
+    separation_engine: SeparationEngine = SeparationEngine.BS_ROFORMER_CASCADE
+
+
+class BatchPreflightResponse(BaseModel):
+    ok: bool
+    available_slots: int
+    required_disk_bytes: int
+    free_disk_bytes: int
+    reason: Optional[str] = None
+
+
+class CloudHealthInfo(BaseModel):
+    configured: bool = False
+    connected: bool = False
+    email: Optional[str] = None
+    worker_status: str = "disconnected"
+    colab_gpu_name: Optional[str] = None
+    cache_size_bytes: int = 0
+    circuit_open_reason: Optional[str] = None
+    headless_token_warning: bool = False

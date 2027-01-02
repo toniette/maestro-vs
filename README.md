@@ -5,7 +5,9 @@ Software desktop multiplataforma (**Windows / macOS / Linux**) construído com *
 ## Principais Recursos
 
 - **Separação de Stems SOTA (6 faixas) com Backend Plugável**:
-  - **Estúdio SOTA — 2 Estágios (`bs_roformer_cascade`)**: cascata neural via `audio-separator` em subprocessos isolados — `model_bs_roformer_ep_317_sdr_12.9755.ckpt` (voz/instrumental) seguido de `BS-Roformer-SW.ckpt` sobre o instrumental, com conservação estrita na cama harmônica (`other = instrumental - drums - bass - guitar - piano`) para manter `guitar + piano + other` limpos e coerentes quando voz, bateria e baixo ficam mutados no palco.
+  - **Estúdio SOTA — 3 Estágios (`bs_roformer_cascade`)**: cascata neural via `audio-separator` em subprocessos isolados — `bs_roformer_instrumental_resurrection_unwa.ckpt` (voz/instrumental) → `htdemucs_ft.yaml` (bateria/baixo/residual) → `BS-Roformer-SW.ckpt` sobre a cama harmônica, com conservação estrita (`other = harmonic_bed - guitar - piano`) e integridade verificada por SHA-256 nos 9 artefatos (`engine/scripts/pin_model_sha256.py`).
+  - **Importação em Lote (Música(s) completa(s))**: envie vários arquivos de áudio de uma vez com configurações compartilhadas, desambiguação automática de títulos, validação prévia de fila/disco (`batch-preflight`), re-enfileiramento atômico ao final da fila em falhas transitórias e retry manual em caso de falha.
+  - **Aceleração Gratuita na Nuvem (Google Colab + Drive REST `drive.file`)**: conecte sua conta Google pelo aplicativo e execute o notebook fino [notebooks/maestro_colab_worker.ipynb](notebooks/maestro_colab_worker.ipynb) em uma GPU T4 sem `drive.mount` FUSE. Arquivos de áudio trafegam em FLAC 24-bit dentro de `ZIP_STORED` e são apagados permanentemente via `files.delete()` ao terminar.
   - **SOTA Passe Único (`bs_roformer_sw`)**: 6 stems em uma passada via `BS-Roformer-SW.ckpt`.
   - **Legado (`htdemucs_6s` / `htdemucs`)** e **Preview Rápido (`fast_dsp`)**: opções mais leves para testes rápidos.
   - **Re-separação Atômica**: atualiza os stems de um projeto existente preservando regiões de andamento, cues de regência e estados de mixer.
@@ -75,6 +77,25 @@ npm run dist:mac
 # Linux (.AppImage e .deb)
 npm run dist:linux
 ```
+
+## Acelerador na Nuvem (Google Colab)
+
+### Uso (2 passos)
+1. Clique em **Nuvem** na barra superior (ou no card dentro de **Nova Música VS**) e clique em **Conectar com Google**.
+2. Clique em **Abrir acelerador no Google Colab**, selecione **T4 GPU** na mesma conta Google e execute a célula única.
+
+O cache dos modelos ocupa cerca de **~2,5 GB** no Google Drive e pode ser removido pelo botão **Limpar espaço na nuvem (~2,5 GB)** mesmo com o Colab fechado. As músicas enviadas são excluídas permanentemente (`files.delete()`) ao concluir ou cancelar.
+
+### Configuração OAuth para desenvolvimento/distribuição
+```bash
+export MAESTRO_GOOGLE_CLIENT_ID="seu-client-id.apps.googleusercontent.com"
+export MAESTRO_GOOGLE_CLIENT_SECRET="seu-client-secret"
+# Opcional: URL alternativa para o notebook
+export MAESTRO_COLAB_NOTEBOOK_URL="https://colab.research.google.com/..."
+# Rollback instantâneo para modo 100% local
+export MAESTRO_DISABLE_CLOUD_COLAB=1
+```
+O aplicativo usa apenas os escopos não restritos `drive.file` e `userinfo.email` (sem auditoria anual CASA Tier 2). Para distribuição pública acima de 100 usuários, conclua a **Google OAuth Brand Verification** no Google Cloud Console.
 
 ## Rodar Testes Automatizados do Motor de Áudio
 

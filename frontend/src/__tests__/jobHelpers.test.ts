@@ -1,7 +1,10 @@
 import { describe, expect, it } from "vitest";
 import type { JobProgress } from "../types";
 import {
+  MAX_NOTIFIED_JOB_IDS,
   detectTerminalTransitions,
+  disambiguateBatchTitles,
+  filterBatchAudioFiles,
   formatJobElapsed,
   getJobCompletionCta,
   getJobKindLabel,
@@ -64,5 +67,29 @@ describe("jobHelpers", () => {
       formatJobElapsed("2026-12-27T10:00:00.000Z", "2026-12-27T10:02:05.000Z")
     ).toBe("02:05");
     expect(formatJobElapsed(null, null)).toBe("00:00");
+  });
+
+  it("shares MAX_NOTIFIED_JOB_IDS=150 and emits no terminal toast on atomic requeue", () => {
+    expect(MAX_NOTIFIED_JOB_IDS).toBe(150);
+    const prev = [makeJob({ job_id: "j_requeue", status: "running", attempt: 1 })];
+    const next = [makeJob({ job_id: "j_requeue", status: "queued", attempt: 2, max_attempts: 3 })];
+    expect(detectTerminalTransitions(prev, next, new Set())).toEqual([]);
+  });
+
+  it("disambiguates duplicate batch titles case-insensitively and filters unsupported files", () => {
+    expect(disambiguateBatchTitles(["Song.mp3", "song.wav", "SONG.flac", "Other.m4a"])).toEqual([
+      "Song",
+      "song (2)",
+      "SONG (3)",
+      "Other",
+    ]);
+    const filtered = filterBatchAudioFiles([
+      { name: "track1.wav" },
+      { name: "notes.txt" },
+      { name: "track2.MP3" },
+      { name: "cover.png" },
+    ]);
+    expect(filtered.accepted.map((f) => f.name)).toEqual(["track1.wav", "track2.MP3"]);
+    expect(filtered.ignoredCount).toBe(2);
   });
 });

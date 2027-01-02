@@ -1,15 +1,18 @@
 from __future__ import annotations
 
+import inspect
 import tempfile
 import threading
 from pathlib import Path
-from typing import Callable, Dict, Optional, Tuple
+from typing import Any, Callable, Dict, Optional, Tuple
 
 import numpy as np
 
 from .audio_io import pad_or_trim, save_audio_wav
 from .models import SeparationEngine
-from .separation_backends import (
+from .separation import (
+    JobMetaCb,
+    LocalSubStageCb,
     ProcessCb,
     ProgressCb,
     SeparationRequest,
@@ -40,6 +43,12 @@ def separate_stems_with_result(
     cancel_event: Optional[threading.Event] = None,
     process_cb: Optional[ProcessCb] = None,
     work_dir: Optional[Path] = None,
+    local_sub_stage_cb: Optional[LocalSubStageCb] = None,
+    job_meta_cb: Optional[JobMetaCb] = None,
+    job_id: Optional[str] = None,
+    attempt: int = 1,
+    retry_hint: Optional[Dict[str, Any]] = None,
+    has_queued_peers: Optional[Callable[[], bool]] = None,
 ) -> SeparationResult:
     """
     Execute stem separation via the configured SeparationBackend.
@@ -52,19 +61,27 @@ def separate_stems_with_result(
         engine=engine,
         target_samples=target_samples,
         work_dir=work_dir,
+        job_id=job_id,
+        attempt=attempt,
+        retry_hint=retry_hint,
+        has_queued_peers=has_queued_peers,
     )
-    if process_cb is not None:
-        return backend.separate(
-            req,
-            progress_cb=progress_cb,
-            cancel_event=cancel_event,
-            process_cb=process_cb,
-        )
-    return backend.separate(
-        req,
-        progress_cb=progress_cb,
-        cancel_event=cancel_event,
-    )
+    kwargs: Dict[str, Any] = {
+        "progress_cb": progress_cb,
+        "cancel_event": cancel_event,
+    }
+    try:
+        params = inspect.signature(backend.separate).parameters
+    except (TypeError, ValueError):
+        params = {}
+    accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    if process_cb is not None and (accepts_var_kw or "process_cb" in params):
+        kwargs["process_cb"] = process_cb
+    if local_sub_stage_cb is not None and (accepts_var_kw or "local_sub_stage_cb" in params):
+        kwargs["local_sub_stage_cb"] = local_sub_stage_cb
+    if job_meta_cb is not None and (accepts_var_kw or "job_meta_cb" in params):
+        kwargs["job_meta_cb"] = job_meta_cb
+    return backend.separate(req, **kwargs)
 
 
 def separate_stems(

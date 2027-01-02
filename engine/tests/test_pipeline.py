@@ -252,3 +252,71 @@ def test_migrate_project_map_normalizes_legacy_track_names():
     # Idempotent
     assert migrate_project_map(migrated)["tracks"] == migrated["tracks"]
 
+
+def test_required_disk_skips_local_model_gate_for_remote_only(monkeypatch):
+    from maestro_engine import pipeline
+    from maestro_engine.models import SeparationEngine
+    from maestro_engine.separation import reset_cloud_runtime_registry
+
+    monkeypatch.setattr(pipeline, "is_audio_separator_available", lambda: False)
+    monkeypatch.setattr(pipeline, "is_engine_cached", lambda _: False)
+    reg = reset_cloud_runtime_registry()
+    try:
+        req_local, _ = pipeline._required_free_disk_bytes(SeparationEngine.BS_ROFORMER_CASCADE)
+        assert req_local == pipeline.MIN_FREE_DISK_UNCACHED_NEURAL_BYTES
+
+        reg.register_remote(remote_backend=object())
+        req_remote, _ = pipeline._required_free_disk_bytes(SeparationEngine.BS_ROFORMER_CASCADE)
+        assert req_remote == pipeline.MIN_FREE_DISK_BYTES
+    finally:
+        reset_cloud_runtime_registry()
+
+
+def test_pipeline_propagates_remote_stage_timings(tmp_path: Path, monkeypatch):
+    import numpy as np
+    import soundfile as sf
+    from maestro_engine import pipeline
+    from maestro_engine.models import ProcessingConfig, SeparationEngine
+    from maestro_engine.separation import SeparationResult
+    from maestro_engine.stems_catalog import CANONICAL_STEMS
+
+    sr = 44100
+    n = sr * 2
+    audio = np.zeros((n, 2), dtype=np.float32)
+    src = tmp_path / "song.wav"
+    sf.write(src, audio, sr)
+
+    fake_res = SeparationResult(
+        stems={k: np.zeros((2, n), dtype=np.float32) for k in CANONICAL_STEMS},
+        engine_used=SeparationEngine.BS_ROFORMER_CASCADE.value,
+        backend_id="colab_gpu",
+        models_used=["m1"],
+        device="colab_t4",
+        residual_policy="harmonic_bed_3stage_ft",
+        harmonic_bed_snr_db=40.0,
+        alignment_lag_samples=0,
+        separate_sec=1.2,
+        stage_timings_sec={
+            "drive_upload": 0.4,
+            "colab_infer": 0.6,
+            "drive_download": 0.2,
+        },
+        race_log_meta={"winner": "remote", "local_spawned": False},
+    )
+    monkeypatch.setattr(pipeline, "separate_stems_with_result", lambda **kw: fake_res)
+    monkeypatch.setattr(pipeline, "_required_free_disk_bytes", lambda _: (1024, "1 KiB"))
+
+    proj = pipeline.run_full_pipeline(
+        source_audio_path=src,
+        title="Remote Timings",
+        config=ProcessingConfig(separation_engine=SeparationEngine.BS_ROFORMER_CASCADE),
+        project_id="vs_remote_test",
+        base_dir=tmp_path / "projects",
+    )
+    assert proj.schema_version == 5
+    assert proj.processing_telemetry is not None
+    assert proj.processing_telemetry.backend_id == "colab_gpu"
+    assert proj.processing_telemetry.stage_timings_sec["drive_upload"] == 0.4
+    assert proj.processing_telemetry.stage_timings_sec["colab_infer"] == 0.6
+    assert proj.processing_telemetry.stage_timings_sec["drive_download"] == 0.2
+

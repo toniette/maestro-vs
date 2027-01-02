@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { cancelJob, clearFinishedJobs, deleteJob, fetchActiveJobs } from "../api";
+import { cancelAllJobs, cancelJob, clearFinishedJobs, deleteJob, fetchActiveJobs, retryJob } from "../api";
 import type { JobProgress } from "../types";
 import {
+  MAX_NOTIFIED_JOB_IDS,
   detectTerminalTransitions,
   isJobActive,
   isJobTerminal,
@@ -23,7 +24,10 @@ function loadNotifiedSet(): Set<string> {
 
 function saveNotifiedSet(set: Set<string>): void {
   try {
-    window.localStorage.setItem(NOTIFIED_STORAGE_KEY, JSON.stringify([...set].slice(-50)));
+    window.localStorage.setItem(
+      NOTIFIED_STORAGE_KEY,
+      JSON.stringify([...set].slice(-MAX_NOTIFIED_JOB_IDS))
+    );
   } catch {
     // ignore storage errors
   }
@@ -47,6 +51,8 @@ export interface UseBackgroundJobsResult {
   registerEnqueuedJob: (job: JobProgress) => void;
   refreshNow: () => Promise<void>;
   cancel: (jobId: string) => Promise<void>;
+  cancelAll: (batchId?: string) => Promise<void>;
+  retry: (jobId: string) => Promise<void>;
   dismiss: (jobId: string) => Promise<void>;
   clearFinished: () => Promise<void>;
   markProjectUpdatesRead: (projectId: string) => void;
@@ -261,6 +267,50 @@ export function useBackgroundJobs(
     [applyServerSnapshot, refreshNow, showToast]
   );
 
+  const cancelAll = useCallback(
+    async (batchId?: string) => {
+      try {
+        const res = await cancelAllJobs(batchId);
+        if (res.count > 0) {
+          showToast(
+            res.count === 1
+              ? "1 música cancelada."
+              : `${res.count} músicas canceladas.`
+          );
+        }
+        await refreshNow();
+      } catch (err) {
+        showToast(
+          err instanceof Error ? err.message : "Não foi possível cancelar a fila.",
+          true
+        );
+      }
+    },
+    [refreshNow, showToast]
+  );
+
+  const retry = useCallback(
+    async (jobId: string) => {
+      try {
+        const res = await retryJob(jobId);
+        const nextList = jobsRef.current.filter((j) => j.job_id !== jobId);
+        if (res.job) {
+          nextList.unshift(res.job);
+        }
+        jobsRef.current = nextList;
+        setJobs(nextList);
+        showToast("Música adicionada novamente ao final da fila.");
+        await refreshNow();
+      } catch (err) {
+        showToast(
+          err instanceof Error ? err.message : "Não foi possível tentar novamente.",
+          true
+        );
+      }
+    },
+    [refreshNow, showToast]
+  );
+
   const dismiss = useCallback(
     async (jobId: string) => {
       try {
@@ -370,6 +420,8 @@ export function useBackgroundJobs(
     registerEnqueuedJob,
     refreshNow,
     cancel,
+    cancelAll,
+    retry,
     dismiss,
     clearFinished,
     markProjectUpdatesRead,
