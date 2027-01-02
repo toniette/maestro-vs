@@ -87,6 +87,7 @@ npm run dist:linux
 O cache dos modelos ocupa cerca de **~2,5 GB** no Google Drive e pode ser removido pelo botão **Limpar espaço na nuvem (~2,5 GB)** mesmo com o Colab fechado. As músicas enviadas são excluídas permanentemente (`files.delete()`) ao concluir ou cancelar.
 
 ### Configuração OAuth para desenvolvimento/distribuição
+Você pode salvar o JSON baixado do Google Cloud Console diretamente em `~/.maestro_vs/client_secret_*.json` (ou `~/.maestro_vs/google_oauth_client.json`) — o MaestroVS detecta automaticamente sem precisar reiniciar — ou definir variáveis de ambiente:
 ```bash
 export MAESTRO_GOOGLE_CLIENT_ID="seu-client-id.apps.googleusercontent.com"
 export MAESTRO_GOOGLE_CLIENT_SECRET="seu-client-secret"

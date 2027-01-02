@@ -195,6 +195,38 @@ class _PendingAuthFlow:
     expires_mono: float
 
 
+def _load_oauth_client_json(state_dir: Path) -> tuple[str, str]:
+    """Load Desktop OAuth client_id/client_secret from ~/.maestro_vs JSON drop-in files."""
+    candidates: List[Path] = []
+    preferred = state_dir / "google_oauth_client.json"
+    if preferred.is_file():
+        candidates.append(preferred)
+    if state_dir.is_dir():
+        dropped = sorted(
+            (p for p in state_dir.glob("client_secret_*.json") if p.is_file()),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+        candidates.extend(dropped)
+
+    for path in candidates:
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            logger.debug("Ignoring unreadable OAuth client JSON %s: %s", path, exc)
+            continue
+        if not isinstance(raw, dict):
+            continue
+        section = raw.get("installed") or raw.get("web") or raw
+        if not isinstance(section, dict):
+            continue
+        cid = str(section.get("client_id") or "").strip()
+        csec = str(section.get("client_secret") or "").strip()
+        if cid and csec:
+            return cid, csec
+    return "", ""
+
+
 class GoogleAuthService:
     """RFC 8252 PKCE OAuth2 loopback flow scoped strictly to drive.file + userinfo.email."""
 
@@ -224,19 +256,23 @@ class GoogleAuthService:
 
     @property
     def client_id(self) -> str:
-        return (
-            self._explicit_client_id
-            if self._explicit_client_id is not None
-            else os.environ.get("MAESTRO_GOOGLE_CLIENT_ID", "").strip()
-        )
+        if self._explicit_client_id is not None:
+            return self._explicit_client_id
+        env_val = os.environ.get("MAESTRO_GOOGLE_CLIENT_ID", "").strip()
+        if env_val:
+            return env_val
+        cid, _ = _load_oauth_client_json(self.state_dir)
+        return cid
 
     @property
     def client_secret(self) -> str:
-        return (
-            self._explicit_client_secret
-            if self._explicit_client_secret is not None
-            else os.environ.get("MAESTRO_GOOGLE_CLIENT_SECRET", "").strip()
-        )
+        if self._explicit_client_secret is not None:
+            return self._explicit_client_secret
+        env_val = os.environ.get("MAESTRO_GOOGLE_CLIENT_SECRET", "").strip()
+        if env_val:
+            return env_val
+        _, csec = _load_oauth_client_json(self.state_dir)
+        return csec
 
     @property
     def headless_token_warning(self) -> bool:

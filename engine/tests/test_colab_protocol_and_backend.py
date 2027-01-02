@@ -618,3 +618,39 @@ def test_colab_worker_runner_round_trip_and_cuda_oom(tmp_path: Path):
     t2.join(timeout=2.0)
     assert (drive.read_json(slot.status_file_id) or {})["error_code"] == "CUDA_OOM"
 
+
+def test_google_auth_loads_console_downloaded_client_json(tmp_path: Path, monkeypatch):
+    monkeypatch.delenv("MAESTRO_GOOGLE_CLIENT_ID", raising=False)
+    monkeypatch.delenv("MAESTRO_GOOGLE_CLIENT_SECRET", raising=False)
+    state_dir = tmp_path / "oauth_state"
+    state_dir.mkdir()
+
+    auth = GoogleAuthService(state_dir=state_dir)
+    assert auth.is_configured() is False
+
+    # 1. Native Google Cloud Console download format: client_secret_*.json with {"installed": ...}
+    console_file = state_dir / "client_secret_12345.apps.googleusercontent.com.json"
+    console_file.write_text(
+        json.dumps(
+            {
+                "installed": {
+                    "client_id": "console-id.apps.googleusercontent.com",
+                    "client_secret": "console-secret",
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert auth.is_configured() is True
+    assert auth.client_id == "console-id.apps.googleusercontent.com"
+    assert auth.client_secret == "console-secret"
+
+    # 2. Preferred flat google_oauth_client.json overrides client_secret_*.json
+    flat_file = state_dir / "google_oauth_client.json"
+    flat_file.write_text(
+        json.dumps({"client_id": "flat-id", "client_secret": "flat-secret"}),
+        encoding="utf-8",
+    )
+    assert auth.client_id == "flat-id"
+    assert auth.client_secret == "flat-secret"
+
